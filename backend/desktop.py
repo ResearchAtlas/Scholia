@@ -467,26 +467,30 @@ def closing_handler(window, question, ask):
     applicationShouldTerminate_, through BrowserView.should_close), and keeps the app open when it returns False.
     question() is what to ask (quit_question) or None; ask(message, quit, cancel) shows it and says whether to quit.
     Accepted, the window is closed (destroy) and the quit refused, so it ends as a closed window does, through _stop:
-    a quit let through ends the process inside AppKit, where _stop never runs. Only one prompt is ever up (the lock is
-    held only while one is), and a question or dialog that fails lets the close go on as before."""
+    a quit let through ends the process inside AppKit, where _stop never runs. Only one prompt is ever up, and nothing
+    is asked once a quit was accepted: the lock is held while a prompt is up and from an accepted one on, and let go on
+    every other path. A question, dialog or destroy that fails lets this close go on as before, and the next asks."""
     asking = threading.Lock()
 
     def closing():
-        if not asking.acquire(blocking=False):  # a prompt is up: this request is refused, never a second prompt
+        if not asking.acquire(blocking=False):  # a prompt is up, or an accepted quit is closing the window: refused
             return False
+        accepted = False
         try:
             asked = question()
             if asked is None:
                 return True
             if not ask(*asked):
                 return False  # declined: nothing was stopped
+            window.destroy()
+            accepted = True
+            return False
         except Exception as error:
-            log.warning("quitting without asking about running work (%s)", type(error).__name__)
+            log.warning("closing without the question on running work (%s)", type(error).__name__)
             return True
         finally:
-            asking.release()
-        window.destroy()
-        return False
+            if not accepted:
+                asking.release()
 
     return closing
 

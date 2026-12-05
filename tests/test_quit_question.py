@@ -224,11 +224,35 @@ def test_with_nothing_running_the_close_goes_on_without_a_prompt():
     assert shown == [] and window.destroyed == 0
 
 
-def test_an_accepted_quit_closes_the_window():
-    window, shown = Window(), []
-    closing = desktop.closing_handler(window, lambda: QUESTION, lambda *asked: shown.append(asked) or True)
+def test_an_accepted_quit_closes_the_window_and_nothing_more_is_asked():
+    window, shown, answers = Window(), [], iter([True, False, True])
+
+    def ask(*asked):
+        shown.append(asked)
+        return next(answers)
+
+    closing = desktop.closing_handler(window, lambda: QUESTION, ask)
     assert closing() is False and window.destroyed == 1  # ended through the window, whichever way the quit came
-    assert shown == [QUESTION]
+    for _ in range(3):  # another quit while the window is on its way out: refused, with no second prompt
+        assert closing() is False
+    assert shown == [QUESTION] and window.destroyed == 1
+
+
+def test_a_destroy_that_fails_lets_the_close_go_on_and_the_next_close_asks_again(caplog):
+    class Failing(Window):
+        def destroy(self):
+            super().destroy()
+            if self.destroyed == 1:
+                raise RuntimeError("the window is gone")
+
+    window, shown = Failing(), []
+    closing = desktop.closing_handler(window, lambda: QUESTION, lambda *asked: shown.append(asked) or True)
+    with caplog.at_level(logging.DEBUG):
+        assert closing() is True  # this close goes on as before: the window closes, or a quit from the menu ends
+        [record] = caplog.records
+    assert record.name == "backend.desktop" and record.exc_info is None and "window" not in record.getMessage()
+    assert closing() is False and window.destroyed == 2  # if no close followed, the next one asks and closes
+    assert shown == [QUESTION, QUESTION]
 
 
 def test_a_declined_quit_keeps_the_app_open_and_the_next_quit_asks_again():
