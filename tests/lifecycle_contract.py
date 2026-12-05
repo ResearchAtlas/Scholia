@@ -28,7 +28,8 @@ The fields of an entry:
   backend/governance.py `UNSENT_WORKFLOWS`.
 - restart: what a launch after a crash does with it unfinished: "interrupted" (it ends interrupted), "rules" (spec 6.1's
   four rules, `Harness._background`), "inputs" (its handler starts again from its inputs) or "fresh" (it ends
-  interrupted and a fresh run of its project is recorded).
+  interrupted and a fresh run of its project is recorded). Whichever it is, one revoked in its record ends cancelled
+  instead (backend/runs.py:566 for turns and child runs, backend/runs.py:2682 for background runs).
 - pays: whether it opens budget reservations.
 - path: the terminal writes a live run of it ends through. Recovery's own writes are not among them.
 - ending: whether its workflow has an ending in `Harness.endings`.
@@ -102,7 +103,10 @@ CONTRACT = dict(
                ending=True, details="materials", label="settings.workflowIndex", records=(), effect_outside=False,
                differs={"L3": "deleting one of its project's papers does not revoke it: its inputs name no paper, and"
                               " each embedding request's check refuses that paper's passages instead"
-                              " (backend/search.py:506-511)"}),
+                              " (backend/search.py:506-511)",
+                        "L6": "when the index cannot be opened at launch, a left-over run is not ended: the launch starts"
+                              " it again and it ends failed, index_unavailable (backend/search.py:139-146,"
+                              " backend/search.py:525-527)"}),
     model_offer=Kind(kind="background", owners=("project",), sends=True, restart="inputs", pays=False, path=_LOCAL,
                      ending=False, details="materials", label="settings.workflowModelOffer", records=(),
                      effect_outside=False, differs={}),

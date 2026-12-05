@@ -8,8 +8,14 @@ says no backend module writes one yet. The lists checked against the entries: go
 entries that send nothing), deletion.SCOPE_LINKS (the input keys that name records), Harness.endings,
 materials._WORKFLOWS and materials._other (the background-run list's details), and the background-run list's labels
 (Settings.jsx WORKFLOWS) with both catalogs. A gap found today is a strict expected failure naming the PR that fixes
-it. Planted cases show the census, the dispatch's reading and the unsent and scope-link checks fail on what they
-are there to find.
+it. Planted cases show the census, the dispatch's reading and the unsent, scope-link and details checks fail on what
+they are there to find.
+
+What it cannot see: a handler registered only under a condition the started test app does not meet; a workflow name
+that reaches a run only through a `?` placeholder (Harness.start_local, Harness.record_in, the `recorded` callbacks of
+materials.py and zotero.py) and is neither registered nor dispatched; and a model workflow dispatched from
+Harness._background outside Harness._background_call. A difference's code reference is checked only to name a line that
+exists, not that the line still says what the reason says: an edit that moves the cited code leaves it stale silently.
 
 asks.SHOWN is not one of these lists: it is keyed by ask kind ("choice", the memory commands' asks, "merge"), not by
 run kind; the merge run's ask kind only shares its workflow's name.
@@ -28,7 +34,9 @@ from lifecycle_contract import CONTRACT
 from scholia_app import started
 from test_dispatch_path import MODULES, ROOT, _sources
 
-INSERT = re.compile(r"INSERT INTO runs \(([^)]*)\)\s*VALUES \(([^)]*)\)")
+WRITER = re.compile(r"\binsert\s+(?:or\s+\w+\s+)?into\s+runs\b", re.I)  # a writer of runs, as the scan reads one
+WRITES = re.compile(r"\binto\s+runs\b", re.I)  # looser, for the count check: a writer the scan misses fails it
+VALUES = re.compile(r"\s*values\s*", re.I)
 REFERENCE = re.compile(r"\b((?:backend|frontend|tests)/[\w/.-]+\.\w+):(\d+)")
 BEHAVIOURS = {f"L{n}" for n in range(1, 10)} | {"writer"}
 # Gaps found today, by entry: each a strict expected failure until the PR named fixes it.
@@ -45,23 +53,66 @@ def registered(tmp_path_factory):
     return asyncio.run(read())
 
 
+def _listed(text, at):
+    """(the items of the parenthesized list at text[at:], after any whitespace, split at its top-level commas, quoted
+    text kept whole; the index after it), or (None, at) when there is none there."""
+    at += len(text[at:]) - len(text[at:].lstrip())
+    if text[at:at + 1] != "(":
+        return None, at
+    depth, quoted, items, start = 0, False, [], at + 1
+    for i in range(at, len(text)):
+        if text[i] == "'":
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif text[i] == "(":
+            depth += 1
+        elif text[i] == "," and depth == 1:
+            items, start = [*items, text[start:i].strip()], i + 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return [*items, text[start:i].strip()], i + 1
+    return None, at
+
+
 def runs_written(sources):
-    """(name, kind, "file:line") for every `INSERT INTO runs` in sources ({module file name: source}): its name is its
-    literal workflow (or "child" for a child run), None when its workflow is a placeholder. Fails on one it cannot read."""
+    """(name, kind, "file:line") for every `INSERT [OR ...] INTO runs` in sources ({module file name: source}), in any
+    case and spacing: its name is its literal workflow (or "child" for a child run), None when its workflow is a
+    placeholder. Fails on one whose columns and values it cannot read, or whose kind is not a literal."""
     found = []
     for module, source in sources.items():
         for node in ast.walk(ast.parse(source)):
-            if not (isinstance(node, ast.Constant) and isinstance(node.value, str) and "INSERT INTO runs" in node.value):
-                continue
-            where = f"{module}:{node.lineno}"
-            match = INSERT.search(node.value)
-            assert match, f"{where}: cannot read the run it writes"
-            row = dict(zip([c.strip() for c in match[1].split(",")], [v.strip() for v in match[2].split(",")]))
-            kind, workflow = row.get("kind", "?"), row.get("workflow", "?")
-            assert kind != "?", f"{where}: writes a run whose kind is not a literal"
-            literal = workflow.strip("'") if workflow.startswith("'") else None
-            found.append(("child" if kind == "'child'" else literal, kind.strip("'"), where))
+            for head in WRITER.finditer(node.value) if isinstance(node, ast.Constant) and isinstance(node.value, str) else ():
+                where = f"{module}:{node.lineno}"
+                columns, end = _listed(node.value, head.end())
+                after = VALUES.match(node.value, end)
+                values, _ = _listed(node.value, after.end()) if after else (None, end)
+                assert columns and values and len(columns) == len(values), f"{where}: cannot read the run it writes"
+                row = dict(zip((c.lower() for c in columns), values))
+                kind, workflow = row.get("kind", "?"), row.get("workflow", "?")
+                assert kind != "?", f"{where}: writes a run whose kind is not a literal"
+                literal = workflow.strip("'") if workflow.startswith("'") else None
+                found.append(("child" if kind == "'child'" else literal, kind.strip("'"), where))
     return found
+
+
+def unread_writers(sources):
+    """{module: (writers of runs its text holds, those runs_written read)} where the two differ."""
+    read = [where.rsplit(":", 1)[0] for _, _, where in runs_written(sources)]
+    return {module: (len(WRITES.findall(source)), read.count(module)) for module, source in sources.items()
+            if len(WRITES.findall(source)) != read.count(module)}
+
+
+def compared(function):
+    """The names function compares `workflow` to, one by one or in a tuple; None when it compares it to anything else or
+    matches it against patterns, which this does not read."""
+    tests = [n for n in ast.walk(function) if isinstance(n, ast.Compare) and ast.unparse(n.left) == "workflow"]
+    sides = [e for n in tests for c in n.comparators for e in (c.elts if isinstance(c, ast.Tuple) else [c])]
+    if any(isinstance(n, ast.Match) and ast.unparse(n.subject) == "workflow" for n in ast.walk(function)) \
+            or not all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in sides):
+        return None
+    return {e.value for e in sides}
 
 
 def dispatch_workflows(runs_source):
@@ -69,14 +120,13 @@ def dispatch_workflows(runs_source):
     whose other workflows it refuses."""
     call = next((n for n in ast.walk(ast.parse(runs_source))
                  if isinstance(n, ast.AsyncFunctionDef) and n.name == "_background_call"), None)
-    compared = [n for n in ast.walk(call) if isinstance(n, ast.Compare) and ast.unparse(n.left) == "workflow"] \
-        if call else []
-    guard = [c for n in compared for op, c in zip(n.ops, n.comparators) if isinstance(op, ast.NotIn)]
-    assert len(guard) == 1 and isinstance(guard[0], ast.Tuple) and guard[0].elts, (
+    names = compared(call) if call else None
+    guard = [c for n in ast.walk(call) if isinstance(n, ast.Compare) and ast.unparse(n.left) == "workflow"
+             for op, c in zip(n.ops, n.comparators) if isinstance(op, ast.NotIn)] if call else []
+    assert names and len(guard) == 1 and isinstance(guard[0], ast.Tuple), (
         "backend/runs.py: cannot read the model workflows from Harness._background_call (a `workflow not in (...)` tuple"
         " of names, the others refused); read its new dispatch here")
-    return {e.value for n in compared for c in n.comparators for e in (c.elts if isinstance(c, ast.Tuple) else [c])
-            if isinstance(e, ast.Constant)}
+    return names
 
 
 def found_kinds(sources, workflows):
@@ -114,17 +164,19 @@ def unsent_problems(unsent, contract):
 
 def scope_problems(links, contract):
     """Each record key an entry declares, read by a scope link; each key a scope link reads, declared by an entry."""
-    linked = {key for link in links for key in re.findall(r"json_each\(r\.inputs, '\$\.(\w+)'\)", link)}
+    keys = [re.findall(r"json_each\(\s*r\.inputs\s*,\s*'\$\.(\w+)'\s*\)", link) for link in links]
+    linked = {key for found in keys for key in found}
     declared = {key for entry in contract.values() for key in entry.records}
-    return [f"{name}: its record key {key} is read by no scope link" for name, entry in contract.items()
+    return [f"cannot read the input key a scope link reads: {' '.join(link.split())}"
+            for link, found in zip(links, keys) if not found] + \
+        [f"{name}: its record key {key} is read by no scope link" for name, entry in contract.items()
             for key in entry.records if key not in linked] + \
         [f"a scope link reads {key}, which no entry names as a record key" for key in sorted(linked - declared)]
 
 
 def details_problems(materials_source, contract):
     other = next(n for n in ast.parse(materials_source).body if isinstance(n, ast.FunctionDef) and n.name == "_other")
-    named = {c.value for n in ast.walk(other) if isinstance(n, ast.Compare) and ast.unparse(n.left) == "workflow"
-             for c in n.comparators if isinstance(c, ast.Constant)}
+    named = compared(other)
     assert named, "backend/materials.py: cannot read the workflows _other names"
     problems = []
     for details, listed in (("materials", set(materials._WORKFLOWS)), ("other", named)):
@@ -168,7 +220,7 @@ def test_every_kind_the_backend_writes_or_runs_has_exactly_one_entry(registered)
 def test_every_backend_module_and_every_run_written_is_read():
     sources = _sources()
     assert "db/database.py" in sources and len(sources) == len(MODULES)
-    assert len(runs_written(sources)) == sum(source.count("INSERT INTO runs") for source in sources.values())
+    assert unread_writers(sources) == {}
 
 
 def test_every_entry_has_its_fields_and_each_difference_a_reason_and_a_code_reference():
@@ -227,19 +279,36 @@ def test_planted_a_new_model_workflow_in_the_dispatch_fails_the_census(registere
     unreadable = {**sources, "runs.py": sources["runs.py"].replace(old, "if workflow not in KNOWN:")}
     with pytest.raises(AssertionError, match="cannot read the model workflows"):
         found_kinds(unreadable, registered[0])
+    first = '        if workflow == "memory":\n'
+    assert sources["runs.py"].count(first) == 1
+    matched = {**sources, "runs.py": sources["runs.py"].replace(  # a branch the comparisons do not show
+        first, '        match workflow:\n            case "summary":\n                return None\n' + first)}
+    with pytest.raises(AssertionError, match="cannot read the model workflows"):
+        found_kinds(matched, registered[0])
 
 
 def test_planted_a_child_writer_a_new_literal_kind_and_a_stale_or_missing_entry_fail_the_census(registered):
     sources = _sources()
-    planted = {**sources, "roles/council.py": (  # in a nested package
-        "def spawn(conn, ids, project, conversation, parent):\n"
-        "    conn.execute(\"INSERT INTO runs (id, project_id, conversation_id, parent_run_id, kind)\"\n"
-        "                 \" VALUES (?, ?, ?, ?, 'child')\", (ids[0], project, conversation, parent))\n"
-        "    conn.execute(\"INSERT INTO runs (id, project_id, kind, workflow, inputs)\"\n"
-        "                 \" VALUES (?, ?, 'background', 'digest', ?)\", (ids[1], project, '{}'))\n")}
+    planted = {**sources, "roles/council.py": (  # in a nested package, written in four spellings
+        "def spawn(conn, ids):\n"
+        "    conn.execute(\"insert into runs (id, project_id, conversation_id, parent_run_id, kind)\"\n"
+        "                 \" values (?, ?, ?, ?, 'child')\", ids)\n"
+        "    conn.execute(\"INSERT OR REPLACE INTO runs (id, project_id, kind, workflow) VALUES (?, ?, 'background',"
+        " 'digest')\", ids)\n"
+        "    conn.execute(\"INSERT  INTO runs (id, project_id, kind, workflow) VALUES (?, ?, 'background', 'brief')\", ids)\n"
+        "    conn.execute(\"INSERT INTO runs (id, project_id, kind, inputs, workflow)\"\n"
+        "                 \" VALUES (?, ?, 'background', json_object('a', 1), 'outline')\", ids)\n")}
     assert census_problems(CONTRACT, found_kinds(planted, registered[0])) == [
         "child: its entry says no backend module writes one, but roles/council.py:2 does",
-        "digest: found at roles/council.py:4, but it has no entry in tests/lifecycle_contract.py"]
+        "digest: found at roles/council.py:4, but it has no entry in tests/lifecycle_contract.py",
+        "brief: found at roles/council.py:5, but it has no entry in tests/lifecycle_contract.py",
+        "outline: found at roles/council.py:6, but it has no entry in tests/lifecycle_contract.py"]
+    assert unread_writers(planted) == {}
+    # A writer the scan does not read is counted, and one it cannot read fails.
+    assert unread_writers({"roles/council.py": "q = \"REPLACE INTO runs (id, kind) VALUES (?, 'child')\"\n"}) == {
+        "roles/council.py": (1, 0)}
+    with pytest.raises(AssertionError, match="roles/council.py:1: cannot read the run it writes"):
+        runs_written({"roles/council.py": "q = \"INSERT INTO runs (id, kind, workflow) VALUES (?, 'background')\"\n"})
     found = found_kinds(sources, registered[0])
     assert census_problems({**CONTRACT, "ghost": CONTRACT["title"]}, found) == [
         "ghost: stale, its entry names a run no backend module writes or runs"]
@@ -253,7 +322,20 @@ def test_planted_a_new_name_in_the_unsent_list_or_a_scope_link_removed_fails():
         "lookup: in UNSENT_WORKFLOWS, but its entry sends"]
     assert unsent_problems((*governance.UNSENT_WORKFLOWS, "digest"), CONTRACT) == [
         "digest: in UNSENT_WORKFLOWS, but it has no entry"]
+    assert unsent_problems(tuple(name for name in governance.UNSENT_WORKFLOWS if name != "merge"), CONTRACT) == [
+        "merge: its entry sends nothing, but it is not in UNSENT_WORKFLOWS"]
     kept = [link for link in deletion.SCOPE_LINKS if "'$.memory_ids'" not in link]
     assert len(kept) == len(deletion.SCOPE_LINKS) - 1
     assert scope_problems(kept, CONTRACT) == ["agent: its record key memory_ids is read by no scope link",
                                               "memory: its record key memory_ids is read by no scope link"]
+    unread = "SELECT r.id FROM runs r WHERE json_extract(r.inputs, '$.version_id') IN (SELECT id FROM material_versions)"
+    assert scope_problems([*deletion.SCOPE_LINKS, unread], CONTRACT) == [
+        f"cannot read the input key a scope link reads: {unread}"]
+
+
+def test_planted_a_workflow_the_details_name_in_a_tuple_fails():
+    source = (ROOT / "backend/materials.py").read_text()
+    old = '    if workflow == "zotero_import":\n'
+    assert source.count(old) == 1
+    planted = source.replace(old, '    if workflow in ("title",):\n        return {"conversation": None}\n' + old)
+    assert details_problems(planted, CONTRACT) == ["title: materials.py lists it as 'other', but its entry does not"]
