@@ -34,6 +34,7 @@ run kind; the merge run's ask kind only shares its workflow's name.
 
 import ast
 import asyncio
+import concurrent.futures
 import json
 import re
 
@@ -61,7 +62,10 @@ def registered(tmp_path_factory):
         async with started(tmp_path_factory.mktemp("census") / "data") as client:
             harness = client.state["harness"]
             return set(harness.workflows), set(harness.endings)
-    return asyncio.run(read())
+    # On a thread of its own: asyncio.run here would unset the event loop pytest-asyncio leaves set after an async test,
+    # which is then collected unclosed and fails whichever test is running under -W error
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, read()).result()
 
 
 def _listed(text, at):

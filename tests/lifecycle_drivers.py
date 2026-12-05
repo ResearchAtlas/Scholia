@@ -92,6 +92,7 @@ class Driver:
     committed = []  # what its effect holds at its hold point: what a run that commits as it goes has committed by then
     hold, holds = None, ()  # the hold point a scenario asks for, of those the driver offers; None: its default
     before_its_write = answer_read = None
+    leaves_a_writer = False
     restarted = 0  # the requests a graceful restart makes once a Stop has ended its run
     tightened = None  # a kind that sends nothing and declares how a tightening changes it: (its record, its effect)
 
@@ -631,6 +632,7 @@ class Archive(Local):
     a Cancel, a revocation or the app closing). Its effect is the files in its folder, by their suffix (effect); it
     makes no request."""
     applied, holds, calls = [".zip"], ("published",), None
+    leaves_a_writer = True  # a tightening stops it as it opens its next entry (test_lifecycle_contract.collected_here)
     # written without a passphrase: stopped, its file removed, its reason said (Archives)
     tightened = ([("failed", None)], "passphrase_required", [])
 

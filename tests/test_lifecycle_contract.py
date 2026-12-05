@@ -38,7 +38,9 @@ declaration (calls None, its entry sending nothing), and is not counted (`sent`)
   the export, with Delete everywhere too;
 - test_tighten, test_lock: Local only, or the review lock, while it is held: a kind that may send ends cancelled,
   revoked, with no effect; one that sends nothing goes on to its effect, as its entry's L4 difference says where it has
-  one, with its reason (an archive held inside its write: stopped, its file removed, passphrase_required) (L4);
+  one, with its reason (an archive held inside its write: stopped, its file removed, passphrase_required) (L4). The
+  error Python ignores when that archive's unentered entry writer is collected is taken and checked in the scenario
+  itself (collected_here), so no other test is charged with it;
 - test_late_result: the reply arrives after a deletion committed whose stop had not reached the run (the deletion
   written in the record alone): it applies nothing and keeps its reported cost, once, or recreates nothing of a deleted
   project; an answer to a question is refused, and the deletion's stop then reaches the run (for a merge or an offer
@@ -105,7 +107,10 @@ until then, so nothing reads them unheld there either (the index entry's L1 diff
 
 import asyncio
 import contextlib
+import gc
+import sys
 import threading
+import traceback
 
 import pytest
 
@@ -447,12 +452,20 @@ async def test_stop_after_commit(name, tmp_path):
 # Local work whose work's answer a later write applies: a Stop that lands between the two (G1c, fix batch 1).
 WRITES = [name for name in DRIVEN if getattr(lifecycle_drivers, CONTRACT[name].driver).before_its_write is not None]
 # A defect of older code, a strict expected failure until it is fixed: the lookup's write of an identifier's outcome is
-# awaited plainly (materials._look_up's write), so a Stop cancels the await and the write still commits.
+# awaited plainly (materials._look_up's write), so a Stop cancels the await and the write still commits. The same
+# plain hop, which no scenario stops, is in the lookup's `take`, `close_if_idle` and its questions' writes, the model
+# offer's `start` (a decision recorded, no download) and its questions' writes, and the merge's `ask` (a question
+# raised after a Stop); of them, only the lookup's result write changes a researcher's data.
 WRITE_GAPS = {"lookup": "a Stop during a lookup's write of an identifier's outcome stops the run but not the write"}
 
 
-@pytest.mark.parametrize("name", [pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=WRITE_GAPS[name]))
-                                  if name in WRITE_GAPS else name for name in WRITES])
+class AppliedAfterStop(AssertionError):
+    """L2: a write applied what the run's work had answered, though a Stop came before it."""
+
+
+@pytest.mark.parametrize("name", [
+    pytest.param(name, marks=pytest.mark.xfail(strict=True, raises=AppliedAfterStop, reason=WRITE_GAPS[name]))
+    if name in WRITE_GAPS else name for name in WRITES])
 async def test_stop_as_its_write_begins(name, tmp_path):
     """L2: released, the run's work has its answer, and the write that applies it waits on the writer thread before it
     reads anything (the driver's before_its_write: the terminal write for a reading and a merge, the second item's
@@ -473,7 +486,8 @@ async def test_stop_as_its_write_begins(name, tmp_path):
         assert (await stop).json() == {"run_id": run_id, "status": "cancelled"}
         await ended(client, run_id)
         assert await record(client, run_id) == [("cancelled", "researcher")]
-        assert await driver.effect(client, run_id) == committed
+        if (found := await driver.effect(client, run_id)) != committed:
+            raise AppliedAfterStop(f"{found} != {committed}")
         await costs(client, run_id)
         await through(client, watch, name, run_id)
     held_or_finished(watches)
@@ -570,12 +584,49 @@ async def reason(client, run_id):
     return found
 
 
+def ignored_writer_error(hooked):
+    """The ignored error of backups._write_zip's own safeguard: an archive stopped as it opens an entry leaves
+    pyzipper's entry writer unentered with zipped.fp set to None, so nothing more is written, and the writer's close,
+    when it is collected, finds no file to write to."""
+    frames = traceback.extract_tb(hooked.exc_traceback)
+    return isinstance(hooked.exc_value, AttributeError) and str(hooked.exc_value) == (
+        "'NoneType' object has no attribute 'write'") and type(hooked.object).__name__ == "_ZipWriteFile" \
+        and bool(frames) and frames[-1].filename.endswith("pyzipper/zipfile.py") and frames[-1].name == "close"
+
+
+@contextlib.contextmanager
+def collected_here(expected):
+    """While a scenario stops an archive mid-entry (expected: its driver's leaves_a_writer), every error Python ignores
+    (sys.unraisablehook) is taken here, not by pytest, and the garbage is collected before the scenario ends, so no
+    later test is charged with it: exactly the one ignored_writer_error is allowed, and anything else fails here."""
+    if not expected:
+        yield
+        return
+    hooked, real = [], sys.unraisablehook
+    sys.unraisablehook = hooked.append
+    try:
+        yield
+        gc.collect()
+    finally:
+        sys.unraisablehook = real
+    found = [(type(h.exc_value).__name__, str(h.exc_value), repr(h.object)) for h in hooked]
+    matched = [ignored_writer_error(h) for h in hooked]
+    hooked.clear()  # its tracebacks hold frames
+    assert matched == [True], found
+
+
 async def tightened(name, tmp_path, change):
     """L4: a kind that may send ends cancelled, revoked, with no request after and no effect (G1c item 10); one that
     sends nothing goes on to its effect (item 11), as its entry's difference says where it has one (merge's question
     asked again; an archive written without a passphrase, held inside its write, stopped, its file removed and its
     reason passphrase_required, item 12): the driver's `tightened` is (its record, its reason, its effect)."""
     driver, watches, entry = driver_of(name), [], CONTRACT[name]
+    with collected_here(driver.leaves_a_writer):
+        await tightened_held(driver, name, entry, tmp_path, change, watches)
+    held_or_finished(watches)
+
+
+async def tightened_held(driver, name, entry, tmp_path, change, watches):
     async with launched(driver, tmp_path, watches) as (client, watch):
         await driver.setup(client)
         run_id, held = await held_run(driver, client)
@@ -595,7 +646,6 @@ async def tightened(name, tmp_path, change):
                 == (driver.tightened if "L4" in entry.differs else ([("succeeded", None)], None, driver.applied))
         await costs(client, run_id)
         await through(client, watch, name, run_id)
-    held_or_finished(watches)
 
 
 @pytest.mark.parametrize("name", DRIVEN)
