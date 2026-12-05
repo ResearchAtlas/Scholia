@@ -107,6 +107,14 @@ elif scenario in ("title_after_finish", "memory_after_finish"):  # after the fin
         if active.kind == "background":
             crash()
     runs.Registry.release = release_then_crash
+elif scenario == "answer_committed":  # M3 G1f: the answer's commit has committed; the runs it held not yet started
+    ended = runs.Harness._ended
+    async def ended_then_crash(self, active, fn):
+        final = await ended(self, active, fn)
+        if active.kind == "turn":
+            crash()
+        return final
+    runs.Harness._ended = ended_then_crash
 elif scenario == "cited_after_commit":  # after the turn's primary commit, before anything else
     release = runs.Registry.release
     def release_then_crash(self, active):
@@ -149,6 +157,11 @@ async def main():
                 conversation = (await client.post("/api/conversations", json={"project_id": project})).json()["id"]
                 await client.post(f"/api/conversations/{conversation}/message/stream",
                                   json={"content": "What do minimum wages do to earnings?"})
+            elif scenario == "answer_committed":  # G1f: an untitled conversation, memory on: a title and an extraction
+                await client.post("/api/setup", json={"openrouter_key": "sk-or-test-not-a-real-key"})
+                conversation = (await client.post("/api/conversations", json={})).json()["id"]
+                await client.post(f"/api/conversations/{conversation}/message/stream",
+                                  json={"content": "For this project we use interviews"})
             elif scenario.startswith("memory"):  # S1-21a: a named conversation, so no title run beside it
                 await client.post("/api/setup", json={"openrouter_key": "sk-or-test-not-a-real-key"})
                 conversation = (await client.post("/api/conversations", json={"title": "Named"})).json()["id"]
@@ -365,6 +378,24 @@ async def test_killed_after_the_primary_commit_the_extraction_runs_once_at_the_n
         assert found == [("We use interviews.", "confirmed")] and run == [("succeeded", 1)]
         assert spending == [("settled", 0.0011, "reported")] and status == [("indexed",)]
         assert len(provider.extractions) == 1
+
+
+async def test_killed_at_the_answers_commit_before_its_runs_start_each_runs_once_at_the_next_launch(tmp_path):
+    # M3 G1f: the answer's commit holds its title and memory runs and starts them once it has committed; killed between
+    data = tmp_path / "data"
+    run_child(data, "answer_committed")
+    provider, app = await restart(data)
+    restarted_extraction(provider)
+    async with app as client:
+        await background_idle(client)
+        assert await rows(client, "SELECT r.status, t.answer IS NOT NULL FROM runs r"
+                                  " JOIN turns t ON t.run_id = r.id") == [("succeeded", 1)]
+        assert sorted(await rows(client, "SELECT workflow, status, attempts FROM runs WHERE kind = 'background'")) == [
+            ("memory", "succeeded", 1), ("title", "succeeded", 1)]
+        assert (len(provider.titles), len(provider.extractions), provider.answers) == (1, 1, [])
+        found, _, _, status = await memory_state(client)
+        assert found == [("We use interviews.", "confirmed")] and status == [("indexed",)]
+        assert await rows(client, "SELECT title, title_rev FROM conversations") == [("Recovered title", 1)]
 
 
 async def test_killed_during_the_extraction_call_restarts_it_once_and_writes_its_records_once(tmp_path):
