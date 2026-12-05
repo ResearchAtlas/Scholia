@@ -56,8 +56,8 @@ at the next commit, checks nothing until the launch's kick has returned, and sto
 runs running for the next launch by design. Before the kick: at a relaunch, search.open_index records the index runs a
 project needs (here, to embed the memory record a driver wrote) unheld, and the kick at the end of the launch holds
 them; no request is served in between. A restore's start (backend/app.py start(db, kick=False)) records them the same
-way and kicks only once the restore has committed, while the app serves requests: that path is not driven here (G1c's
-index kind).
+way and kicks only once the restore has committed, and the app refuses requests (503 restoring, backend/backups.py Gate)
+until then, so nothing reads them unheld there either; that path is not driven here (G1c's index kind).
 """
 
 import asyncio
