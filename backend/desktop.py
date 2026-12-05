@@ -426,13 +426,13 @@ def quit_question(state, locale):
     started once its run was recorded at admission), answering or waiting for an answer to its question, is said as
     cut off with Continue. A claim still in admission is not: at a shutdown it writes nothing and its message is
     refused, and it may yet start while the question is up, so no line would be true of it; nor is a stale claim,
-    whose response never started. Each background run whose record says running is said as the next launch takes it
-    (tests/lifecycle_contract.py, `restart`), unless it waits for the researcher's answer (it does nothing meanwhile,
-    and asks again after a launch): an archive ends interrupted; a model call's run on its last attempt with no
-    finished step ends interrupted (spec 6.1, rule 4); every other starts again. The idle daily backup, a restore and
-    a model download are not runs the registry holds."""
+    whose response never started. Each background run whose record says running, with no reason to stop recorded
+    (a revoked one ends cancelled at the next launch), and that is not waiting for the researcher's answer (it does
+    nothing meanwhile, and asks again after a launch), is said to stop, the next launch taking up what it can: an
+    archive's file may not be made. How much a launch takes up depends on what the run had recorded, so no more is
+    promised. The idle daily backup, a restore and a model download are not runs the registry holds. If the
+    background runs cannot be read, the turns are still asked about."""
     from backend import i18n
-    from backend.runs import BACKGROUND_ATTEMPTS
     from backend.settings import load_settings
 
     harness = state.get("harness")
@@ -440,18 +440,19 @@ def quit_question(state, locale):
         return None
     registry = harness.registry
     held = [active for active in list(registry.runs.values()) if not active.cancel_requested.is_set()]
-    ids = [active.run_id for active in held if active.kind == "background"]
-    rows = harness.db.read(lambda conn: conn.execute(
-        "SELECT workflow, attempts,"
-        " EXISTS (SELECT 1 FROM run_events e WHERE e.run_id = r.id AND e.type = 'step_finished')"
-        f" FROM runs r WHERE status = 'running' AND waiting IS NOT 'ask' AND id IN ({', '.join('?' * len(ids))})",
-        ids).fetchall()) if ids else []
-    archives = sum(workflow in ARCHIVES for workflow, _, _ in rows)
-    unfinished = sum(workflow not in harness.workflows and attempts >= BACKGROUND_ATTEMPTS and not stepped
-                     for workflow, attempts, stepped in rows)
+    background = {active.run_id for active in held if active.kind == "background"}
+    try:  # every running background run, matched here to those held: no bound on how many are held
+        rows = harness.db.read(lambda conn: conn.execute(
+            "SELECT id, workflow FROM runs WHERE kind = 'background' AND status = 'running' AND cancel_reason IS NULL"
+            " AND waiting IS NOT 'ask'").fetchall()) if background else []
+    except Exception as error:
+        log.warning("asking about turns only: the background runs could not be read (%s)", type(error).__name__)
+        rows = []
+    workflows = [workflow for run_id, workflow in rows if run_id in background]
+    archives = sum(workflow in ARCHIVES for workflow in workflows)
     counts = {"turns": sum(active.kind == "turn" and active.task is not None and active.run_id not in registry.finished
                            for active in held),
-              "again": len(rows) - archives - unfinished, "archives": archives, "unfinished": unfinished}
+              "background": len(workflows) - archives, "archives": archives}
     if not any(counts.values()):
         return None
     language = i18n.resolve_language(load_settings(harness.data_dir).values["ui"]["language"], locale)

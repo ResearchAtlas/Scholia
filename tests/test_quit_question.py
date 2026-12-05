@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -33,46 +34,45 @@ from scholia_app import KEY, FakeKeyring, MockProvider, background_idle, started
 TEXTS = {
     "en": {
         "quit.heading": "Quit Scholia?",
-        "quit.turns.one": "An answer being written will be cut off. You can continue it later.",
-        "quit.turns.other": "{count} answers being written will be cut off. You can continue them later.",
-        "quit.again.one": "A background run will stop and start again the next time Scholia opens.",
-        "quit.again.other": "{count} background runs will stop and start again the next time Scholia opens.",
-        "quit.archives.one": "A backup or export being written will stop and will not be finished.",
-        "quit.archives.other": "{count} backups or exports being written will stop and will not be finished.",
-        "quit.unfinished.one": "A background run will stop and will not be finished.",
-        "quit.unfinished.other": "{count} background runs will stop and will not be finished.",
+        "quit.turns.one": "An answer in progress will be cut off. You can continue it later.",
+        "quit.turns.other": "{count} answers in progress will be cut off. You can continue them later.",
+        "quit.background.one": "A background run will stop. Scholia takes up what it can the next time it opens.",
+        "quit.background.other":
+            "{count} background runs will stop. Scholia takes up what it can the next time it opens.",
+        "quit.archives.one": "A backup or export being written may not be finished.",
+        "quit.archives.other": "{count} backups or exports being written may not be finished.",
         "quit.confirm": "Quit",
         "quit.cancel": "Cancel",
     },
     "zh-CN": {
         "quit.heading": "要退出 Scholia 吗？",
-        "quit.turns.one": "正在生成的回答会被中断，之后可以继续。",
-        "quit.turns.other": "{count} 个正在生成的回答会被中断，之后可以继续。",
-        "quit.again.one": "一项后台任务会停止，下次打开 Scholia 时重新开始。",
-        "quit.again.other": "{count} 项后台任务会停止，下次打开 Scholia 时重新开始。",
-        "quit.archives.one": "正在写入的备份或导出会停止，不会完成。",
-        "quit.archives.other": "{count} 个正在写入的备份或导出会停止，不会完成。",
-        "quit.unfinished.one": "一项后台任务会停止，不会完成。",
-        "quit.unfinished.other": "{count} 项后台任务会停止，不会完成。",
+        "quit.turns.one": "进行中的回答会被中断，之后可以继续。",
+        "quit.turns.other": "{count} 个进行中的回答会被中断，之后可以继续。",
+        "quit.background.one": "一项后台任务会停止。下次打开 Scholia 时，能接着做的会接着做。",
+        "quit.background.other": "{count} 项后台任务会停止。下次打开 Scholia 时，能接着做的会接着做。",
+        "quit.archives.one": "正在写入的备份或导出可能无法完成。",
+        "quit.archives.other": "{count} 个正在写入的备份或导出可能无法完成。",
         "quit.confirm": "退出",
         "quit.cancel": "取消",
     },
 }
 EN = {key.split(".")[1]: TEXTS["en"][key] for key in TEXTS["en"] if key.endswith(".one")}  # each line for one
-# How the next launch takes each kind of background run (tests/lifecycle_contract.py, `restart`), as the question
-# says it.
-SAID = {"interrupted": "archives", "rules": "again", "inputs": "again", "fresh": "again"}
+# Each kind of background run (tests/lifecycle_contract.py, `restart`) as the question says it: an archive's own line
+# for the kind whose next launch ends it interrupted, the general one for every other.
+SAID = {"interrupted": "archives", "rules": "background", "inputs": "background", "fresh": "background"}
 
 
-async def _hold(harness, workflow, *, attempts=0, stepped=False, waiting=None, status="running", recorded=True):
+async def _hold(harness, workflow, *, attempts=0, stepped=False, waiting=None, status="running", reason=None,
+                recorded=True):
     """A background run of workflow, recorded (unless not) with status, held by the harness as one this process works
     on, with no task yet."""
     run_id = new_id()
 
     def record(conn):
         (general,) = conn.execute("SELECT id FROM projects WHERE kind = 'general'").fetchone()
-        conn.execute("INSERT INTO runs (id, project_id, kind, workflow, attempts, waiting, status)"
-                     " VALUES (?, ?, 'background', ?, ?, ?, ?)", (run_id, general, workflow, attempts, waiting, status))
+        conn.execute("INSERT INTO runs (id, project_id, kind, workflow, attempts, waiting, status, cancel_reason)"
+                     " VALUES (?, ?, 'background', ?, ?, ?, ?, ?)",
+                     (run_id, general, workflow, attempts, waiting, status, reason))
         if stepped:
             conn.execute("INSERT INTO run_events (run_id, seq, type, data) VALUES (?, 0, 'step_finished', '{}')",
                          (run_id,))
@@ -122,6 +122,7 @@ async def test_nothing_is_asked_when_no_work_runs(tmp_path):
         held = [stopped, finished, admitting, stale,
                 await _hold(harness, "model_offer", waiting="ask"),  # waits for the researcher, and asks again later
                 await _hold(harness, "extract", status="succeeded"),  # its final record committed, its release to come
+                await _hold(harness, "memory", reason="revoked"),  # revoked in its record: the next launch cancels it
                 await _hold(harness, "title", recorded=False)]  # held for a record not committed (record_background)
         archive = await _hold(harness, "full_backup")
         archive.cancel_requested.set()
@@ -144,16 +145,11 @@ async def test_each_kind_of_background_run_is_said_as_the_next_launch_takes_it(t
         kinds = {workflow: entry for workflow, entry in CONTRACT.items() if entry.kind == "background"}
         assert set(desktop.ARCHIVES) <= set(kinds)
         for workflow, entry in kinds.items():
+            # whatever it recorded: what a launch makes of that is not promised (attempts, a finished step)
             for attempts, stepped in ((0, False), (BACKGROUND_ATTEMPTS - 1, False), (BACKGROUND_ATTEMPTS, False),
                                       (BACKGROUND_ATTEMPTS, True)):
-                said = SAID[entry.restart]
-                # A model call's run on its last attempt with no finished step ends interrupted at the next launch
-                # (spec 6.1, rule 4); one with a finished step is finished from it (rule 2), one with an attempt left
-                # calls again (rule 3). Local work never reaches these rules.
-                if entry.restart == "rules" and attempts >= BACKGROUND_ATTEMPTS and not stepped:
-                    said = "unfinished"
                 held = await _hold(harness, workflow, attempts=attempts, stepped=stepped)
-                assert await _asked(state) == _english(EN[said]), (workflow, attempts, stepped)
+                assert await _asked(state) == _english(EN[SAID[entry.restart]]), (workflow, attempts, stepped)
                 harness.registry.release(held)
 
 
@@ -164,17 +160,15 @@ async def test_the_question_counts_each_kind_in_the_interface_language(tmp_path)
         await background_idle(client)
         state, harness = client.state, client.state["harness"]
         registry = harness.registry
-        # Every form: two turns, one run again, two archives, one not finished; then the other way round.
+        # Every form: two turns, one background run, two archives; then one turn, two background runs, one archive.
         held = [_answering(registry, "one"), _answering(registry, "two"), await _hold(harness, "extract"),
-                await _hold(harness, "full_backup"), await _hold(harness, "project_export"),
-                await _hold(harness, "title", attempts=BACKGROUND_ATTEMPTS)]
-        first = {"en": ("Quit Scholia?\n2 answers being written will be cut off. You can continue them later.\n"
-                        "A background run will stop and start again the next time Scholia opens.\n"
-                        "2 backups or exports being written will stop and will not be finished.\n"
-                        "A background run will stop and will not be finished.", "Quit", "Cancel"),
-                 "zh-CN": ("要退出 Scholia 吗？\n2 个正在生成的回答会被中断，之后可以继续。\n"
-                           "一项后台任务会停止，下次打开 Scholia 时重新开始。\n"
-                           "2 个正在写入的备份或导出会停止，不会完成。\n一项后台任务会停止，不会完成。", "退出", "取消")}
+                await _hold(harness, "full_backup"), await _hold(harness, "project_export")]
+        first = {"en": ("Quit Scholia?\n2 answers in progress will be cut off. You can continue them later.\n"
+                        "A background run will stop. Scholia takes up what it can the next time it opens.\n"
+                        "2 backups or exports being written may not be finished.", "Quit", "Cancel"),
+                 "zh-CN": ("要退出 Scholia 吗？\n2 个进行中的回答会被中断，之后可以继续。\n"
+                           "一项后台任务会停止。下次打开 Scholia 时，能接着做的会接着做。\n"
+                           "2 个正在写入的备份或导出可能无法完成。", "退出", "取消")}
         assert await _asked(state, "en-US") == first["en"]  # [ui] language "system" follows the system's language
         assert await _asked(state, "zh-Hans-CN") == first["zh-CN"]
         load_settings(data).save({"ui.language": "en"})
@@ -182,20 +176,43 @@ async def test_the_question_counts_each_kind_in_the_interface_language(tmp_path)
         load_settings(data).save({"ui.language": "zh-CN"})
         assert await _asked(state, "en-US") == first["zh-CN"]
         _let_go(registry, held)
-        held = [_answering(registry, "three"), await _hold(harness, "lookup"), await _hold(harness, "index"),
-                await _hold(harness, "project_export"), await _hold(harness, "memory", attempts=BACKGROUND_ATTEMPTS),
-                await _hold(harness, "citation_check", attempts=BACKGROUND_ATTEMPTS)]
-        second = {"en": ("Quit Scholia?\nAn answer being written will be cut off. You can continue it later.\n"
-                         "2 background runs will stop and start again the next time Scholia opens.\n"
-                         "A backup or export being written will stop and will not be finished.\n"
-                         "2 background runs will stop and will not be finished.", "Quit", "Cancel"),
-                  "zh-CN": ("要退出 Scholia 吗？\n正在生成的回答会被中断，之后可以继续。\n"
-                            "2 项后台任务会停止，下次打开 Scholia 时重新开始。\n"
-                            "正在写入的备份或导出会停止，不会完成。\n2 项后台任务会停止，不会完成。", "退出", "取消")}
+        held = [_answering(registry, "three"), await _hold(harness, "lookup"),
+                await _hold(harness, "title", attempts=BACKGROUND_ATTEMPTS), await _hold(harness, "project_export")]
+        second = {"en": ("Quit Scholia?\nAn answer in progress will be cut off. You can continue it later.\n"
+                         "2 background runs will stop. Scholia takes up what it can the next time it opens.\n"
+                         "A backup or export being written may not be finished.", "Quit", "Cancel"),
+                  "zh-CN": ("要退出 Scholia 吗？\n进行中的回答会被中断，之后可以继续。\n"
+                            "2 项后台任务会停止。下次打开 Scholia 时，能接着做的会接着做。\n"
+                            "正在写入的备份或导出可能无法完成。", "退出", "取消")}
         assert await _asked(state) == second["zh-CN"]
         load_settings(data).save({"ui.language": "en"})
         assert await _asked(state) == second["en"]
         _let_go(registry, held)
+
+
+@pytest.mark.asyncio
+async def test_any_number_of_held_runs_is_read_and_a_failed_read_still_asks_about_the_turns(tmp_path, monkeypatch,
+                                                                                            caplog):
+    async with started(tmp_path / "data") as client:
+        await background_idle(client)
+        state, harness = client.state, client.state["harness"]
+        registry = harness.registry
+        # More held ids than SQLite takes parameters (32,766): ids held for records not committed, and one recorded
+        spare = [registry.add_background(new_id()) for _ in range(40_000)]
+        held = [await _hold(harness, "extract"), _answering(registry, "one")]
+        assert await _asked(state) == ("\n".join(["Quit Scholia?", EN["turns"], EN["background"]]), "Quit", "Cancel")
+
+        def unreadable(fn):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(harness.db, "read", unreadable)
+        with caplog.at_level(logging.WARNING, logger="backend.desktop"):
+            assert await _asked(state) == _english(EN["turns"])  # turns are counted from memory
+            _let_go(registry, held[1:])
+            assert await _asked(state) is None  # nothing else is known to run: the app closes as before
+        assert sum(record.name == "backend.desktop" for record in caplog.records) == 2  # one line each
+        monkeypatch.undo()
+        _let_go(registry, [*spare, held[0]])
 
 
 def test_every_string_of_the_question_is_the_one_reviewed():
