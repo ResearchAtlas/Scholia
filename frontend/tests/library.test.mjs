@@ -77,7 +77,7 @@ test('a run is followed until it ends, and its outcome named', async () => {
   const original = globalThis.fetch;
   globalThis.fetch = async () => ({ ok: true, json: async () => ({ runs: [rows.shift()] }) });
   try {
-    const row = await followRun('r1', (current) => seen.push(current.progress), async () => {});
+    const row = await followRun('r1', (current) => seen.push(current.progress), async () => {}, () => true);
     assert.equal(row.status, 'succeeded');
     assert.deepEqual(seen, [{ done: 1, total: 4 }]);
   } finally {
@@ -797,13 +797,28 @@ test('a run that no longer exists has ended, and following stops when what follo
   let reads = 0;
   globalThis.fetch = async () => { reads += 1; return { ok: true, json: async () => ({ runs: [] }) }; };
   try {
-    assert.deepEqual(await followRun('gone', () => {}, async () => {}),
+    assert.deepEqual(await followRun('gone', () => {}, async () => {}, () => true),
       { status: 'cancelled', cancel_reason: 'revoked', result: null, run_id: 'gone' });
     assert.equal(reads, 1);
     globalThis.fetch = async () => ({ ok: true, json: async () => ({ runs: [{ status: 'running' }] }) });
     let turns = 0;
     assert.equal(await followRun('r', () => {}, async () => { turns += 1; }, () => turns < 3), null);
     assert.equal(turns, 3);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('following a run without a way to stop is refused before any request', async () => {
+  const original = globalThis.fetch;
+  let reads = 0;
+  globalThis.fetch = async () => { reads += 1; return { ok: true, json: async () => ({ runs: [{ status: 'running' }] }) }; };
+  try {
+    for (const alive of [undefined, null, true]) {
+      await assert.rejects(followRun('r', () => {}, async () => {}, alive), TypeError, String(alive));
+    }
+    await assert.rejects(followRun('r'), TypeError);
+    assert.equal(reads, 0);
   } finally {
     globalThis.fetch = original;
   }
