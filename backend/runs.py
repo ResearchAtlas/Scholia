@@ -674,8 +674,9 @@ class Harness:
         commits before it sees the request keeps that result, and the reply says so
         rather than promising a cancellation. The reply is "cancelling" if the run has not
         ended within CANCEL_WAIT_SECONDS; or at once if, when the request came, the run was
-        held here with its task still to come (a background run whose record a write is
-        recording or has just recorded: record_background, the answer's commit) and its record
+        held here with its task still to come (any background run held before its task exists:
+        start_local, record_background, record_in and the answer's commit each hold one so while
+        their write records it and until they start it) and its record
         still says running when the reply reads it, whether that task has started since or not:
         the task ends it as it starts (M3 G1f). A run held by nothing when the request came is
         asked nothing, and the reply is how it then reads: interrupted, or running if a kick has
