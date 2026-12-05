@@ -275,12 +275,16 @@ def test_every_background_run_has_a_label_in_the_list_and_both_catalogs(name):
 
 def driver_problems(contract, drivers):
     """G1b: the turn and every run that calls a model (an entry of kind turn, or ending through _finish_background
-    alone) names a driver, and each driver an entry names is a class of tests/lifecycle_drivers.py."""
+    alone) names a driver, and each driver an entry names is one of tests/lifecycle_drivers.py: a subclass of its
+    Driver that starts a run (not Driver itself, nor Cited, a base with no start, nor another class there)."""
+    def driver(name):
+        found = getattr(drivers, name, None)
+        return isinstance(found, type) and issubclass(found, drivers.Driver) and hasattr(found, "start")
     model = {name for name, entry in contract.items() if entry.kind == "turn" or entry.path == ("_finish_background",)}
-    return [f"{name}: no driver for the lifecycle scenarios" for name in contract if name in model
-            and not contract[name].driver] + \
-        [f"{name}: its driver {entry.driver} is not in tests/lifecycle_drivers.py" for name, entry in contract.items()
-         if entry.driver and not isinstance(getattr(drivers, entry.driver, None), type)]
+    return [f"{name}: no driver for the lifecycle scenarios" for name, entry in contract.items() if name in model
+            and not entry.driver] + \
+        [f"{name}: its driver {entry.driver} is not a driver of tests/lifecycle_drivers.py"
+         for name, entry in contract.items() if entry.driver and not driver(entry.driver)]
 
 
 def test_the_turn_and_every_run_that_calls_a_model_has_a_driver():
@@ -372,10 +376,14 @@ def test_planted_a_model_run_without_a_driver_or_a_driver_not_written_fails():
     import lifecycle_drivers
     planted = {**CONTRACT, "title": dataclasses.replace(CONTRACT["title"], driver=None),
                "summary": dataclasses.replace(CONTRACT["memory"], driver=None),
-               "extract": dataclasses.replace(CONTRACT["extract"], driver="Extract")}
+               "extract": dataclasses.replace(CONTRACT["extract"], driver="Extract"),
+               "lookup": dataclasses.replace(CONTRACT["lookup"], driver="Owner"),
+               "index": dataclasses.replace(CONTRACT["index"], driver="Driver"),
+               "merge": dataclasses.replace(CONTRACT["merge"], driver="Cited")}
     assert driver_problems(planted, lifecycle_drivers) == [
         "title: no driver for the lifecycle scenarios", "summary: no driver for the lifecycle scenarios",
-        "extract: its driver Extract is not in tests/lifecycle_drivers.py"]
+        *(f"{name}: its driver {named} is not a driver of tests/lifecycle_drivers.py"
+          for name, named in (("extract", "Extract"), ("lookup", "Owner"), ("index", "Driver"), ("merge", "Cited")))]
 
 
 def test_planted_a_workflow_the_details_name_in_a_tuple_fails():

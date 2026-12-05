@@ -3,12 +3,18 @@ every entry of tests/lifecycle_contract.py that has a driver (tests/lifecycle_dr
 scenario and the kind, with the owner or the case where there are several. Each driver holds its run at the model reply,
 where the run must read running where it is shown (L1: the conversation for a turn, the background-run list for others).
 
-In every scenario, from the app's start, a watch on the writer thread checks after each committed write that every run
-recorded running is held here or finished (L1: else it reads interrupted), and records which terminal path wrote each
-run's final record (L8). A run found unheld fails the scenario at its end, as Unheld, naming the run and its workflow,
-after the scenario's own checks: a case marked for that gap (raises=Unheld) still fails on any other check. The scenarios:
-- test_success: released, it ends succeeded through a path its entry names, its effect applied once, its call settled
-  at the reported cost, no reservation left open, its settled cost its reservations' (L7, L8);
+In every scenario, from the creation of each launch's harness, a watch on the writer thread records which terminal
+path wrote each run's final record (L8), and, from the launch's kick of background runs, checks after each committed
+write that every run recorded running is held here or finished (L1: else it reads interrupted). Before the kick the app
+serves no request, so nothing reads a run's status (see the note at the end). A run found unheld fails the scenario at
+its end, after the scenario's own checks, naming the run and its workflow: as AnswerUnheld when every one found is a
+title or memory run first found unheld right after the answer's commit that recorded it (G1f's gap, the one its marks
+expect), else as Unheld, which no mark expects. A marked case still fails on any other check. A run's effect (its
+driver's `effect`) includes what it records of applying it, and, for a turn, each answer its stream showed. The
+scenarios:
+- test_success: released, it ends succeeded through a path its entry names with one run_finished event, its effect
+  applied once, its call settled at the reported cost, no reservation left open, its settled cost its reservations'
+  (L7, L8);
 - test_stop: Stop while its call is out (sent), or once its step is reserved and before it is sent (unsent): cancelled,
   researcher, no effect, no request after; the sent call settled once at its estimate, the unsent step released; a
   second Stop, a kick and a graceful restart start nothing and change no run or reservation (L2, L7);
@@ -22,7 +28,8 @@ after the scenario's own checks: a case marked for that gap (raises=Unheld) stil
   written in the record alone): it applies nothing and keeps its reported cost, once, or recreates nothing of a deleted
   project; and the reply arrives after its currency mark changed (the title renamed, the citation's sentence changed):
   it applies nothing. A kind whose driver declares no mark carries none of MARKS in its inputs, and its reply applies
-  (L5);
+  (L5). test_late_result_without_citations: the same for an answer that cites nothing, so no judge call is refused
+  first and the late reply reaches the answer's commit;
 - test_finished_never_reruns: a run that succeeded makes no request after a graceful restart (6.1 recovery rule 1);
 - test_cancel_before_the_kick: a Cancel of a title or memory run between the answer's commit and the turn's end (G1f).
 
@@ -34,16 +41,22 @@ What they do not prove:
 - runs of several steps or batches: one answer step and its judge, one title, one extraction, one check batch;
 - the agent's scope through a compaction summary (summary_memory): its memory owner is a record the request recalled,
   revoked through memory_ids (tests/test_compaction.py covers summaries);
-- the title run an agent's or a citation check's answer would commit: their conversations are titled. The citation
-  check's project has memory off, so its answer commits no extraction either; the agent's has memory on, for its memory
-  owner, so an agent scenario whose answer commits meets G1f's gap through that answer's extraction run;
+- the title and memory runs an agent's or a citation check's answer would commit: their conversations are titled and
+  their projects have memory off, but for the agent's memory owner, whose answer never commits;
 - whether a deleted project's run was stopped at once: the project's deletion takes the run, its reservations and the
   project, and a reply that arrives then is dropped, so a deletion that stopped nothing ends the same;
 - a citation's sentence changed by the app: no request changes one in place, so the scenario writes it;
+- an effect applied twice where the second leaves nothing the first did not: the citation check's verdict written twice
+  leaves the same row, and an extraction applied twice whose memory_proposed event counts the first application finds
+  its record a duplicate and writes nothing; neither records anything a single application does not;
 - other runs at a restart: a launch may start local work it is asked for (an index run embedding a memory record), so
   a run new at the restart is allowed if it sends nothing.
 The watch reads the registry from the writer thread while the event loop may change it; it sees a run left unheld only
-at the next commit, and stops at the app's shutdown, which leaves runs running for the next launch by design.
+at the next commit, checks nothing before the launch's kick, and stops at the app's shutdown, which leaves runs running
+for the next launch by design. Before the kick: at a relaunch, search.open_index records the index runs a project needs
+(here, to embed the memory record a driver wrote) unheld, and the kick at the end of the launch holds them; no request
+is served in between. A restore's start (backend/app.py start(db, kick=False)) records them the same way and kicks only
+once the restore has committed, while the app serves requests: that path is not driven here (G1c's index kind).
 """
 
 import asyncio
@@ -54,6 +67,7 @@ import pytest
 
 import lifecycle_drivers
 from backend import governance
+from backend.runs import Harness
 from backend.db.deletion import KINDS
 from lifecycle_contract import CONTRACT
 from lifecycle_drivers import COST
@@ -75,15 +89,18 @@ class Unheld(AssertionError):
     """L1: a run recorded running after a commit, neither held here nor finished: it reads interrupted."""
 
 
-UNHELD = pytest.mark.xfail(strict=True, raises=Unheld, reason=(
+class AnswerUnheld(Unheld):
+    """Unheld, every run found being a title or memory run first found right after the answer's commit recorded it."""
+
+
+UNHELD = pytest.mark.xfail(strict=True, raises=AnswerUnheld, reason=(
     "G1f: the answer's commit (backend/runs.py Harness._commit_answer) records its title and memory runs running and"
     " unheld; they are held only when the turn's end kicks background runs, and read interrupted until then"))
 
 
-def g1f(name, answered):
-    """G1f's gap, where a turn's answer commits a title or an extraction run: every title and memory scenario, and an
-    agent scenario whose answer commits (its project's memory is on)."""
-    return [UNHELD] if name in ("title", "memory") or name == "agent" and answered else []
+def g1f(name):
+    """G1f's gap: every title and memory scenario starts its run from an answer's commit."""
+    return [UNHELD] if name in ("title", "memory") else []
 
 
 def owner_names(entry):
@@ -91,21 +108,20 @@ def owner_names(entry):
     return list(dict.fromkeys([*entry.owners, *(RECORD_OWNERS[key] for key in entry.records)]))
 
 
-ANSWERED = [pytest.param(name, marks=g1f(name, True)) for name in DRIVEN]  # scenarios whose answer, if any, commits
-STOPPED = [pytest.param(name, marks=g1f(name, False)) for name in DRIVEN]  # scenarios whose run is stopped
-OWNERS = [pytest.param(name, owner, marks=g1f(name, False)) for name in DRIVEN for owner in owner_names(CONTRACT[name])]
+NAMES = [pytest.param(name, marks=g1f(name)) for name in DRIVEN]
+OWNERS = [pytest.param(name, owner, marks=g1f(name)) for name in DRIVEN for owner in owner_names(CONTRACT[name])]
 
 
 class Watch:
-    """The app's writer, watched: after each commit, the runs recorded running that are neither held nor finished
-    (`unheld`, until the app shuts down); each run's terminal path (`paths`, written in transactions that committed);
-    and, once `pause` names a query, the writer waits after the first commit after which it finds a run (`found`) until
-    `go` is set."""
+    """A harness's writer, watched: after each commit from the launch's kick until the app shuts down, the runs
+    recorded running that are neither held nor finished (`unheld`: {run id: (workflow, whether G1f's gap explains it)},
+    as at the commit it is first found after); each run's terminal path (`paths`, written in transactions that
+    committed); and, once `pause` names a query, the writer waits after the first commit after which it finds a run
+    (`found`) until `go` is set."""
 
-    def __init__(self, client):
-        db, harness = client.state["db"], client.state["harness"]
-        registry = harness.registry
-        self.unheld, self.paths, self.pause, self.found = [], {}, None, None
+    def __init__(self, harness):
+        db, registry = harness.db, harness.registry
+        self.registry, self.unheld, self.paths, self.pause, self.found = registry, {}, {}, None, None
         self.paused, self.go = threading.Event(), threading.Event()
         written = []  # (run id, path) in the transaction under way
         real = db._transaction
@@ -116,10 +132,12 @@ class Watch:
             for run_id, path in written:
                 self.paths.setdefault(run_id, []).append(path)
             conn = db._conn
-            if not registry.closed:
-                self.unheld += [(run_id, workflow) for run_id, workflow in
-                                conn.execute("SELECT id, workflow FROM runs WHERE status = 'running'").fetchall()
-                                if not registry.is_active(run_id) and run_id not in registry.finished]
+            answered = {run_id for run_id, path in written if path == "_commit_answer"}
+            if harness.kicked and not registry.closed:  # no request is served before the kick, nor after the shutdown
+                for run_id, workflow, source in conn.execute(
+                        "SELECT id, workflow, source_turn_id FROM runs WHERE status = 'running'").fetchall():
+                    if not registry.is_active(run_id) and run_id not in registry.finished:
+                        self.unheld.setdefault(run_id, (workflow, workflow in ("title", "memory") and source in answered))
             if self.pause is not None and (row := conn.execute(self.pause).fetchone()) is not None:
                 self.pause, self.found = None, row[0]
                 self.paused.set()
@@ -149,23 +167,32 @@ class Watch:
 
 def held_or_finished(watches):
     """Item 2, last in each scenario."""
-    unheld = list(dict.fromkeys(found for watch in watches for found in watch.unheld))
+    unheld = {run_id: found for watch in watches for run_id, found in watch.unheld.items()}
     if unheld:
-        raise Unheld("recorded running after a commit, neither held nor finished, so it reads interrupted: "
-                     + ", ".join(f"run {run_id} ({workflow})" for run_id, workflow in unheld))
+        raise (AnswerUnheld if all(gap for _, gap in unheld.values()) else Unheld)(
+            "recorded running after a commit, neither held nor finished, so it reads interrupted: "
+            + ", ".join(f"run {run_id} ({workflow})" for run_id, (workflow, _) in unheld.items()))
 
 
 @contextlib.asynccontextmanager
 async def launched(driver, tmp_path, watches, again=False):
-    """The driver's app, watched from its start."""
-    async with driver.app(tmp_path, again) as client:
-        watches.append(Watch(client))
-        try:
-            yield client, watches[-1]
-            if (stream := getattr(driver, "stream", None)) is not None:  # a turn's response, ended with its turn
-                await stream
-        finally:
-            watches[-1].go.set()  # a scenario that failed with the writer paused does not keep it waiting
+    """The driver's app, its harness watched from its creation, before the launch's recovery and kick."""
+    def watched(harness, *args, **kwargs):
+        created(harness, *args, **kwargs)
+        watches.append(Watch(harness))
+    created, Harness.__init__ = Harness.__init__, watched
+    try:
+        async with driver.app(tmp_path, again) as client:
+            Harness.__init__ = created
+            assert watches[-1].registry is client.state["harness"].registry  # this launch's own
+            try:
+                yield client, watches[-1]
+                if (stream := getattr(driver, "stream", None)) is not None:  # a turn's response, ended with its turn
+                    await stream
+            finally:
+                watches[-1].go.set()  # a scenario that failed with the writer paused does not keep it waiting
+    finally:
+        Harness.__init__ = created
 
 
 def driver_of(name):
@@ -229,10 +256,13 @@ async def costs(client, run_id):
     assert cost == pytest.approx(sum(usd for status, usd in found if status == "settled")), (cost, found)
 
 
-def through(watch, name, run_id):
-    """Items 17 and L8: its final record was written once, through a terminal path its entry names."""
+async def through(client, watch, name, run_id):
+    """Items 17 and L8: its final record was written once, through a terminal path its entry names, with one
+    run_finished event."""
     paths = watch.paths.get(run_id, [])
     assert len(paths) == 1 and paths[0] in CONTRACT[name].path, (name, paths)
+    assert await rows(client, "SELECT count(*) FROM run_events WHERE run_id = ? AND type = 'run_finished'", run_id) == [
+        (1,)]
 
 
 async def snapshot(client):
@@ -248,7 +278,7 @@ async def unchanged(client, before):
     assert sorted(reservations) == sorted(before[1])
 
 
-@pytest.mark.parametrize("name", ANSWERED)
+@pytest.mark.parametrize("name", NAMES)
 async def test_success(name, tmp_path):
     driver, watches = driver_of(name), []
     async with launched(driver, tmp_path, watches) as (client, watch):
@@ -262,12 +292,12 @@ async def test_success(name, tmp_path):
         assert await driver.effect(client, run_id) == driver.applied
         assert await reservation(client, held) == [("settled", "reported", COST)]
         await costs(client, run_id)
-        through(watch, name, run_id)
+        await through(client, watch, name, run_id)
     held_or_finished(watches)
 
 
 @pytest.mark.parametrize("when", ["sent", "unsent"])
-@pytest.mark.parametrize("name", STOPPED)
+@pytest.mark.parametrize("name", NAMES)
 async def test_stop(name, when, tmp_path):
     driver, watches = driver_of(name), []
     async with launched(driver, tmp_path, watches) as (client, watch):
@@ -299,7 +329,7 @@ async def test_stop(name, when, tmp_path):
         assert await reservation(client, held) == (await estimated(client, held) if when == "sent" else
                                                    [("released", None, None)])
         await costs(client, run_id)
-        through(watch, name, run_id)
+        await through(client, watch, name, run_id)
         before = await snapshot(client)
         assert (await client.post(f"/api/runs/{run_id}/cancel")).json() == {"run_id": run_id, "status": "cancelled"}
         await harness.kick_background()
@@ -313,7 +343,7 @@ async def test_stop(name, when, tmp_path):
     held_or_finished(watches)
 
 
-@pytest.mark.parametrize("name", ANSWERED)
+@pytest.mark.parametrize("name", NAMES)
 async def test_stop_after_commit(name, tmp_path):
     driver, watches = driver_of(name), []
     async with launched(driver, tmp_path, watches) as (client, watch):
@@ -332,7 +362,7 @@ async def test_stop_after_commit(name, tmp_path):
         assert await record(client, run_id) == [("succeeded", None)]
         assert await driver.effect(client, run_id) == driver.applied
         await costs(client, run_id)
-        through(watch, name, run_id)
+        await through(client, watch, name, run_id)
     held_or_finished(watches)
 
 
@@ -345,7 +375,7 @@ async def gone(client, owner):
 async def test_delete_owner(name, owner, tmp_path):
     driver, watches = driver_of(name), []
     async with launched(driver, tmp_path, watches) as (client, watch):
-        await driver.setup(client)
+        await driver.setup(client, owner)
         run_id, held = await held_run(driver, client)
         owners = driver.owners(client)
         assert list(owners) == owner_names(CONTRACT[name])  # the driver deletes each declared owner
@@ -362,7 +392,7 @@ async def test_delete_owner(name, owner, tmp_path):
         if found:
             assert found == [("cancelled", "revoked")]
             await costs(client, run_id)
-            through(watch, name, run_id)
+            await through(client, watch, name, run_id)
         else:
             assert owner in WENT_WITH
         if owner == "project":  # its spending goes with it, and nothing of it is recreated
@@ -393,27 +423,40 @@ async def tightened(name, tmp_path, change):
         assert await driver.effect(client, run_id) == []
         assert await reservation(client, held) == await estimated(client, held)
         await costs(client, run_id)
-        through(watch, name, run_id)
+        await through(client, watch, name, run_id)
     held_or_finished(watches)
 
 
-@pytest.mark.parametrize("name", STOPPED)
+@pytest.mark.parametrize("name", NAMES)
 async def test_tighten(name, tmp_path):
     await tightened(name, tmp_path, lambda client, project: client.post(
         f"/api/projects/{project}/sensitivity", json={"level": "local_only"}))
 
 
-@pytest.mark.parametrize("name", STOPPED)
+@pytest.mark.parametrize("name", NAMES)
 async def test_lock(name, tmp_path):
     await tightened(name, tmp_path, lambda client, project: client.post(
         f"/api/projects/{project}/review-lock", json={"locked": True, "venue": "apa"}))
 
 
-@pytest.mark.parametrize("name, case", OWNERS + [pytest.param(name, "mark", marks=g1f(name, True)) for name in DRIVEN])
+@pytest.mark.parametrize("name, case", OWNERS + [pytest.param(name, "mark", marks=g1f(name)) for name in DRIVEN])
 async def test_late_result(name, case, tmp_path):
-    driver, watches = driver_of(name), []
+    await late(driver_of(name), name, case, tmp_path)
+
+
+@pytest.mark.parametrize("name, case", [("agent", owner) for owner in owner_names(CONTRACT["agent"])])
+async def test_late_result_without_citations(name, case, tmp_path):
+    """An answer that cites nothing calls no judge, whose dispatch check would refuse first: the late reply reaches the
+    answer's commit (Harness._commit_answer), which must apply nothing."""
+    driver = driver_of(name)
+    driver.answer = lifecycle_drivers.UNCITED
+    await late(driver, name, case, tmp_path)
+
+
+async def late(driver, name, case, tmp_path):
+    watches = []
     async with launched(driver, tmp_path, watches) as (client, watch):
-        await driver.setup(client)
+        await driver.setup(client, None if case == "mark" else case)
         run_id, held = await held_run(driver, client)
         project = driver.project
         before = driver.calls(client)
@@ -429,7 +472,7 @@ async def test_late_result(name, case, tmp_path):
             await ended(client, run_id)
             assert await driver.effect(client, run_id) == []
             assert await reservation(client, held) == [("settled", "reported", COST)]
-            through(watch, name, run_id)
+            await through(client, watch, name, run_id)
         else:
             assert run_id in await driver.owners(client)[case](revoke=False)  # revoked, or deleted, in the record
             driver.release()
@@ -446,11 +489,11 @@ async def test_late_result(name, case, tmp_path):
                 assert await reservation(client, held) == [("settled", "reported", COST)]
                 if found:
                     await costs(client, run_id)
-                    through(watch, name, run_id)
+                    await through(client, watch, name, run_id)
     held_or_finished(watches)
 
 
-@pytest.mark.parametrize("name", ANSWERED)
+@pytest.mark.parametrize("name", NAMES)
 async def test_finished_never_reruns(name, tmp_path):
     driver, watches = driver_of(name), []
     async with launched(driver, tmp_path, watches) as (client, watch):
@@ -467,7 +510,11 @@ async def test_finished_never_reruns(name, tmp_path):
     held_or_finished(watches)
 
 
-@pytest.mark.xfail(strict=True, reason=(
+class CancelIgnored(AssertionError):
+    """The run a Cancel was pressed for before the turn's end was answered interrupted, started, and applied its effect."""
+
+
+@pytest.mark.xfail(strict=True, raises=CancelIgnored, reason=(
     "G1f: a Cancel of a title or memory run between the answer's commit and the turn's end is answered interrupted"
     " (backend/runs.py Harness.cancel finds no held run and answers the derived status), and the turn's end then starts"
     " it anyway (Harness.kick_background reads no Stop): it sends its request, ends succeeded and applies its effect"))
@@ -491,6 +538,10 @@ async def test_cancel_before_the_kick(name, tmp_path):
         await background_idle(client)
         starting.cancel()  # its request never comes once the run is stopped
         await asyncio.gather(starting, return_exceptions=True)
+        seen = (reply["status"], await record(client, run_id), driver.calls(client) - before,
+                await driver.effect(client, run_id))
+        if seen == ("interrupted", [("succeeded", None)], 1, driver.applied):
+            raise CancelIgnored(f"answered, recorded, requests sent, effect: {seen}")
         assert reply["status"] != "interrupted"
         assert await record(client, run_id) == [("cancelled", "researcher")]
         assert driver.calls(client) == before

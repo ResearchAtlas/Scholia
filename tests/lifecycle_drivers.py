@@ -7,15 +7,18 @@ A driver gives:
 - app(path, again=False): the app on path's data folder, an async context manager yielding its client. The first
   launch stores the key; a launch again (a graceful restart) keeps the driver's keyring, so a run started at launch
   could call, and answers with a fresh provider, so it counts only the requests made since;
-- setup(client): the project, conversation and records the run works on;
+- setup(client, owner=None): the project, conversation and records the run works on; owner names the owner a
+  scenario will delete, for a driver that sets one up only when it is needed (the agent's memory record);
 - start(client) -> run id: starts the run and returns once its model request has reached the provider, held there;
 - release(): lets the held reply go, reporting COST;
-- effect(client, run_id): what the run applied, [] when nothing; `applied` is what a success applies, once;
+- effect(client, run_id): what the run applied, and what it recorded applying, [] when nothing; `applied` is what
+  a success applies, once;
 - owners(client) -> {name: Owner}: its declared owners and the records in its scope; `await owner()` deletes one;
 - calls(client): the model requests of this kind made so far;
 - changed: None, or changed(client), which changes the run's currency mark (L5).
-L9's holds(client) is a slot for S1-25 and is not built. No pytest here: a crash child imports this file (G1d). The
-test modules it imports for their doubles import pytest; nothing of pytest is used.
+L9's holds(client) is a slot for S1-25 and is not built. No pytest API is used here, so a crash child can drive these
+(G1d); but the test modules it imports for their doubles (network_guard.py, test_search.py and others) import pytest,
+so the child must run where pytest is installed: the project's virtualenv, as the tests do.
 """
 
 import asyncio
@@ -27,7 +30,7 @@ from backend.db import deletion
 from backend.local_helper import EMBEDDING, Config
 from cited import ANSWER, Provider, conversation_in, rows, with_papers
 from network_guard import allow_subprocess
-from scholia_app import FakeKeyring, MockProvider, send, started
+from scholia_app import FakeKeyring, MockProvider, events, send, started
 from test_local_helper import PIN, WEIGHTS, Fake
 from test_materials import project_of
 from test_memory import set_project
@@ -35,6 +38,7 @@ from test_search import WAGES, Remote
 
 COST = 0.0007  # what a held reply reports
 QUESTION = "What do minimum wages do to earnings?"
+UNCITED = "Minimum wages raise the earnings of low-paid workers."  # an answer that cites nothing
 CANDIDATE = {"type": "decision", "content": "We study minimum wages.", "status": "proposed", "span": "", "replaces": ""}
 DELETE = {"project": "/api/projects/{}", "conversation": "/api/conversations/{}", "material": "/api/materials/{}",
           "memory": "/api/memory/{}?version=1"}
@@ -119,23 +123,35 @@ class Cited(Driver):
 
 
 class Agent(Cited):
-    """A turn, held at its answer's call; its request carries the paper (its evidence) and the memory record."""
-    workflow, applied = "agent", [(ANSWER, 1)]
+    """A turn, held at its answer's call; its request carries the paper (its evidence). Memory is on in its project
+    only for its memory owner, a record the turn recalls, so no other scenario's answer commits an extraction run.
+    `answer` cites the paper, so a judge call follows it; a scenario may set UNCITED, which calls none."""
+    workflow, answer, record = "agent", ANSWER, None
 
-    async def setup(self, client):
-        await self.papered(client, memory_on=True)
-        await self.remembered(client)
+    @property
+    def applied(self):
+        return [(self.answer, self.answer.count("[S1.1]")), ("shown", self.answer)]
+
+    async def setup(self, client, owner=None):
+        await self.papered(client, memory_on=owner == "memory")
+        if owner == "memory":
+            await self.remembered(client)
 
     async def start(self, client):
-        self.provider.answer_text = lambda body: self.held(self.provider.answer(ANSWER, cost=COST))
+        self.provider.answer_text = lambda body: self.held(self.provider.answer(self.answer, cost=COST))
         self.stream = asyncio.create_task(client.post(f"/api/conversations/{self.conversation}/message/stream",
                                                       json={"content": QUESTION}))
         return await self.reached(client)
 
     async def effect(self, client, run_id):
-        return await rows(client, "SELECT json_extract(answer, '$.text'), (SELECT count(*) FROM citations"
-                                  " WHERE owner_kind = 'answer' AND owner_id = run_id) FROM turns"
-                                  " WHERE run_id = ? AND result_saved = 1", run_id)
+        """The answer the turn saved, its citations counted, and, once it has ended, each answer its stream showed."""
+        saved = await rows(client, "SELECT json_extract(answer, '$.text'), (SELECT count(*) FROM citations"
+                                   " WHERE owner_kind = 'answer' AND owner_id = run_id) FROM turns"
+                                   " WHERE run_id = ? AND result_saved = 1", run_id)
+        if client.state["harness"].registry.is_active(run_id):
+            return saved
+        return saved + [("shown", event["content"]) for event in events(await self.stream)
+                        if event["type"] == "chat_response"]
 
     def owners(self, client):
         return {"project": Owner(client, "project", self.project),
@@ -157,7 +173,7 @@ class Title(Driver):
         async with started(path / "data", self.provider, keyring=self.keyring, setup=not again) as client:
             yield client
 
-    async def setup(self, client):
+    async def setup(self, client, owner=None):
         self.project = await project_of(client)
         await set_project(client, self.project, {"memory.enabled": False})
         self.conversation = (await client.post("/api/conversations", json={"project_id": self.project})).json()["id"]
@@ -186,9 +202,11 @@ class Title(Driver):
 
 class Memory(Cited):
     """An extraction, held at its call; its request carries the answer's paper and the memory record, as related."""
-    workflow, applied = "memory", [(CANDIDATE["content"], "proposed")]
+    workflow = "memory"
+    applied = [(CANDIDATE["content"], "proposed"),
+               {"confirmed": 0, "inferred": 0, "proposed": 1, "replaced": 0, "duplicates": 0}]
 
-    async def setup(self, client):
+    async def setup(self, client, owner=None):
         await self.papered(client, memory_on=True)
         await self.remembered(client)
 
@@ -199,7 +217,11 @@ class Memory(Cited):
         return await self.reached(client)
 
     async def effect(self, client, run_id):
-        return await rows(client, "SELECT content, status FROM memory_records WHERE content = ?", CANDIDATE["content"])
+        """The record written, and what each memory_proposed event of the run counts (a second application of the same
+        reply writes no record, but counts it a duplicate)."""
+        written = await rows(client, "SELECT content, status FROM memory_records WHERE content = ?", CANDIDATE["content"])
+        return written + [json.loads(data)["counts"] for (data,) in await rows(
+            client, "SELECT data FROM run_events WHERE run_id = ? AND type = 'memory_proposed'", run_id)]
 
     def owners(self, client):
         return {"project": Owner(client, "project", self.project),
@@ -215,7 +237,7 @@ class CitationCheck(Cited):
     """A support check of an answer's citation (POST /api/citations/check), held at its judge's call."""
     workflow = "citation_check"
 
-    async def setup(self, client):
+    async def setup(self, client, owner=None):
         await self.papered(client, memory_on=False)
         self.turn = (await send(client, self.conversation, QUESTION))[0]["run_id"]
         [(self.citation,)] = await rows(client, "SELECT id FROM citations WHERE owner_id = ?", self.turn)
