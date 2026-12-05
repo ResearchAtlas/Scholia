@@ -3,15 +3,15 @@ every entry of tests/lifecycle_contract.py that has a driver (tests/lifecycle_dr
 scenario and the kind, with the owner or the case where there are several. Each driver holds its run at the model reply,
 where the run must read running where it is shown (L1: the conversation for a turn, the background-run list for others).
 
-In every scenario, from the creation of each launch's harness, a watch on the writer thread records which terminal
-path wrote each run's final record (L8), and, from the launch's kick of background runs, checks after each committed
-write that every run recorded running is held here or finished (L1: else it reads interrupted). Before the kick the app
-serves no request, so nothing reads a run's status (see the note at the end). A run found unheld fails the scenario at
-its end, after the scenario's own checks, naming the run and its workflow: as AnswerUnheld when every one found is a
-title or memory run first found unheld right after the answer's commit that recorded it (G1f's gap, the one its marks
-expect), else as Unheld, which no mark expects. A marked case still fails on any other check. A run's effect (its
-driver's `effect`) includes what it records of applying it, and, for a turn, each answer its stream showed. The
-scenarios:
+In every scenario, from the creation of each launch's harness, a watch on the writer thread records which terminal path
+wrote each run's final record (L8), and, once the launch's kick of background runs has returned, checks after each
+committed write that every run recorded running is held here or finished (L1: else it reads interrupted). Before the
+kick the app serves no request, so nothing reads a run's status (see the note at the end). A run found unheld fails the
+scenario at its end, after the scenario's own checks, naming the run and its workflow: as AnswerUnheld when every one
+found is a run of the scenario's own workflow first found unheld right after the answer's commit that recorded it (G1f's
+gap, the one the title and memory scenarios' marks expect), else as Unheld, which no mark expects. A marked case still
+fails on any other check. A run's effect (its driver's `effect`) includes what it records of applying it, and, for a
+turn, each answer its stream showed. The scenarios:
 - test_success: released, it ends succeeded through a path its entry names with one run_finished event, its effect
   applied once, its call settled at the reported cost, no reservation left open, its settled cost its reservations'
   (L7, L8);
@@ -52,11 +52,12 @@ What they do not prove:
 - other runs at a restart: a launch may start local work it is asked for (an index run embedding a memory record), so
   a run new at the restart is allowed if it sends nothing.
 The watch reads the registry from the writer thread while the event loop may change it; it sees a run left unheld only
-at the next commit, checks nothing before the launch's kick, and stops at the app's shutdown, which leaves runs running
-for the next launch by design. Before the kick: at a relaunch, search.open_index records the index runs a project needs
-(here, to embed the memory record a driver wrote) unheld, and the kick at the end of the launch holds them; no request
-is served in between. A restore's start (backend/app.py start(db, kick=False)) records them the same way and kicks only
-once the restore has committed, while the app serves requests: that path is not driven here (G1c's index kind).
+at the next commit, checks nothing until the launch's kick has returned, and stops at the app's shutdown, which leaves
+runs running for the next launch by design. Before the kick: at a relaunch, search.open_index records the index runs a
+project needs (here, to embed the memory record a driver wrote) unheld, and the kick at the end of the launch holds
+them; no request is served in between. A restore's start (backend/app.py start(db, kick=False)) records them the same
+way and kicks only once the restore has committed, while the app serves requests: that path is not driven here (G1c's
+index kind).
 """
 
 import asyncio
@@ -113,15 +114,21 @@ OWNERS = [pytest.param(name, owner, marks=g1f(name)) for name in DRIVEN for owne
 
 
 class Watch:
-    """A harness's writer, watched: after each commit from the launch's kick until the app shuts down, the runs
-    recorded running that are neither held nor finished (`unheld`: {run id: (workflow, whether G1f's gap explains it)},
-    as at the commit it is first found after); each run's terminal path (`paths`, written in transactions that
-    committed); and, once `pause` names a query, the writer waits after the first commit after which it finds a run
-    (`found`) until `go` is set."""
+    """A harness's writer, watched: after each commit from the return of the launch's kick until the app shuts down, the
+    runs recorded running that are neither held nor finished (`unheld`: {run id: (workflow, whether G1f's gap explains
+    it: a run of `workflow`, the scenario's own, that the answer's commit recorded)}, as at the commit it is first found
+    after); each run's terminal path (`paths`, written in transactions that committed); and, once `pause` names a query,
+    the writer waits after the first commit after which it finds a run (`found`) until `go` is set."""
 
-    def __init__(self, harness):
+    def __init__(self, harness, workflow):
         db, registry = harness.db, harness.registry
         self.registry, self.unheld, self.paths, self.pause, self.found = registry, {}, {}, None, None
+        self.kicked = False  # set once the launch's kick has returned, its runs held
+
+        async def kick(_real=harness.kick_background):
+            await _real()
+            self.kicked = True
+        harness.kick_background = kick
         self.paused, self.go = threading.Event(), threading.Event()
         written = []  # (run id, path) in the transaction under way
         real = db._transaction
@@ -133,11 +140,11 @@ class Watch:
                 self.paths.setdefault(run_id, []).append(path)
             conn = db._conn
             answered = {run_id for run_id, path in written if path == "_commit_answer"}
-            if harness.kicked and not registry.closed:  # no request is served before the kick, nor after the shutdown
-                for run_id, workflow, source in conn.execute(
+            if self.kicked and not registry.closed:  # no request is served before the kick, nor after the shutdown
+                for run_id, run, source in conn.execute(
                         "SELECT id, workflow, source_turn_id FROM runs WHERE status = 'running'").fetchall():
                     if not registry.is_active(run_id) and run_id not in registry.finished:
-                        self.unheld.setdefault(run_id, (workflow, workflow in ("title", "memory") and source in answered))
+                        self.unheld.setdefault(run_id, (run, run == workflow and source in answered))
             if self.pause is not None and (row := conn.execute(self.pause).fetchone()) is not None:
                 self.pause, self.found = None, row[0]
                 self.paused.set()
@@ -179,7 +186,7 @@ async def launched(driver, tmp_path, watches, again=False):
     """The driver's app, its harness watched from its creation, before the launch's recovery and kick."""
     def watched(harness, *args, **kwargs):
         created(harness, *args, **kwargs)
-        watches.append(Watch(harness))
+        watches.append(Watch(harness, driver.workflow))
     created, Harness.__init__ = Harness.__init__, watched
     try:
         async with driver.app(tmp_path, again) as client:
