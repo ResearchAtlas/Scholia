@@ -602,8 +602,8 @@ def register(harness, state):
             return
         try:
             destination, restored = conn.execute(
-                "SELECT json_extract(inputs, '$.destination'), json_extract(inputs, '$.restored') FROM runs WHERE id = ?",
-                (active.run_id,)).fetchone()
+                "SELECT json_extract(inputs, '$.destination'), json_extract(inputs, '$.restored') FROM runs"
+                " WHERE id = ?", (active.run_id,)).fetchone()
             if not restored:
                 _start_removal(destination, active.run_id)
         except Exception as error:  # a record it cannot read (text that does not decode, say): no removal

@@ -2225,7 +2225,8 @@ async def test_an_unfinished_archive_run_cancelled_before_its_restart_did_anythi
     assert status == "cancelled" and not at.exists()
 
 
-async def test_a_cancel_finds_the_run_ended_and_a_quit_before_the_unlink_leaves_the_file_for_good(tmp_path, monkeypatch):
+async def test_a_cancel_finds_the_run_ended_and_a_quit_before_the_unlink_leaves_the_file_for_good(tmp_path,
+                                                                                                   monkeypatch):
     data, folder = tmp_path / "data", tmp_path / "chosen"
     folder.mkdir()
     [run_id] = await left_running(data, str(folder))
@@ -2266,7 +2267,8 @@ async def test_a_record_whose_folder_does_not_decode_ends_its_run_interrupted_an
     assert "temporary file was left (OperationalError)" in caplog.text and "/tmp/ab" not in caplog.text
     async with started(data, setup=False) as client:  # the next launch finds it ended: not restarted
         assert await rows(client, "SELECT status, (SELECT count(*) FROM run_events WHERE run_id = ? AND"
-                                  " type = 'run_finished') FROM runs WHERE id = ?", run_id, run_id) == [("interrupted", 1)]
+                                  " type = 'run_finished') FROM runs WHERE id = ?",
+                          run_id, run_id) == [("interrupted", 1)]
     assert calls == []
 
 
