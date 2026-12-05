@@ -6,7 +6,8 @@ bulk deletion (backup_before_deletion). purge() takes them out of deleted data's
 Full backups and project exports are zip files in a folder the researcher chose,
 written by background runs (`register`): the request checks what it can and answers with the
 run's id, and the run's progress, Cancel and result show in the background-run list. Each is
-written under a temporary name and renamed when complete. One that holds a Private
+written under a temporary name of its run's and renamed when complete; the launch that finds the run
+unfinished removes that name (_remove_temporary). One that holds a Private
 or Local only project is AES-encrypted with the researcher's passphrase (pyzipper)
 and refused without one; others are plain zip files. Neither holds a stored key, the
 logs or the lock file, and every config.toml in them keeps only the settings the app
@@ -30,6 +31,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import uuid
 from datetime import UTC, datetime
@@ -555,11 +557,13 @@ async def full_backup(body: FullBackup, request: Request):
 
 def register(harness, state):
     """Full backups and project exports as the harness's local background work. The passphrase is
-    held in memory only, so a run a restart left unfinished ends interrupted. A run holds
+    held in memory only, so a run a restart left unfinished ends interrupted, once the temporary file
+    it was writing is removed (_remove_left; no live writer of it can be left by then). A run holds
     backups_lock while it writes, as every backup, restore and export does."""
 
     async def archive(harness, active, project_id, inputs):
         if active.context is None:
+            await _remove_left(inputs.get("destination"), active.run_id)
             raise RunOutcome("interrupted")
         passphrase = active.context.get("passphrase")
 
@@ -574,7 +578,8 @@ def register(harness, state):
                 if inputs.get("project_id"):  # an export; else a full backup
                     write = lambda: _export(db, inputs["project_id"], destination, passphrase,  # noqa: E731
                                             inputs.get("language", "en"), state["archives"], stop, progress,
-                                            state.get("content"), memory=inputs.get("memory", True))
+                                            state.get("content"), memory=inputs.get("memory", True),
+                                            run_id=active.run_id)
                 else:
                     write = lambda: _full_backup(db, destination, passphrase, state["archives"], stop,  # noqa: E731
                                                  progress, state.get("content"), active.run_id)
@@ -641,7 +646,7 @@ def _write_full_backup(db, destination, passphrase, archive, stop=None, progress
         if run_id is not None:
             _ended_in_copy(staging / "copy" / DB_NAME, run_id, record)
         path = _write_zip(destination, "scholia-backup", entries, passphrase, stop=stop or (lambda: db.closed),
-                          archive=archive, progress=progress,
+                          archive=archive, progress=progress, run_id=run_id,
                           audit=lambda file: db.write(lambda conn: conn.execute(  # its destination, never content
                               "INSERT INTO audit_log (event, data) VALUES ('full_backup', ?)",
                               (json.dumps({"file": str(file), **record}),))))
@@ -1505,16 +1510,16 @@ async def export_project(project_id: str, body: Export, request: Request):
 
 
 def _export(db, project_id, destination, passphrase, language, archives, stop=None, progress=None, store=None,
-            memory=True):
+            memory=True, run_id=None):
     with _written(), _watched(archives, {project_id}, passphrase) as archive, contextlib.ExitStack() as held:
         return _write_export(db, project_id, destination, passphrase, language, archive, stop, progress, store, held,
-                             memory=memory)
+                             memory=memory, run_id=run_id)
 
 
 def _write_export(db, project_id, destination, passphrase, language, archive, stop=None, progress=None, store=None,
-                  held=None, memory=True):
+                  held=None, memory=True, run_id=None):
     """store and held: as for _write_full_backup. memory: the project's memory records go in memory.json (its personal
-    records never do)."""
+    records never do). run_id: the export's own run, whose temporary file it writes."""
     with _listing(store, held):  # from the read until its files are held, collection removes none
         data = db.read(lambda conn: _project_records(conn, project_id, memory))
         if data is None:
@@ -1562,7 +1567,7 @@ def _write_export(db, project_id, destination, passphrase, language, archive, st
               "turns": sum(len(c["turns"]) for c in data["conversations"]), "artifacts": len(data["artifacts"]),
               "materials": len(data["materials"]), "memory": len(data.get("memory") or [])}
     path = _write_zip(destination, f"scholia-project-{project_id[:8]}", entries, passphrase,
-                      stop=stop or (lambda: db.closed), archive=archive, progress=progress,
+                      stop=stop or (lambda: db.closed), archive=archive, progress=progress, run_id=run_id,
                       audit=lambda file: db.write(lambda conn: conn.execute(  # its destination, never content
                           "INSERT INTO audit_log (event, project_id, data) VALUES ('project_export', ?, ?)",
                           (project_id, json.dumps({"file": str(file), **record})))))
@@ -1806,13 +1811,62 @@ def _publish(tmp, final):
             raise
 
 
-def _write_zip(destination, prefix, entries, passphrase, *, stop, audit, archive=None, progress=None):
+def _temporary_name(run_id):
+    """The hidden name archive run run_id writes its file under until it is complete; None for an id not of the
+    form the app gives runs, so no other name can be built from a record."""
+    return f".scholia-{run_id}.zip.tmp" if isinstance(run_id, str) and re.fullmatch(_UUID, run_id) else None
+
+
+REMOVAL_SECONDS = 10  # how long a restarted archive run waits for its folder to answer before it ends anyway
+
+
+def _remove_temporary(destination, run_id):
+    """Remove the temporary file archive run run_id left unfinished in destination (an absolute path, as text): that
+    one name, only if it is a regular file, checked and removed through the folder's handle without following a link.
+    The file is never opened, the folder never listed. Raises nothing: any failure leaves it, logged without a path."""
+    try:
+        name = _temporary_name(run_id)
+        if name is None or not isinstance(destination, str) or not os.path.isabs(destination):
+            raise ValueError("not a run or folder the app records")
+        folder = os.open(destination, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with contextlib.suppress(FileNotFoundError):  # never made, or removed already
+                if stat.S_ISREG(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
+                    os.unlink(name, dir_fd=folder)
+        finally:
+            os.close(folder)
+    except Exception as error:  # its folder not there (a disk not plugged in), the removal refused, a bad record
+        log.warning("an interrupted archive's temporary file was left (%s)", type(error).__name__)
+
+
+async def _remove_left(destination, run_id):
+    """_remove_temporary in a daemon thread, waited for at most REMOVAL_SECONDS: a folder that does not answer (a
+    share gone) holds neither the run nor, as a worker of asyncio.to_thread would, the process's exit. Raises only a
+    cancellation."""
+    loop, done = asyncio.get_running_loop(), asyncio.Event()
+
+    def remove():
+        _remove_temporary(destination, run_id)
+        with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
+            loop.call_soon_threadsafe(done.set)
+
+    try:
+        threading.Thread(target=remove, name="scholia-archive-removal", daemon=True).start()
+        await asyncio.wait_for(done.wait(), REMOVAL_SECONDS)
+    except TimeoutError:
+        log.warning("an interrupted archive's folder did not answer within %s s; its run ends anyway", REMOVAL_SECONDS)
+    except Exception as error:
+        log.warning("an interrupted archive's temporary file was left (%s)", type(error).__name__)
+
+
+def _write_zip(destination, prefix, entries, passphrase, *, stop, audit, archive=None, progress=None, run_id=None):
     """Write entries [(name, bytes or a file's path)] to a new zip file in destination, owner-only:
     AES-encrypted with passphrase when given. audit(path) records it first, before anything is
     written there, so no file ever leaves the data folder unrecorded; a failure afterwards leaves
-    the record of an attempt. It is written under a temporary name and given its name when complete
-    and synced, never replacing a file that appeared there meanwhile (it takes the next free name,
-    recorded too); on any failure, what was written there is removed. stop() is checked before each
+    the record of an attempt. It is written under a temporary name (_temporary_name of run_id, the run
+    writing it; a fresh id when none is given) and given its name when complete and synced, never
+    replacing a file that appeared there meanwhile (it takes the next free name, recorded too); on any
+    failure, what was written there is removed. stop() is checked before each
     entry and chunk, and before the file is named; when true (the app is closing, or the run was
     cancelled), it stops with 503 closing. progress(done, total), if given, counts entries. archive (see
     Archives) is given when it is written without a passphrase: the file is made, written and named
@@ -1827,7 +1881,7 @@ def _write_zip(destination, prefix, entries, passphrase, *, stop, audit, archive
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     final = _free_name(destination, prefix, stamp)
     # A temporary name of its own, removed on failure only once this call has made it.
-    tmp, made, published = destination / f".{final.name}.{uuid.uuid4().hex[:8]}.tmp", False, False
+    tmp, made, published = destination / _temporary_name(run_id or str(uuid.uuid4())), False, False
     audit(final)
     pyzipper = _pyzipper()
     options = {"encryption": pyzipper.WZ_AES} if passphrase else {}
@@ -1879,7 +1933,8 @@ def _write_zip(destination, prefix, entries, passphrase, *, stop, audit, archive
         _fsync(destination)
     except BaseException as error:
         if made:
-            tmp.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # a failed removal never takes the error's place nor skips the next
+                tmp.unlink(missing_ok=True)
         if published:  # but its folder could not be synced: not a backup
             final.unlink(missing_ok=True)
         if isinstance(error, DatabaseClosedError):

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -15,6 +16,7 @@ import pyzipper
 import pytest
 
 import backend.backups as backups_module
+import backend.runs as runs_module
 from backend.db import DB_NAME, Database, new_id
 from backend.db.migrations import MIGRATIONS
 from scholia_app import background_idle, run_finished, send, started, stored_material
@@ -1930,20 +1932,228 @@ async def test_the_backup_before_a_project_deletion_waits_for_a_restore_staging_
         assert backed_up.is_set()
 
 
-async def test_a_temporary_name_taken_by_someone_else_is_never_removed(tmp_path, monkeypatch):
-    destination, theirs = tmp_path / "Backups", b"another writer's temporary file"
+async def test_a_temporary_name_taken_by_someone_else_is_never_written_to_nor_removed_by_the_write(tmp_path):
+    destination, theirs, run_id = tmp_path / "Backups", b"another writer's temporary file", str(uuid.uuid4())
     destination.mkdir()
-    monkeypatch.setattr(backups_module.uuid, "uuid4", lambda: uuid.UUID(int=0))  # the same temporary name
     source = tmp_path / "a.txt"
     source.write_bytes(b"x")
 
     def audit(path):  # just before it creates its temporary file, another writer takes that name
-        (destination / f".{path.name}.00000000.tmp").write_bytes(theirs)
+        (destination / f".scholia-{run_id}.zip.tmp").write_bytes(theirs)
 
     with pytest.raises(FileExistsError):
         await asyncio.to_thread(backups_module._write_zip, destination, "scholia-backup", [("a.txt", source)],
-                                None, stop=lambda: False, audit=audit)
+                                None, stop=lambda: False, audit=audit, run_id=run_id)
     assert [p.read_bytes() for p in destination.iterdir()] == [theirs]  # theirs is left as it was
+
+
+async def test_a_temporary_file_that_cannot_be_removed_after_a_failure_leaves_that_failure_as_it_was(tmp_path):
+    destination, checks = tmp_path / "Backups", []
+    destination.mkdir()
+    source = tmp_path / "a.txt"
+    source.write_bytes(b"x")
+
+    def stop():  # at its second check the app is closing, and the folder refuses removals
+        checks.append(True)
+        if len(checks) == 2:
+            destination.chmod(0o500)
+        return len(checks) >= 2
+
+    try:
+        with pytest.raises(backups_module.BackupError) as raised:
+            await asyncio.to_thread(backups_module._write_zip, destination, "scholia-backup", [("a.txt", source)],
+                                    None, stop=stop, audit=lambda path: None)
+        assert raised.value.code == "closing"  # not the removal's refusal
+        [left] = destination.iterdir()  # a known limit: its run ends with that failure, so no launch restarts it
+        assert left.name.startswith(".scholia-") and left.name.endswith(".zip.tmp")
+    finally:
+        destination.chmod(0o700)
+
+
+async def test_an_archive_named_whose_temporary_name_cannot_be_removed_does_not_stay_named(tmp_path, monkeypatch):
+    import errno
+    destination, real = tmp_path / "Backups", backups_module.Path.unlink
+    destination.mkdir()
+    source = tmp_path / "a.txt"
+    source.write_bytes(b"x")
+
+    def unlink(self, missing_ok=False):  # its temporary name cannot be removed, once named or after
+        if self.name.endswith(".zip.tmp"):
+            raise OSError(errno.EIO, "I/O error")
+        return real(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(backups_module.Path, "unlink", unlink)
+    with pytest.raises(OSError):
+        await asyncio.to_thread(backups_module._write_zip, destination, "scholia-backup", [("a.txt", source)],
+                                None, stop=lambda: False, audit=lambda path: None)
+    assert [p.name.endswith(".zip.tmp") for p in destination.iterdir()] == [True]  # its archive's name is removed
+
+
+# The temporary file a crash left: removed when a launch ends its run interrupted (_remove_temporary)
+
+
+def remove(folder, run_id):
+    """_remove_temporary, which must end within 5 s: it never opens what it finds at the name, so nothing holds it."""
+    thread = threading.Thread(target=backups_module._remove_temporary, args=(str(folder), run_id), daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("kind", ["link", "folder", "fifo", "hard link"])
+async def test_only_a_regular_file_at_the_runs_temporary_name_is_removed_and_never_what_it_leads_to(tmp_path, kind):
+    folder, theirs, run_id = tmp_path / "chosen", tmp_path / "theirs.txt", str(uuid.uuid4())
+    folder.mkdir()
+    theirs.write_bytes(b"their file")
+    at = folder / f".scholia-{run_id}.zip.tmp"
+    {"link": lambda: at.symlink_to(theirs), "folder": at.mkdir, "fifo": lambda: os.mkfifo(at),
+     "hard link": lambda: os.link(theirs, at)}[kind]()
+    remove(folder, run_id)
+    assert theirs.read_bytes() == b"their file"
+    assert at.exists(follow_symlinks=False) is (kind != "hard link")  # a second name of a file goes, the file stays
+
+
+async def test_a_recorded_folder_that_is_not_a_folder_is_never_opened_as_a_file(tmp_path):
+    os.mkfifo(tmp_path / "chosen")
+    remove(tmp_path / "chosen", str(uuid.uuid4()))  # opened as anything but a folder, it would wait for a writer
+
+
+async def test_no_temporary_name_is_built_but_from_an_id_of_the_form_runs_have(tmp_path):
+    folder = tmp_path / "chosen"
+    (folder / ".scholia-x").mkdir(parents=True)
+    (folder / ".scholia-x" / "y.zip.tmp").write_bytes(b"theirs")
+    for run_id in ("x/y", "../x", "", None, 7, str(uuid.uuid4()).upper()):
+        assert backups_module._temporary_name(run_id) is None
+    remove(folder, "x/y")
+    assert (folder / ".scholia-x" / "y.zip.tmp").read_bytes() == b"theirs"
+
+
+@pytest.mark.parametrize("refused", ["the folder", "the file"])
+async def test_a_removal_the_system_refuses_leaves_the_file_and_says_so_without_its_path(tmp_path, caplog, refused):
+    folder, run_id = tmp_path / "chosen", str(uuid.uuid4())
+    folder.mkdir()
+    at = folder / f".scholia-{run_id}.zip.tmp"
+    at.write_bytes(b"partial")
+    if refused == "the folder":  # EACCES: it cannot be written
+        folder.chmod(0o500)
+    else:  # EPERM: locked, as Finder's Locked does
+        os.chflags(at, stat.UF_IMMUTABLE)
+    try:
+        with caplog.at_level(logging.WARNING, logger="backend.backups"):
+            remove(folder, run_id)
+    finally:
+        folder.chmod(0o700)
+        os.chflags(at, 0)
+    assert at.read_bytes() == b"partial"
+    assert "temporary file was left (PermissionError)" in caplog.text
+    assert str(tmp_path) not in caplog.text and run_id not in caplog.text
+
+
+async def test_a_folder_moved_and_linked_from_where_it_was_is_still_reached(tmp_path):
+    moved, run_id = tmp_path / "moved", str(uuid.uuid4())
+    moved.mkdir()
+    (moved / f".scholia-{run_id}.zip.tmp").write_bytes(b"partial")
+    (tmp_path / "chosen").symlink_to(moved)
+    remove(tmp_path / "chosen", run_id)
+    assert list(moved.iterdir()) == []
+
+
+async def left_running(data, *destinations):
+    """Record a full backup run running to each destination, as a crash leaves one, for the next launch to restart;
+    returns their ids."""
+    ids = [str(uuid.uuid4()) for _ in destinations]
+    async with started(data) as client:
+        [general] = [p["id"] for p in (await client.get("/api/projects")).json()["projects"] if p["kind"] == "general"]
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.executemany(
+            "INSERT INTO runs (id, project_id, kind, workflow, inputs) VALUES (?, ?, 'background', 'full_backup', ?)",
+            [(run_id, general, json.dumps({"destination": destination, "encrypted": False}))
+             for run_id, destination in zip(ids, destinations)]))
+    return ids
+
+
+async def test_a_launch_removes_the_file_its_unfinished_archive_was_writing_before_its_end_and_nothing_else(
+        tmp_path, monkeypatch):
+    data, folder = tmp_path / "data", tmp_path / "chosen"
+    folder.mkdir()
+    [run_id] = await left_running(data, str(folder))
+    at = folder / f".scholia-{run_id}.zip.tmp"  # whoever made it: the launch may remove a file at that exact name
+    at.write_bytes(b"partial")
+    others = {"notes.txt": b"notes", ".other.tmp": b"another program's", f".scholia-{uuid.uuid4()}.zip.tmp": b"other"}
+    for name, content in others.items():
+        (folder / name).write_bytes(content)
+    seen, finish = [], runs_module.Harness._finish_local
+
+    def finishing(self, conn, active, *args, **kwargs):  # its final record
+        seen.append(at.exists())
+        return finish(self, conn, active, *args, **kwargs)
+
+    monkeypatch.setattr(runs_module.Harness, "_finish_local", finishing)
+    async with started(data, setup=False) as client:
+        run = await run_finished(client, run_id)
+    assert run["status"] == "interrupted" and seen == [False]  # removed before the run's final record
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == others
+
+
+async def test_a_record_naming_no_folder_the_app_writes_to_removes_nothing_and_its_run_ends_interrupted(
+        tmp_path, monkeypatch, caplog):
+    data, folder = tmp_path / "data", tmp_path / "chosen"
+    folder.mkdir()
+    monkeypatch.chdir(tmp_path)  # where a relative folder would be read from
+    ids = await left_running(data, "chosen", str(tmp_path / "cho\x00sen"), 7)
+    for run_id in ids:
+        (folder / f".scholia-{run_id}.zip.tmp").write_bytes(b"partial")
+    with caplog.at_level(logging.WARNING, logger="backend.backups"):
+        async with started(data, setup=False) as client:
+            statuses = [(await run_finished(client, run_id))["status"] for run_id in ids]
+    assert statuses == ["interrupted"] * 3 and len(list(folder.iterdir())) == 3  # never failed; nothing removed
+    assert caplog.text.count("temporary file was left (ValueError)") == 3 and str(tmp_path) not in caplog.text
+
+
+async def test_a_removal_that_does_not_answer_ends_its_run_interrupted_within_its_bound(tmp_path, monkeypatch, caplog):
+    data = tmp_path / "data"
+    [run_id] = await left_running(data, str(tmp_path))
+    reached, release = threading.Event(), threading.Event()
+
+    def stuck(destination, run_id):  # a share that does not answer
+        reached.set()
+        release.wait(30)
+
+    monkeypatch.setattr(backups_module, "_remove_temporary", stuck)
+    monkeypatch.setattr(backups_module, "REMOVAL_SECONDS", 0.5)
+    try:
+        with caplog.at_level(logging.WARNING, logger="backend.backups"):
+            async with started(data, setup=False) as client:
+                await asyncio.to_thread(reached.wait, 10)
+                assert not client.state["backups_lock"].locked()  # never held by the removal
+                run = await run_finished(client, run_id, timeout=5)
+                assert run["status"] == "interrupted" and not release.is_set()  # its removal still stuck
+        assert "did not answer within 0.5 s" in caplog.text
+    finally:
+        release.set()
+
+
+async def test_an_archive_whose_failure_left_its_temporary_file_keeps_it_after_a_launch(tmp_path, monkeypatch):
+    data, folder, real = tmp_path / "data", tmp_path / "chosen", backups_module._write_zip
+    folder.mkdir()
+
+    def writing(*args, progress=None, **kwargs):
+        def progressed(done, total):
+            if done == total - 1:  # from here the folder refuses its name and the removal of its temporary file
+                folder.chmod(0o500)
+            progress(done, total)
+        return real(*args, progress=progressed, **kwargs)
+
+    monkeypatch.setattr(backups_module, "_write_zip", writing)
+    try:
+        async with started(data) as client:
+            run = await archived_run(client, "/api/backups/full", {"destination": str(folder)})
+        assert (run.status, run.code) == ("failed", "destination_not_writable")
+        async with started(data, setup=False):
+            pass
+        # A known limit: the run ended failed, so no launch restarts it to remove the file.
+        assert [path.name for path in folder.iterdir()] == [f".scholia-{run.row['run_id']}.zip.tmp"]
+    finally:
+        folder.chmod(0o700)
 
 
 @pytest.mark.parametrize("hard_links", [True, False])
