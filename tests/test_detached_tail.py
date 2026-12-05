@@ -1035,44 +1035,121 @@ async def test_a_restore_refused_while_the_answers_commit_records_its_runs_leave
         assert (len(provider.titles), len(provider.extractions)) == (0, 1)
 
 
-@pytest.mark.parametrize("closing", [False, True])
-async def test_a_run_the_answers_commit_cannot_start_is_let_go_and_the_answer_is_still_said_saved(tmp_path, closing):
-    """Starting the runs the answer's commit recorded fails for the memory run, once its title run has its task: the
-    stream still says the answer was saved, and the memory run is let go. Open, the turn's end starts it, and the title
-    run, still at its call, is not started again. Closing (the app closes before they start), the title run starts
-    stopped and the shutdown waits for it, and a resume starts each. Each sends one request."""
+def failing_starts(monkeypatch, *numbers):
+    """asyncio.create_task fails for the background runs' tasks numbered in numbers (1 for the first asked for from
+    here on), its coroutine closed so none is left unawaited: the run ids asked for, in order."""
+    real, asked = asyncio.create_task, []
+
+    def create_task(coro, *args, **kwargs):
+        if getattr(coro, "cr_code", None) is not None and coro.cr_code.co_name == "_background":
+            asked.append(coro.cr_frame.f_locals["active"].run_id)
+            if len(asked) in numbers:
+                coro.close()
+                raise RuntimeError("its task could not be created")
+        return real(coro, *args, **kwargs)
+    monkeypatch.setattr(asyncio, "create_task", create_task)
+    return asked
+
+
+async def held_with_no_task(client, runs):
+    """Each run is held here with no task, recorded running with no attempt, and reads running in the list."""
+    registry = client.state["harness"].registry
+    assert [(registry.is_active(run_id), registry.runs[run_id].task) for run_id in runs] == [(True, None)] * len(runs)
+    assert await rows(client, "SELECT status, attempts FROM runs WHERE id IN (%s)" % ", ".join("?" * len(runs)),
+                      *runs) == [("running", 0)] * len(runs)
+    listed = [row["status"] for row in (await client.get("/api/activity")).json()["runs"] if row["run_id"] in runs]
+    assert listed == ["running"] * len(runs)
+
+
+def saved(found):
+    return [(event["result_saved"], event.get("error")) for event in found if event["type"] == "chat_response"] == [
+        (True, None)] and found[-1]["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("failing", ["title", "memory"])
+async def test_a_run_the_answers_commit_cannot_start_stays_held_and_the_answer_is_still_said_saved(
+        tmp_path, monkeypatch, failing):
+    """Starting the runs the answer's commit recorded fails at a task (the title run's, the first, or the memory
+    run's, the second): the stream still says the answer was saved. A run given no task stays held with whatever it
+    carries, recorded running with no attempt and read running, and neither a kick nor another turn's end starts it;
+    one started before the failure runs once (Harness._start_answer_runs)."""
     provider = MockProvider()
-    titled = hold_titles(provider)
     async with started(tmp_path / "data", provider) as client:
         harness = client.state["harness"]
-        background, calls = harness._background, []
+        conversation_id, other = await new_conversation(client), await new_conversation(client, title="Named")
+        failing_starts(monkeypatch, 1 if failing == "title" else 2)
+        assert saved(await send(client, conversation_id))
+        runs = await answer_runs(client, conversation_id)
+        await harness.kick_background()
+        await send(client, other)  # another turn ends, and its end kicks
+        await wait_for(lambda: all(task.done() for task in harness._tasks))
+        await wait_for(lambda: [run for run in harness.registry.runs if run not in runs.values()] == [])
+        if failing == "title":  # the title run's task failed, so the memory run's was never asked for
+            await held_with_no_task(client, [runs["title"], runs["memory"]])
+            assert (len(provider.titles), len(provider.extractions)) == (0, 1)  # the other turn's extraction
+        else:
+            await wait_for(lambda: not harness.registry.is_active(runs["title"]))
+            await held_with_no_task(client, [runs["memory"]])
+            assert await rows(client, "SELECT status, attempts FROM runs WHERE id = ?", runs["title"]) == [
+                ("succeeded", 1)]
+            assert (len(provider.titles), len(provider.extractions)) == (1, 1)
 
-        def starting(active):  # every background run's task begins here; the second, the memory run's, fails once
-            calls.append(active.run_id)
-            if len(calls) == 2:
-                raise RuntimeError("its task could not be created")
-            return background(active)
-        harness._background = starting
-        if closing:
-            reached, go = paused_after_the_answers_commit(harness)
-        sending = asyncio.create_task(send(client, await new_conversation(client)))
-        if closing:
-            await asyncio.wait_for(reached.wait(), 10)
-            shutting = asyncio.create_task(harness.shutdown())
-            await wait_for(lambda: harness.registry.closed)
-            go.set()
-            assert await shutting == 0
-            assert (list(harness.registry.runs), provider.titles, provider.extractions) == ([], [], [])
-            await harness.resume()
-        found = await sending
-        assert [(event["result_saved"], event.get("error")) for event in found if event["type"] == "chat_response"] == [
-            (True, None)]
-        assert found[-1]["status"] == "succeeded"
-        await wait_for(lambda: provider.titles)  # at its call
-        await harness.kick_background()  # the title run, at its call, is held: started once
-        titled.set()
+
+async def test_a_cancel_of_a_run_the_answers_commit_cannot_start_stays_with_it(tmp_path, monkeypatch):
+    """A Cancel of the title run between the answer's commit and its start is answered cancelling; then its task
+    cannot be made. It stays held with the Cancel it carries: the turn's end kick does not start it, nothing is sent
+    for it in this launch, and a second Cancel is answered cancelling again."""
+    provider = MockProvider()
+    async with started(tmp_path / "data", provider) as client:
+        harness = client.state["harness"]
+        reached, go = paused_after_the_answers_commit(harness)
+        conversation_id = await new_conversation(client)
+        sending = asyncio.create_task(send(client, conversation_id))
+        await asyncio.wait_for(reached.wait(), 10)
+        title = (await answer_runs(client, conversation_id))["title"]
+        assert (await client.post(f"/api/runs/{title}/cancel")).json() == {"run_id": title, "status": "cancelling"}
+        failing_starts(monkeypatch, 1)
+        go.set()
+        assert saved(await sending)
+        await wait_for(lambda: all(task.done() for task in harness._tasks))  # the turn's end kick has run
+        assert harness.registry.runs[title].task is None and harness.registry.runs[title].cancel_requested.is_set()
+        assert provider.titles == []
+        assert (await client.post(f"/api/runs/{title}/cancel")).json() == {"run_id": title, "status": "cancelling"}
+
+
+async def test_a_close_between_the_answers_commit_and_a_start_that_fails_sends_nothing_and_leaves_that_run_held(
+        tmp_path, monkeypatch):
+    """The app closes once the answer has committed and before its runs start, and the memory run's task cannot be
+    made: the title run starts stopped for the shutdown, which waits for it; nothing is sent while the app is closed;
+    the memory run stays held with no task, so the resume's kick starts the title run alone; the next launch runs the
+    memory run once and the title run not again."""
+    data, keyring, provider = tmp_path / "data", FakeKeyring(), MockProvider()
+    async with started(data, provider, keyring=keyring) as client:
+        harness = client.state["harness"]
+        reached, go = paused_after_the_answers_commit(harness)
+        conversation_id = await new_conversation(client)
+        sending = asyncio.create_task(send(client, conversation_id))
+        await asyncio.wait_for(reached.wait(), 10)
+        runs = await answer_runs(client, conversation_id)
+        failing_starts(monkeypatch, 2)
+        closing = asyncio.create_task(harness.shutdown())
+        await wait_for(lambda: harness.registry.closed)
+        go.set()
+        assert await closing == 0  # it waited for the title run's stop
+        assert saved(await sending)
+        assert (list(harness.registry.runs), provider.titles, provider.extractions) == ([runs["memory"]], [], [])
+        await held_with_no_task(client, [runs["memory"]])
+        await harness.resume()
+        await wait_for(lambda: provider.titles and not harness.registry.is_active(runs["title"]))
+        assert await rows(client, "SELECT status, attempts FROM runs WHERE id = ?", runs["title"]) == [("succeeded", 1)]
+        await held_with_no_task(client, [runs["memory"]])
+        assert provider.extractions == []
+    provider = MockProvider()
+    async with started(data, provider, keyring=keyring, setup=False) as client:
         await background_idle(client)
-        await each_ran_once(client, provider)
+        assert sorted(await rows(client, "SELECT workflow, status, attempts FROM runs WHERE kind = 'background'")) == [
+            ("memory", "succeeded", 1), ("title", "succeeded", 1)]
+        assert (len(provider.titles), len(provider.extractions)) == (0, 1)
 
 
 async def test_a_cancel_whose_run_has_not_ended_within_the_wait_is_answered_cancelling(tmp_path, monkeypatch):
@@ -1196,7 +1273,8 @@ async def test_a_kick_whose_read_found_a_run_that_has_finished_since_starts_no_s
 
 async def test_a_run_record_in_records_while_the_app_is_closing_is_held_by_nothing_and_starts_at_a_resume(tmp_path):
     """Harness.record_in, unlike the answer's commit, holds nothing while the app is closing: the run it records then is
-    recorded running and unheld (no local work starts its follow-on runs stopped), and the resume's kick starts it."""
+    recorded running and unheld (no local work starts its follow-on runs stopped). Here its transaction commits before
+    the resume, so the resume's kick reads it and starts it."""
     from backend.runs import ActiveRun
     async with started(tmp_path / "data") as client:
         harness, db = client.state["harness"], client.state["db"]

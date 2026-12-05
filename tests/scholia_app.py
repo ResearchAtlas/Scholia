@@ -437,18 +437,21 @@ async def background_idle(client, timeout=5.0):
 
 
 @contextlib.contextmanager
-def answer_runs_wait_for_the_close():
+def answer_runs_wait_for_the_close(start=True):
     """Hold back the runs an answer's commit records (its title run, its memory extraction) until the app closes, as
     if it closed right after that commit: each stays held with its task to come, so it reads running and no kick starts
     it, then starts as the shutdown begins, stopped for it (backend/runs.py Harness._start_answer_runs while closing):
     it sends nothing, and is left running for the next launch, or ends as a Cancel or revocation that came first
-    asks."""
+    asks. With start false none starts at all, as if the process ended there: each is left recorded running, with what
+    a Cancel or revocation wrote in its record, and what one asked of it in memory goes with the process."""
     from backend.runs import Harness
     real_start, real_shutdown, closing = Harness._start_answer_runs, Harness.shutdown, {}
 
     async def start_at_the_close(self, claim):
         if claim.run_id not in self.registry.finished:  # its commit did not commit: let go at once, as ever
             return await real_start(self, claim)
+        if not start:
+            return
 
         async def later():
             await closing.setdefault(self, asyncio.Event()).wait()

@@ -1184,8 +1184,8 @@ class Harness:
         nothing of them was written. While the app is closing each starts stopped for the shutdown (a Cancel that came
         first stays its reason) and the turn, its conversation let go, waits for them, so shutdown, which waits for the
         turn, waits for their writes: one cancelled ends so before the database closes, the others stay running for a
-        resume or the next launch, with nothing sent. One whose task cannot be made is let go, for a later kick to
-        start; the answer stays saved (M3 G1f)."""
+        resume or the next launch, with nothing sent. One whose task cannot be made stays held, with no task and with
+        what it carries (a Cancel), as at every other start; the answer stays saved (M3 G1f)."""
         held = list(claim.follows)
         if claim.run_id not in self.registry.finished:
             for active in held:
@@ -1197,11 +1197,8 @@ class Harness:
                 self._request_cancel(active, "shutdown")  # one held after the shutdown asked its runs to stop too
         try:
             self.start_follows(claim)
-        except Exception as error:  # the answer is saved: a run given no task is let go, for a later kick to start
+        except Exception as error:  # the answer is saved, whatever starting its runs raised
             log.error("a run the answer recorded did not start (%s at %s)", type(error).__name__, _where(error))
-            for active in held:
-                if active.task is None:
-                    self.registry.release(active)
         started = [active.task for active in held if active.task is not None]
         if closing and started:
             self.registry.free_conversation(claim)  # the turn ended at its commit: the next message is taken now

@@ -12,9 +12,11 @@ The contract checks behaviour at structures M2 built, rather than building them 
 - backend/runs.py `may_dispatch`: the one dispatch check, guarded by tests/test_dispatch_path.py.
 - backend/runs.py `Harness.record_background`, `Harness.start_local`, `Harness.record_in` and the answer's commit
   (`Harness._commit_answer`, its title and memory runs, M3 G1f): a run is held before its record commits (but one
-  `record_in` records while the app is closing, which is recorded unheld and starts at the next launch or resume);
-  `Harness._ended` marks it finished in the commit of its final record, but for a background run a cancellation ends
-  (`Harness._background`), which is marked once that write has returned, while it is still held.
+  `record_in` records while the app is closing, which is recorded unheld: a resume's kick starts it if it reads it,
+  and if that transaction commits after the kick has read, a later kick or the next launch does); `Harness._ended`
+  marks it finished in the commit of its final record, but a background run whose stop write in `Harness._background`
+  records it cancelled is marked once that write has returned, while it is still held (one whose stop write left it
+  running for a shutdown, and whose Cancel then came, is recorded through `_ended`, marked in that commit).
 - The four terminal writes, each writing the final status and the settled cost, with any effect, in one transaction:
   backend/runs.py `Harness._commit_answer` and `Harness._finish_turn` (turns), `Harness._finish_background` (runs that
   call a model) and `Harness._finish_local` (local work).
@@ -32,7 +34,7 @@ The fields of an entry:
 - restart: what a launch after a crash does with it unfinished: "interrupted" (it ends interrupted), "rules" (spec 6.1's
   four rules, `Harness._background`), "inputs" (its handler starts again from its inputs) or "fresh" (it ends
   interrupted and a fresh run of its project is recorded). Whichever it is, one revoked in its record ends cancelled
-  instead (backend/runs.py:566 for turns and child runs, backend/runs.py:2724 for background runs).
+  instead (backend/runs.py:566 for turns and child runs, backend/runs.py:2721 for background runs).
 - pays: whether it opens budget reservations.
 - path: the terminal writes a live run of it ends through. Recovery's own writes are not among them.
 - ending: whether its workflow has an ending in `Harness.endings`.
