@@ -1,66 +1,86 @@
-"""The run-lifecycle contract's shared scenarios (M3 G1b; slice-1 spec 6.1, F11, sections 10 and 14): each runs over
-every entry of tests/lifecycle_contract.py that has a driver (tests/lifecycle_drivers.py), its test id naming the
-scenario and the kind, with the owner or the case where there are several. Each driver holds its run at the model reply,
-where the run must read running where it is shown (L1: the conversation for a turn, the background-run list for others).
+"""The run-lifecycle contract's shared scenarios (M3 G1b, G1c; slice-1 spec 6.1, F11, sections 10 and 14): each runs
+over every entry of tests/lifecycle_contract.py that has a driver (tests/lifecycle_drivers.py), its test id naming the
+scenario and the kind, with the owner or the case where there are several. Each driver holds its run at a named point:
+a model kind at its model reply, local work where its driver says (its reading child, a scholarly source's or Zotero's
+request, the helper's embedding request, its question to the researcher, the archive's worker thread); there the run
+must read running where it is shown (L1: the conversation for a turn, the background-run list for others). Where an
+entry declares a difference, the scenario checks the declared variant.
 
 In every scenario, from the creation of each launch's harness, a watch on the writer thread records which terminal path
 wrote each run's final record (L8), and, once the launch's kick of background runs has returned, checks after each
 committed write that every run recorded running is held here or finished (L1: else it reads interrupted). Before the
 kick the app serves no request, so nothing reads a run's status (see the note at the end). A run found unheld fails the
 scenario at its end, after the scenario's own checks, as Unheld, naming the run and its workflow. A run's effect (its
-driver's `effect`) includes what it records of applying it, and, for a turn, each answer its stream showed. The
+driver's `effect`) includes what it records of applying it, and, for a turn, each answer its stream showed; for a kind
+that commits as it goes (Zotero items, index batches), its hold point follows its first commit (the driver's
+`committed`). A kind that pays nothing opens no reservation and has no settled cost but zero (G1c item 14). The
 scenarios:
 - test_success: released, it ends succeeded through a path its entry names with one run_finished event, its effect
   applied once, its call settled at the reported cost, no reservation left open, its settled cost its reservations'
   (L7, L8);
-- test_stop: Stop while its call is out (sent), or once its step is reserved and before it is sent (unsent): cancelled,
-  researcher, no effect, no request after; the sent call settled once at its estimate, the unsent step released; a
-  second Stop, a kick and a graceful restart start nothing and change no run or reservation (L2, L7);
+- test_stop: Stop while its call is out (sent), or once its step is reserved and before it is sent (unsent), or, for
+  local work, at its hold point (held): cancelled, researcher, nothing applied after the Stop (what had committed when
+  it was seen is what is there at the end), no request after; the sent call settled once at its estimate, the unsent
+  step released; a second Stop, a kick and a graceful restart start nothing and change no run or reservation
+  (restarted_after_a_stop, the one place this is said) (L2, L7). An archive stopped once its file is published
+  (published) keeps succeeded and the reply says so (effect_outside);
 - test_stop_after_commit: a Stop that lands once its final record has committed, the run still held: it keeps its
   result and the reply says succeeded (L2);
 - test_delete_owner: each declared owner, and each record in its scope, deleted through the API while it is held: no
   request after, no effect, nothing deleted recreated; it ends cancelled, revoked, or went with its owner; its spending
-  stays in the project with the deleted links cleared, its call settled once, or goes with the project (L3, L7);
-- test_tighten, test_lock: Local only, or the review lock, while it is held: cancelled, revoked, no effect (L4);
+  stays in the project with the deleted links cleared, its call settled once, or goes with the project (L3, L7).
+  test_delete_owner_as_declared: the owner an entry's L3 difference names (UNREVOKED), deleted the same way;
+- test_tighten, test_lock: Local only, or the review lock, while it is held: a kind that may send ends cancelled,
+  revoked, with no effect; one that sends nothing goes on to its effect, as its entry's L4 difference says where it has
+  one (L4);
 - test_late_result: the reply arrives after a deletion committed whose stop had not reached the run (the deletion
   written in the record alone): it applies nothing and keeps its reported cost, once, or recreates nothing of a deleted
-  project; and the reply arrives after its currency mark changed (the title renamed, the citation's sentence changed):
-  it applies nothing. A kind whose driver declares no mark carries none of MARKS in its inputs, and its reply applies
-  (L5). test_late_result_without_citations: the same for an answer that cites nothing, so no judge call is refused
-  first and the late reply reaches the answer's commit;
+  project; an answer to a question is refused, and the deletion's stop then reaches the run. And the reply arrives
+  after its currency mark changed (the title renamed, the citation's sentence changed): it applies nothing. A kind
+  whose driver declares no mark carries none of MARKS in its inputs, and its reply applies (L5).
+  test_late_result_without_citations: the same for an answer that cites nothing, so no judge call is refused first and
+  the late reply reaches the answer's commit;
 - test_finished_never_reruns: a run that succeeded makes no request after a graceful restart (6.1 recovery rule 1);
 - test_cancel_before_the_kick: a Cancel of a title or memory run once the answer's commit has recorded it and before its
   task exists (G1f): it reads running, the reply is cancelling, and it ends cancelled, researcher, with nothing sent,
   whether it then starts or the app closes first (shutdown waits for its cancelled record), never starting later;
 - test_between_the_commit_and_the_start: the same moment, the turn waiting on the event loop so another write can
-  commit: its conversation deleted, a tightening, the review lock, or its project's budget lowered (G1f).
+  commit: its conversation deleted, a tightening, the review lock, or its project's budget lowered (G1f);
+- test_a_restore_refuses_its_index_runs_list_and_cancel_until_its_kick_holds_them: the index entry's L1 difference;
+- the tests after it: a run this process has finished is never held again, by start_again or after a shutdown that
+  timed out; and every entry but the child run has a driver (G1c item 17).
 
 What they do not prove:
-- a crash: only a graceful restart, once the records are final (G1d kills a launch); nor local work's kinds (G1c), nor
-  L9 (S1-25);
-- a Stop, deletion or tightening at any point but the model reply (and, for Stop, the reserved step before it and the
-  final commit; for title and memory runs, a Cancel, a deletion, a tightening, the review lock or a lowered budget
-  between the answer's commit and the run's start too), or a project tightened to Private;
-- runs of several steps or batches: one answer step and its judge, one title, one extraction, one check batch;
+- a crash: only a graceful restart, once the records are final (G1d kills a launch); nor L9 (S1-25);
+- a Stop, deletion or tightening at any point but the hold point (and, for Stop, the reserved step before it, an
+  archive's published file and the final commit; for title and memory runs, a Cancel, a deletion, a tightening, the
+  review lock or a lowered budget between the answer's commit and the run's start too), or a project tightened to
+  Private;
+- runs of several steps or batches beyond one: one answer step and its judge, one title, one extraction, one check
+  batch, one reading, one identifier, two Zotero items, four passages one a request, one question;
 - the agent's scope through a compaction summary (summary_memory): its memory owner is a record the request recalled,
-  revoked through memory_ids (tests/test_compaction.py covers summaries);
+  revoked through memory_ids (tests/test_compaction.py covers summaries); a Zotero import's material_ids (the papers a
+  re-import updates): its paper is one it made of an item it names (items);
 - the title and memory runs an agent's or a citation check's answer would commit: their conversations are titled and
   their projects have memory off, but for the agent's memory owner, whose answer never commits;
 - whether a deleted project's run was stopped at once: the project's deletion takes the run, its reservations and the
   project, and a reply that arrives then is dropped, so a deletion that stopped nothing ends the same;
+- an export's project deleted in the record alone: through the API that deletion waits for the export to end;
 - a citation's sentence changed by the app: no request changes one in place, so the scenario writes it;
 - an effect applied twice where the second leaves nothing the first did not: the citation check's verdict written twice
   leaves the same row, and an extraction applied twice whose memory_proposed event counts the first application finds
   its record a duplicate and writes nothing; neither records anything a single application does not;
-- other runs at a restart: a launch may start local work it is asked for (an index run embedding a memory record), so
-  a run new at the restart is allowed if it sends nothing.
+- what a run's held point stands for: a reading child, a scholarly source, Zotero and the helper are test doubles that
+  hold until released, and an archive is held on its worker thread where it names its file or once it has published it;
+- other runs at a restart: a launch may start local work it is asked for (an index run embedding a memory record, or
+  the passages a stopped index run left), so a run new at the restart is allowed if it sends nothing.
 The watch reads the registry from the writer thread while the event loop may change it; it sees a run left unheld only
 at the next commit, checks nothing until the launch's kick has returned, and stops at the app's shutdown, which leaves
 runs running for the next launch by design. Before the kick: at a relaunch, search.open_index records the index runs a
 project needs (here, to embed the memory record a driver wrote) unheld, and the kick at the end of the launch holds
 them; no request is served in between. A restore's start (backend/app.py start(db, kick=False)) records them the same
 way and kicks only once the restore has committed, and the app refuses requests (503 restoring, backend/backups.py Gate)
-until then, so nothing reads them unheld there either; that path is not driven here (G1c's index kind).
+until then, so nothing reads them unheld there either (the index entry's L1 difference, driven by the restore test).
 """
 
 import asyncio
@@ -70,12 +90,13 @@ import threading
 import pytest
 
 import lifecycle_drivers
-from backend import governance
+from backend import backups, governance
 from backend.runs import Harness
+from backend.db import new_id
 from backend.db.deletion import KINDS
 from lifecycle_contract import CONTRACT
 from lifecycle_drivers import COST
-from scholia_app import background_idle
+from scholia_app import background_idle, started
 from test_detached_tail import paused_after_the_answers_commit, wait_for as until
 from test_memory import set_project
 
@@ -83,7 +104,8 @@ pytestmark = pytest.mark.asyncio
 DRIVEN = [name for name, entry in CONTRACT.items() if entry.driver]
 # A record in a run's scope, by the input key that names it, as the owner a driver deletes. A summary's records are
 # memory records in the request's context; the driver's is recalled (memory_ids).
-RECORD_OWNERS = {"material_ids": "paper", "memory_ids": "memory", "summary_memory": "memory"}
+RECORD_OWNERS = {"material_ids": "paper", "memory_ids": "memory", "summary_memory": "memory",
+                 "items": "paper"}  # a Zotero import's items: a Zotero paper of one of them (G1c)
 # Currency marks a run's inputs carry: a title's title_rev; a citation check's pairs (each pair's sentence hash and
 # passage); M3's base_rev and section_hash.
 MARKS = ("title_rev", "pairs", "base_rev", "section_hash")
@@ -99,7 +121,18 @@ def owner_names(entry):
     return list(dict.fromkeys([*entry.owners, *(RECORD_OWNERS[key] for key in entry.records)]))
 
 
-OWNERS = [(name, owner) for name in DRIVEN for owner in owner_names(CONTRACT[name])]
+# L3 as an entry's difference declares it, by kind: the owner whose deletion does not revoke its run (the index's
+# paper, whose passages are refused request by request; the full backup's project, General, which deletion refuses;
+# the export's project, whose deletion waits for it to end).
+UNREVOKED = {"index": "paper", "full_backup": "project", "project_export": "project"}
+
+
+def declared_owners(name):
+    """The owners its driver deletes: its entry's, and the one its declared difference names."""
+    return list(dict.fromkeys([*owner_names(CONTRACT[name]), *([UNREVOKED[name]] if name in UNREVOKED else [])]))
+
+
+OWNERS = [(name, owner) for name in DRIVEN for owner in owner_names(CONTRACT[name]) if UNREVOKED.get(name) != owner]
 
 
 class Watch:
@@ -213,10 +246,11 @@ async def step_reservation(client, run_id):
 
 
 async def held_run(driver, client):
-    """The run, held at its model reply, and the reservation of the step held there. Item 16: it reads running."""
+    """The run, held at its hold point, and the reservation of the step held there (None for a kind that pays nothing).
+    Item 16: it reads running."""
     run_id = await driver.start(client)
     assert await read_status(client, run_id) == "running"
-    return run_id, await step_reservation(client, run_id)
+    return run_id, await step_reservation(client, run_id) if CONTRACT[driver.workflow].pays else None
 
 
 async def ended(client, run_id):
@@ -241,10 +275,14 @@ async def estimated(client, reservation_id):
 
 
 async def costs(client, run_id):
-    """L7: none of the run's reservations is open, and its settled cost is the sum of theirs."""
+    """L7: none of the run's reservations is open, and its settled cost is the sum of theirs; a kind that pays nothing
+    has none, and no settled cost but zero."""
     found = await rows(client, "SELECT status, settled_usd FROM budget_reservations WHERE run_id = ?", run_id)
+    [(workflow, cost)] = await rows(client, "SELECT workflow, settled_cost_usd FROM runs WHERE id = ?", run_id)
+    if not CONTRACT[workflow].pays:
+        assert found == [] and not cost, (found, cost)
+        return
     assert found and all(status in ("settled", "released") for status, _ in found), found
-    [(cost,)] = await rows(client, "SELECT settled_cost_usd FROM runs WHERE id = ?", run_id)
     assert cost == pytest.approx(sum(usd for status, usd in found if status == "settled")), (cost, found)
 
 
@@ -276,62 +314,82 @@ async def test_success(name, tmp_path):
     async with launched(driver, tmp_path, watches) as (client, watch):
         await driver.setup(client)
         run_id, held = await held_run(driver, client)
-        assert await driver.effect(client, run_id) == []
+        assert await driver.effect(client, run_id) == driver.committed  # G1c item 2: what it commits as it goes
         driver.release()
         await ended(client, run_id)
         assert await record(client, run_id) == [("succeeded", None)]
         assert await read_status(client, run_id) == "succeeded"
         assert await driver.effect(client, run_id) == driver.applied
-        assert await reservation(client, held) == [("settled", "reported", COST)]
+        if held:
+            assert await reservation(client, held) == [("settled", "reported", COST)]
         await costs(client, run_id)
         await through(client, watch, name, run_id)
     held_or_finished(watches)
 
 
-@pytest.mark.parametrize("when", ["sent", "unsent"])
-@pytest.mark.parametrize("name", DRIVEN)
+# A kind that pays reserves its step before sending it; for other kinds a Stop lands at the driver's hold point
+# (`held`), and, for an archive, once its file is published too (`published`).
+STOPS = [(name, when) for name in DRIVEN for when in ("sent", "unsent") if CONTRACT[name].pays] + [
+    (name, when) for name in DRIVEN if not CONTRACT[name].pays
+    for when in (("held", "published") if CONTRACT[name].effect_outside else ("held",))]
+
+
+async def restarted_after_a_stop(driver, client, before):
+    """What a graceful restart does with a run a Stop ended, for every kind: it is not started again and no run or
+    reservation changes, and it sends nothing, but what an entry's declared L2 difference says the launch asks for anew
+    (the driver's `restarted`: an index run's project's passages left without embeddings). Said here alone, so a change
+    to what a Stop leaves in the record changes one place."""
+    assert driver.calls(client) == (driver.restarted if "L2" in CONTRACT[driver.workflow].differs else 0)
+    await unchanged(client, before)
+
+
+@pytest.mark.parametrize("name, when", STOPS)
 async def test_stop(name, when, tmp_path):
     driver, watches = driver_of(name), []
+    driver.hold = "published" if when == "published" else None
     async with launched(driver, tmp_path, watches) as (client, watch):
         harness = client.state["harness"]
         await driver.setup(client)
-        if when == "sent":
+        if when != "unsent":
             run_id, held = await held_run(driver, client)
+            committed = await driver.effect(client, run_id)  # G1c item 4: what has committed when the Stop is seen
             stop = asyncio.create_task(client.post(f"/api/runs/{run_id}/cancel"))
         else:  # the writer waits once the run's first step is reserved, before its request is sent
             watch.pause = (f"SELECT id FROM runs WHERE workflow = '{driver.workflow}' AND status = 'running' AND id IN"
                            " (SELECT run_id FROM budget_reservations WHERE status = 'open')")
             starting = asyncio.create_task(driver.start(client))
             run_id = await watch.paused_at()
-            held = await step_reservation(client, run_id)
+            held, committed = await step_reservation(client, run_id), []
             stop = asyncio.create_task(client.post(f"/api/runs/{run_id}/cancel"))
             await until(lambda: harness.registry.runs[run_id].cancel_requested.is_set())
             watch.go.set()
         sent = driver.calls(client)
-        assert (await stop).json() == {"run_id": run_id, "status": "cancelled"}
+        # G1c item 5: an archive published before the Stop keeps succeeded (effect_outside), and says so
+        status, outcome = ("succeeded", None) if when == "published" else ("cancelled", "researcher")
+        assert (await stop).json() == {"run_id": run_id, "status": status}
         driver.release()
         await ended(client, run_id)
         if when == "unsent":
             starting.cancel()
             await asyncio.gather(starting, return_exceptions=True)
-        assert await record(client, run_id) == [("cancelled", "researcher")]
+        assert await record(client, run_id) == [(status, outcome)]
         assert driver.calls(client) == sent  # no request after the Stop
-        assert await driver.effect(client, run_id) == []
+        assert await driver.effect(client, run_id) == (driver.applied if when == "published" else committed)
         # Item 8: the sent call settled once, at its estimate; an unsent step released
-        assert await reservation(client, held) == (await estimated(client, held) if when == "sent" else
-                                                   [("released", None, None)])
+        if held:
+            assert await reservation(client, held) == (await estimated(client, held) if when == "sent" else
+                                                       [("released", None, None)])
         await costs(client, run_id)
         await through(client, watch, name, run_id)
         before = await snapshot(client)
-        assert (await client.post(f"/api/runs/{run_id}/cancel")).json() == {"run_id": run_id, "status": "cancelled"}
+        assert (await client.post(f"/api/runs/{run_id}/cancel")).json() == {"run_id": run_id, "status": status}
         await harness.kick_background()
         await background_idle(client)
         assert driver.calls(client) == sent
         await unchanged(client, before)
     async with launched(driver, tmp_path, watches, again=True) as (client, watch):
         await background_idle(client)
-        assert driver.calls(client) == 0
-        await unchanged(client, before)
+        await restarted_after_a_stop(driver, client, before)
     held_or_finished(watches)
 
 
@@ -370,7 +428,7 @@ async def test_delete_owner(name, owner, tmp_path):
         await driver.setup(client, owner)
         run_id, held = await held_run(driver, client)
         owners = driver.owners(client)
-        assert list(owners) == owner_names(CONTRACT[name])  # the driver deletes each declared owner
+        assert list(owners) == declared_owners(name)  # the driver deletes each declared owner
         project = driver.project
         spent = [r for (r,) in await rows(client, "SELECT id FROM budget_reservations WHERE run_id = ?", run_id)]
         before = driver.calls(client)
@@ -396,12 +454,48 @@ async def test_delete_owner(name, owner, tmp_path):
             # a turn pays from its conversation; detached work from the project only
             unpaid = CONTRACT[name].kind != "turn" or await gone(client, owners["conversation"])
             assert sorted(kept) == sorted((r, project, not found, unpaid) for r in spent)
-            assert await reservation(client, held) == await estimated(client, held)
+            if held:
+                assert await reservation(client, held) == await estimated(client, held)
+    held_or_finished(watches)
+
+
+@pytest.mark.parametrize("name", [name for name in DRIVEN if name in UNREVOKED])
+async def test_delete_owner_as_declared(name, tmp_path):
+    """L3 where an entry declares a difference (G1c item 9): the owner its difference names deleted through the API
+    while the run is held (an index run's paper: that paper's work is dropped and the run goes on; the General project
+    of a full backup: the deletion is refused and the backup goes on; an export's project: the deletion waits for the
+    export to end, then takes its run). The driver's `unrevoked` is (whether the deletion ended while the run was held,
+    whether it went ahead, the run's record, its effect, the requests made after the deletion). An export's project
+    deleted in the record alone (test_late_result's case) is not driven: through the API that deletion waits for the
+    export."""
+    assert set(UNREVOKED) == {name for name, entry in CONTRACT.items() if "L3" in entry.differs}
+    driver, watches = driver_of(name), []
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        await driver.setup(client, UNREVOKED[name])
+        run_id, held = await held_run(driver, client)
+        owner = driver.owners(client)[UNREVOKED[name]]
+        before = driver.calls(client)
+        deleting = asyncio.create_task(client.delete(lifecycle_drivers.DELETE[owner.kind].format(owner.object_id)))
+        await asyncio.wait({deleting}, timeout=1)
+        first = deleting.done()  # one that waits for the run is still under way
+        driver.release()
+        response = await deleting
+        await ended(client, run_id)
+        found = await record(client, run_id)
+        assert (first, response.status_code == 200, found, await driver.effect(client, run_id),
+                driver.calls(client) - before) == driver.unrevoked
+        assert await gone(client, owner) == (response.status_code == 200)  # nothing deleted is recreated
+        if found:
+            await costs(client, run_id)
+            await through(client, watch, name, run_id)
     held_or_finished(watches)
 
 
 async def tightened(name, tmp_path, change):
-    driver, watches = driver_of(name), []
+    """L4: a kind that may send ends cancelled, revoked, with no request after and no effect (G1c item 10); one that
+    sends nothing goes on to its effect (item 11), as its entry's difference says where it has one (merge's question
+    asked again; an archive written without a passphrase stopped, item 12)."""
+    driver, watches, entry = driver_of(name), [], CONTRACT[name]
     async with launched(driver, tmp_path, watches) as (client, watch):
         await driver.setup(client)
         run_id, held = await held_run(driver, client)
@@ -410,10 +504,15 @@ async def tightened(name, tmp_path, change):
         assert response.status_code == 200, response.text
         driver.release()
         await ended(client, run_id)
-        assert await record(client, run_id) == [("cancelled", "revoked")]
-        assert driver.calls(client) == before
-        assert await driver.effect(client, run_id) == []
-        assert await reservation(client, held) == await estimated(client, held)
+        if entry.sends:
+            assert await record(client, run_id) == [("cancelled", "revoked")]
+            assert driver.calls(client) == before
+            assert await driver.effect(client, run_id) == []
+            if held:
+                assert await reservation(client, held) == await estimated(client, held)
+        else:  # it goes on, but as its entry declares
+            assert (await record(client, run_id), await driver.effect(client, run_id)) == (
+                driver.tightened if "L4" in entry.differs else ([("succeeded", None)], driver.applied))
         await costs(client, run_id)
         await through(client, watch, name, run_id)
     held_or_finished(watches)
@@ -466,19 +565,23 @@ async def late(driver, name, case, tmp_path):
             assert await reservation(client, held) == [("settled", "reported", COST)]
             await through(client, watch, name, run_id)
         else:
-            assert run_id in await driver.owners(client)[case](revoke=False)  # revoked, or deleted, in the record
+            revoked = await driver.owners(client)[case](revoke=False)
+            assert run_id in revoked  # revoked, or deleted, in the record
             driver.release()
+            if (replied := getattr(driver, "replied", None)) is not None:  # an answer: taken or refused, then the
+                await replied()  # deletion's stop reaches the run, as the API's deletion sends it
+                client.state["harness"].revoke(revoked)
             await ended(client, run_id)
             assert driver.calls(client) == before  # nothing more sent
             assert await driver.effect(client, run_id) == []
             found = await record(client, run_id)
             assert found == [("cancelled", "revoked")] or not found and case in WENT_WITH
             if case == "project":  # the late usage recreates nothing
-                assert await reservation(client, held) == []
                 assert await rows(client, "SELECT count(*) FROM budget_reservations WHERE project_id = ?",
                                   project) == [(0,)]
+                assert not held or await reservation(client, held) == []
             else:  # its reported cost, kept once
-                assert await reservation(client, held) == [("settled", "reported", COST)]
+                assert not held or await reservation(client, held) == [("settled", "reported", COST)]
                 if found:
                     await costs(client, run_id)
                     await through(client, watch, name, run_id)
@@ -500,6 +603,43 @@ async def test_finished_never_reruns(name, tmp_path):
         assert driver.calls(client) == 0
         await unchanged(client, before)
     held_or_finished(watches)
+
+
+async def test_a_restore_refuses_its_index_runs_list_and_cancel_until_its_kick_holds_them(tmp_path):
+    """The index entry's L1 difference: a restore whose backup holds an index run left running ends it interrupted and
+    records a fresh run for its project as its database is put in place (search.open_index), held by nothing, and starts
+    background work only once it has committed (backups.start_background, held here): meanwhile the list and the run's
+    Cancel answer 503 restoring, so nothing reads it interrupted. Then its kick holds it and it runs to its end."""
+    driver = driver_of("index")
+    async with driver.app(tmp_path) as client:
+        await driver.setup(client)
+        left = await driver.start(client)
+        backup = (await client.post("/api/backups")).json()["id"]  # holding the run, recorded running
+        driver.release()
+        await ended(client, left)
+        reached, go, real = asyncio.Event(), asyncio.Event(), backups.start_background
+
+        async def paused(state):
+            reached.set()
+            await go.wait()
+            return await real(state)
+        backups.start_background = paused
+        try:
+            restoring = asyncio.create_task(client.post("/api/backups/restore", json={"generation": backup}))
+            await asyncio.wait_for(reached.wait(), 30)
+            [(fresh,)] = await rows(client, "SELECT id FROM runs WHERE workflow = 'index' AND status = 'running'")
+            assert fresh != left and not client.state["harness"].registry.is_active(fresh)  # recorded, held by nothing
+            for response in (await client.get("/api/activity", params={"run_id": fresh}),
+                             await client.post(f"/api/runs/{fresh}/cancel")):
+                assert (response.status_code, response.json()["code"]) == (503, "restoring")
+            go.set()
+            assert (await restoring).status_code == 200
+        finally:
+            backups.start_background = real
+        await ended(client, fresh)
+        assert await rows(client, "SELECT id, status FROM runs WHERE workflow = 'index' ORDER BY rowid") == [
+            (left, "interrupted"), (fresh, "succeeded")]
+        assert await driver.effect(client, fresh) == driver.applied
 
 
 @pytest.mark.parametrize("then", ["start", "close"])
@@ -606,3 +746,81 @@ async def test_between_the_commit_and_the_start(name, event, tmp_path):
         else:
             await through(client, watch, name, run_id)
     held_or_finished(watches)
+
+
+# A run this process has already finished is never held again (backend/runs.py Registry.add_background), whoever asks:
+# the kick (tests/test_detached_tail.py), Harness.start_again and _background's re-add after a shutdown that timed out.
+
+
+@contextlib.asynccontextmanager
+async def unheld_index_run(tmp_path):
+    """An app, its General project's index run recorded running and held by nothing (as Harness.record_in records one
+    while the app is closing), and the ids every background run's task began with."""
+    async with started(tmp_path / "data") as client:
+        harness, run_id, began = client.state["harness"], new_id(), []
+        [(general,)] = await rows(client, "SELECT id FROM projects WHERE kind = 'general'")
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.execute(
+            "INSERT INTO runs (id, project_id, kind, workflow, inputs) VALUES (?, ?, 'background', 'index', '{}')",
+            (run_id, general)))
+
+        def starting(active, _real=harness._background):  # every background run's task begins here
+            began.append(active.run_id)
+            return _real(active)
+        harness._background = starting
+        yield client, run_id, began
+
+
+async def test_start_again_whose_read_found_a_run_a_kick_then_finished_starts_no_second_task(tmp_path):
+    async with unheld_index_run(tmp_path) as (client, run_id, began):
+        harness = client.state["harness"]
+        read, holding, real_read = asyncio.Event(), asyncio.Event(), harness._read
+
+        async def paused_read(fn):  # start_again's read of the run, held up once it has read it running
+            found = await real_read(fn)
+            if any(isinstance(c, str) and c.startswith("SELECT 1 FROM runs WHERE id = ?")
+                   for c in fn.__code__.co_consts):
+                read.set()
+                await holding.wait()
+            return found
+        harness._read = paused_read
+        again = asyncio.create_task(harness.start_again(run_id))
+        await asyncio.wait_for(read.wait(), 10)
+        await harness.kick_background()  # holds it and starts it, and it ends
+        await until(lambda: run_id in harness.registry.finished and not harness.registry.is_active(run_id))
+        holding.set()
+        await again
+        await background_idle(client)
+        assert began.count(run_id) == 1
+        assert await record(client, run_id) == [("succeeded", None)]
+
+
+async def test_a_run_finished_after_a_shutdown_that_timed_out_is_not_held_again_once_the_app_admits_again(tmp_path):
+    """Its terminal write still under way when the shutdown's wait ends, then a resume, then the write commits: the
+    run is finished and let go, and _background's re-add for a run stopped by a shutdown starts no second task."""
+    async with unheld_index_run(tmp_path) as (client, run_id, began):
+        harness = client.state["harness"]
+        reached, written, finish = threading.Event(), threading.Event(), harness._finish_local
+
+        def paused(conn, active, *args, **kwargs):  # its terminal write waits until `written`
+            if active.run_id == run_id:
+                reached.set()
+                assert written.wait(10)
+            return finish(conn, active, *args, **kwargs)
+        harness._finish_local = paused
+        await harness.kick_background()
+        assert await asyncio.to_thread(reached.wait, 10)
+        assert await harness.shutdown(timeout=0.1) == 1  # its write is still under way
+        await harness.resume()  # admitting again; the kick finds it held
+        written.set()
+        await until(lambda: run_id in harness.registry.finished and not harness.registry.is_active(run_id))
+        await background_idle(client)
+        assert began == [run_id]
+        assert await record(client, run_id) == [("succeeded", None)]
+
+
+async def test_every_entry_but_the_unwritten_child_run_has_a_driver():
+    """G1c item 17, the census extended (tests/test_lifecycle_census.py checks each named driver is one): every kind a
+    backend module writes or runs is driven through these scenarios; the child run, which none writes yet, waits for its
+    writer."""
+    assert [name for name, entry in CONTRACT.items() if not entry.driver] == [
+        name for name, entry in CONTRACT.items() if "writer" in entry.differs] == ["child"]
