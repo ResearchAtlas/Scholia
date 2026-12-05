@@ -114,6 +114,15 @@ def stuck(*args):  # a folder that never answers (a share gone)
     threading.Event().wait()
 
 
+replace = os.replace
+
+
+def swapping(source, target, *args, **kwargs):  # tests/test_restore_kill.py's point: the restored database in place,
+    if str(target).endswith("/projects") and "/.staging/" in str(target):  # the live projects folder about to go aside
+        crash()
+    return replace(source, target, *args, **kwargs)
+
+
 backups._write_zip = writing
 if scenario == "export_published":
     backups._publish = published
@@ -123,6 +132,8 @@ if scenario == "restart_removed":
     backups._remove_temporary, backups._start_removal = removing, started_then_crash
 if scenario == "restart_blocked":
     backups._remove_temporary = stuck
+if scenario == "restore_killed":  # destination: a full backup file to restore
+    os.replace = swapping
 
 app = create_app(data, origin=ORIGIN, keyring_backend=Keyring(),
                  transport=httpx.MockTransport(lambda request: httpx.Response(404)))  # it calls no model
@@ -143,7 +154,10 @@ async def main():
             sys.exit(4)  # it never ended
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN,
                                      headers={"X-Scholia-Client": "local"}) as client:
-            project = (await client.post("/api/projects", json={"name": "Night shift interviews"})).json()["id"]
+            if scenario == "restore_killed":
+                await client.post("/api/backups/restore", json={"file": destination})
+                return  # not killed
+            project =(await client.post("/api/projects", json={"name": "Night shift interviews"})).json()["id"]
             await client.post("/api/conversations", json={"project_id": project, "title": "Participant 7's account"})
             sha256 = await asyncio.to_thread(state["content"].put, PAPER, "text/markdown")  # a paper, stored unread
 
@@ -202,10 +216,12 @@ def found(destination):
 
 
 def removals_ended():
-    """Wait for the removals a run's ending started (backups._start_removal), which it does not wait for itself."""
+    """Wait for the removals a run's ending started (backups._start_removal), which it does not wait for itself: each
+    must end within 10 s."""
     for thread in threading.enumerate():
         if thread.name == "scholia-archive-removal":
             thread.join(10)
+            assert not thread.is_alive()
 
 
 def stored(data, run_id):
@@ -306,6 +322,56 @@ async def test_a_removal_that_never_returns_holds_neither_the_run_nor_the_proces
     run_id, status, _ = await launched(data)
     # A known limit: its run ended before its removal could, and a quit then leaves the file for good.
     assert status == "interrupted" and list(found(destination)) == [f".scholia-{run_id}.zip.tmp"]
+
+
+async def test_a_restore_finished_at_the_launch_after_a_kill_never_removes_a_live_writers_file(tmp_path, monkeypatch):
+    from test_backups import archived_run, held_at, new_project
+    first, second, shared, kept = (tmp_path / name for name in ("first", "second", "shared", "kept"))
+    shared.mkdir()
+    kept.mkdir()
+    entered, go, released, real = threading.Event(), threading.Event(), [], backups_module._write_zip
+
+    def writing(destination, prefix, *args, progress=None, **kwargs):
+        def progressed(done, total):
+            if prefix.startswith("scholia-project") and done == 0:  # the export's file made, nothing in it yet
+                entered.set()
+                released.append(go.wait(60))
+            progress(done, total)
+        return real(destination, prefix, *args, progress=progressed, **kwargs)
+
+    monkeypatch.setattr(backups_module, "_write_zip", writing)
+    reached, release = held_at(monkeypatch, "_staging")  # A's full backup, holding backups_lock before its copy
+    async with started(second) as two:  # installation B, with a project of its own: a live projects folder
+        await new_project(two, "B's own")
+    try:
+        async with started(first) as one:  # installation A
+            project = await new_project(one)
+            backup = asyncio.create_task(archived_run(one, "/api/backups/full", {"destination": str(kept)}))
+            assert await asyncio.to_thread(reached.wait, 10)
+            export = (await one.post(f"/api/projects/{project}/export",
+                                     json={"destination": str(shared)})).json()["run_id"]  # recorded, waiting
+            release.set()
+            copy = await backup  # its copy holds the export running
+            assert copy.status == "succeeded" and await asyncio.to_thread(entered.wait, 10)  # the export writes now
+            # B restores that copy and is killed with the restored database in place, before anything marked it
+            await asyncio.to_thread(run_child, second, copy.result["file"], "restore_killed")
+            assert (second / "backups" / backups_module.JOURNAL).exists()
+            async with started(second, setup=False) as two:  # B's next launch finishes the restore forward
+                await run_finished(two, export)
+                [(status, mark)] = await asyncio.to_thread(two.state["db"].read, lambda conn: conn.execute(
+                    "SELECT status, json_extract(inputs, '$.restored') FROM runs WHERE id = ?", (export,)).fetchall())
+            removals_ended()
+            assert (status, mark) == ("interrupted", 1)
+            assert (shared / f".scholia-{export}.zip.tmp").exists() and not go.is_set()  # A still writing it
+            go.set()
+            run = await run_finished(one, export)
+        assert released == [True] and run["status"] == "succeeded", run  # its hold ended by the release, not a timeout
+        with zipfile.ZipFile(run["result"]["file"]) as archive:
+            assert archive.testzip() is None
+        assert [path.name for path in shared.iterdir()] == [Path(run["result"]["file"]).name]
+    finally:
+        release.set()
+        go.set()
 
 
 # Known limits, as they are: what one launch cannot reach stays.

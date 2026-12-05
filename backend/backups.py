@@ -601,11 +601,10 @@ def register(harness, state):
         if active.context is not None:
             return
         try:
-            destination, restored = conn.execute(
-                "SELECT json_extract(inputs, '$.destination'), json_extract(inputs, '$.restored') FROM runs"
-                " WHERE id = ?", (active.run_id,)).fetchone()
-            if not restored:
-                _start_removal(destination, active.run_id)
+            [(text,)] = conn.execute("SELECT inputs FROM runs WHERE id = ?", (active.run_id,)).fetchall()
+            inputs = json.loads(text or "{}")  # as the harness decoded them for the writer: both name one folder
+            if not inputs.get("restored"):  # the mark first: a marked run's folder is never read
+                _start_removal(inputs.get("destination"), active.run_id)
         except Exception as error:  # a record it cannot read (text that does not decode, say): no removal
             log.warning("an interrupted archive's temporary file was left (%s)", type(error).__name__)
 
@@ -839,11 +838,7 @@ async def _replace(state, body, staging, purges):
             # as a launch opens it: a backup before its first migration, which rotates nothing under a week old (R3)
             restored = await asyncio.to_thread(Database, data_dir)  # its checks and migrations
             await state["start"](restored, kick=False)  # recovered; nothing is served or runs on its own yet
-            # Before its commit: an archive run it brings in running may have a live writer elsewhere (a copy taken
-            # while it waited for backups_lock, restored on another Mac), so none removes what it was writing.
-            await asyncio.to_thread(restored.write, lambda conn: conn.execute(
-                "UPDATE runs SET inputs = json_set(inputs, '$.restored', 1) WHERE status = 'running'"
-                " AND workflow IN ('full_backup', 'project_export')"))
+            await asyncio.to_thread(_mark_restored, restored)  # before its commit
             missing = await recorded("missing_files", _missing_files, restored)
             record = {
                 "id": journal["id"],
@@ -1145,6 +1140,16 @@ def _put_in_place(data_dir, staged, aside, restore_id, audits=(), listed=None, g
     return journal
 
 
+def _mark_restored(db):
+    """Mark the archive runs a restored database holds running (inputs.restored), before anything can start them: a
+    writer of theirs may be alive elsewhere (a copy taken while one waited for backups_lock, restored on another Mac),
+    so their ending removes nothing (register). Every way a restored database comes into use calls it before its
+    journal commits: the restore (_replace) and the launch that finishes one forward (open_at_launch)."""
+    db.write(lambda conn: conn.execute(
+        "UPDATE runs SET inputs = json_set(inputs, '$.restored', 1) WHERE status = 'running'"
+        " AND workflow IN ('full_backup', 'project_export')"))
+
+
 def _commit_journal(data_dir, journal, audits):
     """The restore is committed (direction "done"), synced, before its app serves anything: a launch
     never replays or undoes it any more, and its staging goes; the launch only writes audits (the
@@ -1383,6 +1388,7 @@ async def open_at_launch(state, maintenance):
             db = await _open(state, maintenance, kick=False)  # nothing runs on its own until it commits
             if db is None:
                 raise DatabaseDamagedError("the restored database failed its check")
+            await asyncio.to_thread(_mark_restored, db)  # as the restore it finishes does, before its commit
             audits = [*journal.get("audits", []), {"id": journal.get("id"), "interrupted": True, "finished": "forward"}]
             await asyncio.to_thread(_commit_journal, data_dir, journal, audits)  # before anything is served
         except Exception as error:
