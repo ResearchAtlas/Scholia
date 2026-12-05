@@ -242,11 +242,13 @@ def recorder_problems(sources):
     """What breaks the one-recorder rule, for {module file name: source}."""
     problems = []
     for name, source in sources.items():
-        for callee, allowed in (("settle", "_settle_attempts"), ("_settle_attempts", "_record_attempts"),
-                                ("settle_left_open", "recover")):
+        # what a crash left open: by recovery, and, for one run, by a start that ends it as revoked or stopped in its
+        # record (Harness._background, the recorded Stop), whose earlier ending may have left one open
+        for callee, allowed in (("settle", ("_settle_attempts",)), ("_settle_attempts", ("_record_attempts",)),
+                                ("settle_left_open", ("recover", "_background"))):
             for chain, line in calls_to(source, callee):
-                if name != "runs.py" or allowed not in chain:
-                    problems.append(f"{name}:{line} calls {callee} outside {allowed}")
+                if name != "runs.py" or not set(allowed) & set(chain):
+                    problems.append(f"{name}:{line} calls {callee} outside {' or '.join(allowed)}")
     runs = ast.parse(sources["runs.py"])
     record = next(n for n in ast.walk(runs) if isinstance(n, ast.FunctionDef) and n.name == "_record_attempts")
     close = next(n for n in ast.walk(runs) if isinstance(n, ast.FunctionDef) and n.name == "_close_call")

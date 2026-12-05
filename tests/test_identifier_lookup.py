@@ -74,6 +74,39 @@ async def test_a_project_made_local_only_before_dispatch_sends_nothing(tmp_path,
         assert paper["checked_by"] is None and paper["title"] == "paper"  # left as it was
 
 
+@pytest.mark.parametrize("refused_by", ["the gate", "its ask"])
+async def test_a_lookup_refused_for_a_stop_it_has_not_heard_ends_stopped_never_as_a_change_to_the_project(
+        tmp_path, reading_stub, refused_by):
+    # The recorded Stop (ticket 74): Stop is in the lookup's record while it waits for its paper's reading, and its
+    # holder has not heard it (Harness.cancel's write, before its second look reaches a holder taken during it). Its
+    # first request is refused by the dispatch check, which the gate audits as revoked ("the run was told to stop"), or,
+    # in a Local only project, its question is refused. Either way it ends cancelled with the researcher's reason, as a
+    # Stop, with nothing sent and "the project changed" said nowhere: not its reason, its summary, its events or the
+    # Library.
+    reached, go = hold_extraction(reading_stub, tmp_path)
+    async with started(tmp_path / "data", scholarly(openalex={DOI: openalex_work(DOI, TITLE)})) as client:
+        project = await project_of(client, level="local_only" if refused_by == "its ask" else "normal")
+        result = await added(client, project, ("paper.pdf", synthetic.paper_pdf()))
+        await asyncio.to_thread(reached.wait, 10)
+        lookup_run = result["lookup_run_id"]
+        held = client.state["harness"].registry.runs[lookup_run]
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.execute(
+            "UPDATE runs SET cancel_reason = 'researcher' WHERE id = ?", (lookup_run,)))
+        go.set()
+        run = await run_finished(client, lookup_run)
+        assert (run["status"], run["cancel_reason"]) == ("cancelled", "researcher")
+        assert not held.cancel_requested.is_set()  # it never heard the Stop
+        await background_idle(client)
+        assert client.provider.scholarly.requests == []
+        assert [(entry["decision"], entry["reason"]) for entry in await gate_log(client)] == (
+            [("deny", "revoked")] if refused_by == "the gate" else [])
+        assert await rows(client, "SELECT summary FROM runs WHERE id = ?", lookup_run) == [(None,)]
+        assert await rows(client, "SELECT count(*) FROM run_events WHERE run_id = ? AND data LIKE '%project_changed%'",
+                          lookup_run) == [(0,)]
+        [paper] = (await listing(client, project))["materials"]
+        assert (paper["lookup"]["status"], paper["lookup"]["reason"]) == ("cancelled", None)  # stopped, nothing else
+
+
 @pytest.mark.parametrize("change", ["lock", "delete the material", "delete the project", "made private"])
 async def test_a_change_while_a_lookup_is_in_flight_sends_nothing_more_and_writes_nothing(tmp_path, change):
     records = {DOI: openalex_work(DOI, TITLE), "10.5555/second.paper": openalex_work("10.5555/second.paper", "Second")}
@@ -790,6 +823,39 @@ async def test_a_run_tried_again_while_left_running_in_the_record_ends_there_and
         await asyncio.sleep(0.2)
         assert len(mock.requests) == asked  # its retry ran it: it is never started again
         assert (await run_finished(client, first))["status"] == "interrupted"
+
+
+async def test_retry_of_a_stopped_lookup_nothing_holds_does_the_work_once_and_leaves_the_old_run_interrupted(tmp_path):
+    # The recorded Stop (ticket 74) on a lookup left running and held by nothing: answered interrupted, the Stop in its
+    # record. Retry asks for the work again: the new run does it, once, and the old run is left interrupted with the
+    # researcher's reason, never started again, at a kick or the next launch.
+    mock = MockScholarly(openalex={DOI: openalex_work(DOI, TITLE)})
+    provider, data = MockProvider(scholarly=mock), tmp_path / "data"
+    async with started(data, provider) as client:
+        project = await project_of(client)
+        result = await added(client, project, ("paper.pdf", synthetic.paper_pdf()))
+        await settled(client, project)
+        first, harness = result["lookup_run_id"], client.state["harness"]
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.execute(  # as a lost worker leaves it
+            "UPDATE runs SET status = 'running', finished_at = NULL WHERE id = ?", (first,)))
+        harness.registry.finished.discard(first)
+        asked = len(mock.requests)
+        assert (await client.post(f"/api/runs/{first}/cancel")).json() == {"run_id": first, "status": "interrupted"}
+        assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", first) == [
+            ("running", "researcher")]
+        retried = await client.post(f"/api/runs/{first}/retry")
+        assert retried.status_code == 201, retried.text
+        assert (await run_finished(client, retried.json()["run_id"]))["status"] == "succeeded"
+        assert len(mock.requests) == asked + 1
+        assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", first) == [
+            ("interrupted", "researcher")]
+        await harness.kick_background()
+        await background_idle(client)
+    async with started(data, provider, setup=False) as client:
+        await background_idle(client)
+        assert len(mock.requests) == asked + 1
+        assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", first) == [
+            ("interrupted", "researcher")]
 
 
 @pytest.mark.parametrize("kick", ["holds it after the retry commits", "holds it during the retry"])

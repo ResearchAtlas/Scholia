@@ -34,7 +34,9 @@ The fields of an entry:
 - restart: what a launch after a crash does with it unfinished: "interrupted" (it ends interrupted), "rules" (spec 6.1's
   four rules, `Harness._background`), "inputs" (its handler starts again from its inputs) or "fresh" (it ends
   interrupted and a fresh run of its project is recorded). Whichever it is, one revoked in its record ends cancelled
-  instead (backend/runs.py:566 for turns and child runs, backend/runs.py:2723 for background runs).
+  instead (backend/runs.py:580 for turns and child runs, backend/runs.py:2763 for background runs), and so does a
+  background run of a kind whose restart is "rules" or "inputs" stopped in its record: its Stop is recorded
+  (backend/runs.py `Harness.cancel`), the other kinds' (`STOP_NOT_RECORDED`, tests/test_lifecycle_census.py) is not.
 - pays: whether it opens budget reservations.
 - path: the terminal writes a live run of it ends through. Recovery's own writes are not among them.
 - ending: whether its workflow has an ending in `Harness.endings`.

@@ -143,13 +143,15 @@ def run_cost(conn, run_id: str) -> float:
     return round(total, _DECIMALS)
 
 
-def settle_left_open(conn) -> int:
+def settle_left_open(conn, run_id: str | None = None) -> int:
     """After a crash: settle every reservation still open at its estimate, marked
     estimated, since its call may have gone out. Returns how many it settled.
-    Called at startup, before any run of this process reserves."""
+    Called at startup, before any run of this process reserves; and with run_id, for
+    that run alone, by a start that ends a run revoked or stopped in its record
+    (runs.Harness._background), whose earlier ending may have failed with one open."""
     cursor = conn.execute(
         "UPDATE budget_reservations SET status = 'settled', settled_usd = estimate_usd, basis = 'estimated',"
-        " settled_at = ? WHERE status = 'open'",
-        (utc_now(),),
+        " settled_at = ? WHERE status = 'open' AND (? IS NULL OR run_id = ?)",
+        (utc_now(), run_id, run_id),
     )
     return cursor.rowcount

@@ -1301,6 +1301,43 @@ async def test_a_settlement_on_stop_or_recovery_records_the_notices_it_reaches(t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["researcher", "revoked"])
+async def test_a_start_that_ends_a_run_stopped_or_revoked_in_its_record_settles_what_it_left_open(tmp_path, reason):
+    # The recorded Stop (ticket 74): a title run stopped, or revoked, in its record and held by nothing, its call's $0.05
+    # reservation left open by an ending that failed in this launch. A kick's start ends it as its record says and
+    # settles that reservation as recovery does at a launch: at its estimate, marked estimated, recording the budget
+    # notices that settlement reaches, as any settlement does.
+    from scholia_app import send
+    from test_detached_tail import seed_title_run
+    async with await _app(tmp_path) as client:
+        conversation, project = await _conversation(client)
+        await _project_budget(client, project, 1.0)
+        await _spent(client, project, 0.49)
+        turn = (await send(client, conversation))[0]["run_id"]  # its turn, at $0.002
+        run_id = await seed_title_run(client, conversation, attempts=1)
+        other = new_id()  # another run's call still open, which this start leaves to that run
+
+        def stopped_with_a_call_open(conn):
+            conn.execute("UPDATE runs SET cancel_reason = ? WHERE id = ?", (reason, run_id))
+            conn.execute("INSERT INTO budget_reservations (id, run_id, step_seq, project_id, estimate_usd)"
+                         " VALUES (?, ?, 0, ?, 0.05)", (new_id(), run_id, project))
+            conn.execute("INSERT INTO budget_reservations (id, run_id, step_seq, project_id, estimate_usd)"
+                         " VALUES (?, ?, 9, ?, 0.01)", (other, turn, project))
+        await asyncio.to_thread(client.state["db"].write, stopped_with_a_call_open)
+        await client.state["harness"].kick_background()
+        while client.state["harness"].registry.is_active(run_id):
+            await asyncio.sleep(0.01)
+        assert await _rows(client, "SELECT status, cancel_reason, settled_cost_usd FROM runs WHERE id = ?", run_id) == [
+            ("cancelled", reason, 0.05)]
+        assert await _rows(client, "SELECT status, basis, settled_usd FROM budget_reservations WHERE run_id = ?",
+                           run_id) == [("settled", "estimated", 0.05)]
+        assert await _rows(client, "SELECT status FROM budget_reservations WHERE id = ?", other) == [("open",)]
+        assert await _rows(client, "SELECT json_extract(data, '$.budget'), json_extract(data, '$.percent')"
+                                   " FROM run_events WHERE run_id = ? AND type = 'budget_notice'", run_id) == [
+            ("project", 50)]
+
+
+@pytest.mark.asyncio
 async def test_the_notices_a_recorded_settlement_reached_are_streamed_when_stop_lands_as_its_client_closes(
         tmp_path, monkeypatch):
     # PR 52 cycle 4 (G5, N2; cycle 4 A's probe): both budgets at $0.49 of $1, and a $0.02 reply, whose receipt records
