@@ -17,9 +17,8 @@ Each fact says what it holds, who writes it, and what becomes of it when the pro
 CRASH. One rebuilt or not needed names the code that makes it so ("path:Qualified.name"), each checked to exist; where
 one line of that code shows the claim, that text (its anchor) is checked to be in the first code named, read as code:
 comments, docstrings and strings standing alone left out, and quoted as ast.unparse quotes. One lost where a researcher
-can tell names what covers it: a recorded decision ("decided: "), a planned change ("planned: "), or a behaviour the
-code states as its design with no decision of its own found ("documented: "). One nothing covers is in UNCOVERED, so a
-new one fails until it is decided.
+can tell names what covers it: a recorded decision ("decided: ") or a planned change ("planned: "). One nothing covers
+is in UNCOVERED, so a new one fails until it is decided.
 
 ELSEWHERE is a hand list of the state about a run that modules other than runs.py keep in memory: each entry is checked
 to name something its module still binds, and its claims as above, but a new one there is not found by reading. Judged
@@ -36,6 +35,8 @@ What it cannot see:
   not;
 - a run's working state in its task's frames (locals, closures, agent.Turn), which every run loses with its task, as
   tests/lifecycle_contract.py's `restart` declares;
+- a mutable default argument, a cached function (functools.lru_cache and the like), or an attribute stored on a
+  module-level object (`log.by_run = {}`);
 - whether a claim holds: an anchor ties it to one line of code being there, not to what that code does. Facts that
   share an anchor (four share the kick's SELECT) are each tied to that one line, and a fact with code but no anchor
   (`Harness._tasks`) only to its code existing.
@@ -56,7 +57,7 @@ NOT_NEEDED = "not needed after a restart"
 LOST_UNSEEN = "lost, and nothing a researcher was told depends on it"
 LOST_SEEN = "lost, and a researcher can tell"
 CRASH = (REBUILT, NOT_NEEDED, LOST_UNSEEN, LOST_SEEN)
-COVERS = ("decided: ", "planned: ", "documented: ")
+COVERS = ("decided: ", "planned: ")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -173,8 +174,9 @@ MEMORY = dict(
                        "the links it is for are written with each body, before its attempt is sent",
                        ("backend/runs.py:_keep_body",), "INSERT OR IGNORE INTO run_body_materials"),
         declined=Fact("that an attempt was refused at dispatch for the turn's time limit", "Harness._call",
-                      NOT_NEEDED, "only a turn's time limit sets it; a turn left running ends interrupted, with"
-                      " Continue offered as at a limit", (_RECOVER,), _TURNS_END),
+                      NOT_NEEDED, "only a turn's time limit sets it; a turn whose refusal was not yet recorded when"
+                      " the process ended reads interrupted, not stopped at its time limit, and is offered Continue"
+                      " either way", (_RECOVER,), _TURNS_END),
         revoked=Fact("that an attempt was refused at dispatch for what it holds, so the run ends revoked",
                      "Harness._call", REBUILT, "the dispatch check writes the revocation into the run's record as it"
                      " refuses, and every start and recovery read it there",
@@ -275,9 +277,6 @@ LEFT_OUT = dict(
                  readings="a semaphore on readings at once (backend/materials.py register)"),
 )
 
-_NOT_RESUMED = ("documented: backend/local_helper.py's docstring, no decision of its own found: a download or an import"
-                " is never resumed; what it left is removed at the next launch at the latest, and never installed")
-
 # The rest of backend/: state about a run that another module keeps in memory, by "path:name", "path:Class.attribute"
 # or "path:function.local".
 ELSEWHERE = {
@@ -310,16 +309,19 @@ ELSEWHERE = {
     "backend/local_helper.py:Local.download": Fact(
         "the search model's download under way (its bytes received, its state), which Settings shows",
         "Local.start_download, Local._download", LOST_SEEN,
-        "after a restart no download is under way and the model is not installed",
-        ("backend/local_helper.py:Local.prepare",), "glob(f'*/*{PART}')", covered=_NOT_RESUMED),
+        "after a crash the download is gone: the next launch removes its .part file, the model reads as not installed,"
+        " and the researcher has to ask for it again. Only backend/local_helper.py's docstring states this",
+        ("backend/local_helper.py:Local.prepare",), "glob(f'*/*{PART}')"),
     "backend/local_helper.py:Local.importing": Fact(
         "that a model file is being imported", "Local.import_file", LOST_SEEN,
-        "after a restart no import is under way and the model is not installed",
-        ("backend/local_helper.py:Local.prepare",), "glob(f'*/*{PART}')", covered=_NOT_RESUMED),
+        "after a crash the import is gone: the next launch removes its .part file, the model reads as not installed,"
+        " and the researcher has to import it again. Only backend/local_helper.py's docstring states this",
+        ("backend/local_helper.py:Local.prepare",), "glob(f'*/*{PART}')"),
 }
 
 # Facts lost where a researcher can tell that nothing covers yet, found by this census.
-UNCOVERED = {"backend/backups.py:_write_zip.tmp", "Harness.stopped"}
+UNCOVERED = {"backend/backups.py:_write_zip.tmp", "Harness.stopped", "backend/local_helper.py:Local.download",
+             "backend/local_helper.py:Local.importing"}
 
 FACTS = {f"{owner}.{name}": fact for table in (MEMORY, REQUESTED_CANCEL) for owner, facts in table.items()
          for name, fact in facts.items()}
@@ -564,8 +566,9 @@ def test_planted_a_claim_the_code_no_longer_makes_fails():
         "backend/reading.py:LIVE: backend/reading.py:_sentinel is not in the source"]
     assert claim_problems({"Registry.turns": dataclasses.replace(FACTS["Registry.turns"], code=())}) == [
         f"Registry.turns: names no code that makes it {NOT_NEEDED}"]
-    assert claim_problems({"Harness.stopped": dataclasses.replace(FACTS["Harness.stopped"], covered="soon")}) == [
-        "Harness.stopped: covered by 'soon', which is not a cover of a loss seen"]
+    for cover in ("soon", "documented: backend/local_helper.py's docstring"):  # neither a decision nor a plan
+        assert claim_problems({"Harness.stopped": dataclasses.replace(FACTS["Harness.stopped"], covered=cover)}) == [
+            f"Harness.stopped: covered by {cover!r}, which is not a cover of a loss seen"]
 
 
 def test_planted_a_fact_lost_where_a_researcher_can_tell_with_no_cover_fails():
