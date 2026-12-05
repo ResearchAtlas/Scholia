@@ -39,7 +39,8 @@ What they do not prove:
 - a crash: only a graceful restart, once the records are final (G1d kills a launch); nor local work's kinds (G1c), nor
   L9 (S1-25);
 - a Stop, deletion or tightening at any point but the model reply (and, for Stop, the reserved step before it and the
-  final commit), or a project tightened to Private;
+  final commit; for title and memory runs, a Cancel, a deletion, a tightening, the review lock or a lowered budget
+  between the answer's commit and the run's start too), or a project tightened to Private;
 - runs of several steps or batches: one answer step and its judge, one title, one extraction, one check batch;
 - the agent's scope through a compaction summary (summary_memory): its memory owner is a record the request recalled,
   revoked through memory_ids (tests/test_compaction.py covers summaries);
@@ -548,7 +549,7 @@ async def test_cancel_before_the_kick(name, then, tmp_path):
         assert await record(client, run_id) == [("cancelled", "researcher")]
         assert driver.calls(client) == before
         assert await driver.effect(client, run_id) == []
-        assert await rows(client, "SELECT attempts, (SELECT count(*) FROM budget_reservations WHERE run_id = id)"
+        assert await rows(client, "SELECT attempts, (SELECT count(*) FROM budget_reservations WHERE run_id = runs.id)"
                                   " FROM runs WHERE id = ?", run_id) == [(0, 0)]
         if name == "memory":
             assert await rows(client, "SELECT memory_status FROM turns WHERE run_id = (SELECT source_turn_id FROM runs"

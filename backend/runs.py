@@ -228,9 +228,9 @@ class Registry:
         self.runs[claim.run_id] = claim
         return claim
 
-    def add_background(self, run_id: str) -> ActiveRun | None:
-        with self.lock:
-            if self.closed or run_id in self.runs or run_id in self.retired:
+    def add_background(self, run_id: str, closed_too=False) -> ActiveRun | None:
+        with self.lock:  # closed_too: held while closed as well (the answer's commit, Harness._hold)
+            if (self.closed and not closed_too) or run_id in self.runs or run_id in self.retired:
                 return None
             active = ActiveRun(run_id, "background", None)
             self.runs[run_id] = active
@@ -672,13 +672,13 @@ class Harness:
 
         A run decides at its commit whether the request came first: one whose result
         commits before it sees the request keeps that result, and the reply says so
-        rather than promising a cancellation. The reply is "cancelling" if the run has not
-        ended within CANCEL_WAIT_SECONDS; or at once if, when the request came, the run was
-        held here with its task still to come (any background run held before its task exists:
+        rather than promising a cancellation. The reply is how the record then reads, but
+        "cancelling" while it still says running for a run asked to stop whose end is still to
+        come: one whose task has not ended within CANCEL_WAIT_SECONDS, or one held here with its
+        task still to come when the request came (any background run held before its task exists:
         start_local, record_background, record_in and the answer's commit each hold one so while
-        their write records it and until they start it) and its record
-        still says running when the reply reads it, whether that task has started since or not:
-        the task ends it as it starts (M3 G1f). A run held by nothing when the request came is
+        their write records it and until they start it), whether that task has started since or
+        not: the task ends it as it starts (M3 G1f). A run held by nothing when the request came is
         asked nothing, and the reply is how it then reads: interrupted, or running if a kick has
         held it since. Repeating it is safe; a finished run is left as it is. S1-33 (PR 52 cycle 5,
         B1): the run is marked stopped before any await, one that had ended too
@@ -687,7 +687,7 @@ class Harness:
         self.stopped.add(run_id)
         await self._record_dropped()
         active = self.registry.runs.get(run_id)
-        unstarted = active is not None and active.task is None  # held, its task to come: read now, it may start soon
+        stopping = active is not None and active.task is None  # held, its task to come: read now, it may start soon
         if active is not None:
             self._request_cancel(active, reason)
             if active.closing is not None:  # its response never started: recorded now
@@ -695,14 +695,13 @@ class Harness:
                 return await asyncio.shield(active.closing)
             if active.task is not None:
                 await asyncio.wait({active.task}, timeout=CANCEL_WAIT_SECONDS)
-                if not active.task.done():
-                    return {"run_id": run_id, "status": "cancelling"}
+                stopping = not active.task.done()  # its task has not ended within the wait
         row = await self._read(lambda conn: conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone())
         if row is None:
             self.stopped.discard(run_id)
             return None
         status = derived_status(row[0], run_id, self.registry)
-        return {"run_id": run_id, "status": "cancelling" if unstarted and status == "running" else status}
+        return {"run_id": run_id, "status": "cancelling" if stopping and status == "running" else status}
 
     async def _record_dropped(self):
         """Record the turns of released stale claims, which never ran, as interrupted."""
@@ -1183,9 +1182,10 @@ class Harness:
         """Start the runs the answer's commit recorded, held from inside it (_hold), once it has committed: as the
         database says, by its finished mark (_ended), whatever the await of it raised; or release them if it did not, as
         nothing of them was written. While the app is closing each starts stopped for the shutdown (a Cancel that came
-        first stays its reason) and the turn waits for them, so shutdown, which waits for the turn, waits for their
-        writes: one cancelled ends so before the database closes, the others stay running for a resume or the next
-        launch, with nothing sent (M3 G1f)."""
+        first stays its reason) and the turn, its conversation let go, waits for them, so shutdown, which waits for the
+        turn, waits for their writes: one cancelled ends so before the database closes, the others stay running for a
+        resume or the next launch, with nothing sent. One whose task cannot be made is let go, for a later kick to
+        start; the answer stays saved (M3 G1f)."""
         held = list(claim.follows)
         if claim.run_id not in self.registry.finished:
             for active in held:
@@ -1195,9 +1195,17 @@ class Harness:
         if closing:
             for active in held:
                 self._request_cancel(active, "shutdown")  # one held after the shutdown asked its runs to stop too
-        self.start_follows(claim)
-        if closing and held:
-            await asyncio.wait([active.task for active in held])
+        try:
+            self.start_follows(claim)
+        except Exception as error:  # the answer is saved: a run given no task is let go, for a later kick to start
+            log.error("a run the answer recorded did not start (%s at %s)", type(error).__name__, _where(error))
+            for active in held:
+                if active.task is None:
+                    self.registry.release(active)
+        started = [active.task for active in held if active.task is not None]
+        if closing and started:
+            self.registry.free_conversation(claim)  # the turn ended at its commit: the next message is taken now
+            await asyncio.wait(started)
 
     async def _end_turn(self, claim, fn):
         """A turn's terminal write fn(conn) -> its final state, to its end whatever cancellations arrive meanwhile: the
@@ -1303,7 +1311,7 @@ class Harness:
             conn.execute(
                 "INSERT INTO runs (id, project_id, kind, workflow, source_turn_id, inputs)"
                 " VALUES (?, ?, 'background', 'title', ?, ?)",
-                (self._hold(claim), ctx["project_id"], claim.run_id, json.dumps({
+                (self._hold(claim, closed_too=True), ctx["project_id"], claim.run_id, json.dumps({
                     "conversation_id": claim.conversation_id, "title_rev": untitled[0],
                     "provider": ctx["route"].provider.name, "model": ctx["route"].model,
                 })))  # content-free: the message is read from the source turn when the run calls
@@ -1315,7 +1323,7 @@ class Harness:
             conn.execute(
                 "INSERT INTO runs (id, project_id, kind, workflow, source_turn_id, inputs)"
                 " VALUES (?, ?, 'background', 'memory', ?, ?)",
-                (self._hold(claim), ctx["project_id"], claim.run_id, json.dumps({
+                (self._hold(claim, closed_too=True), ctx["project_id"], claim.run_id, json.dumps({
                     "conversation_id": claim.conversation_id, "provider": ctx["route"].provider.name,
                     "model": ctx.get("extractor") or ctx["route"].model, "inherited": not ctx.get("extractor")})))
             conn.execute("UPDATE turns SET memory_status = 'pending' WHERE run_id = ?", (claim.run_id,))
@@ -2662,6 +2670,8 @@ class Harness:
             "SELECT id FROM runs WHERE kind = 'background' AND status = 'running'"
             " AND json_extract(inputs, '$.retried_by') IS NULL ORDER BY started_at").fetchall())
         for (run_id,) in rows:
+            if run_id in self.registry.finished:  # ended here since it was read
+                continue
             active = self.registry.add_background(run_id)
             if active is not None:
                 active.task = asyncio.create_task(self._background(active))
@@ -3089,11 +3099,13 @@ class Harness:
         conn.execute("INSERT INTO runs (id, project_id, kind, workflow, inputs) VALUES (?, ?, 'background', ?, ?)",
                      (self._hold(active), project_id, workflow, json.dumps(inputs)))
 
-    def _hold(self, active):
+    def _hold(self, active, closed_too=False):
         """The id for a background run a write records on the writer thread, held here from before that write commits
         and kept on active.follows, to be started once it has committed or released if it did not (record_in, and the
-        answer's commit, _commit_answer). While the app is closing it is held by nothing: the run is recorded unheld."""
-        held = self.registry.add_background(new_id())
+        answer's commit, _commit_answer). While the app is closing it is held by nothing, the run recorded unheld,
+        unless closed_too: the answer's commit holds its runs even then, as _start_answer_runs starts them stopped while
+        the app closes, so a resume before that commit commits finds none of them held by nothing (M3 G1f)."""
+        held = self.registry.add_background(new_id(), closed_too)
         if held is None:
             return new_id()
         active.follows.append(held)
