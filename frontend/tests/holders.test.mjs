@@ -127,3 +127,54 @@ test('what is open changes in one place, and no view holds a conversation of its
   const view = readFileSync(join(SRC, 'components/ConversationView.jsx'), 'utf8');
   assert.match(view, /\n {2}const id = conversationId;\n/, 'the view takes its conversation from the Shell alone');
 });
+
+// Design review AE, the frame: every piece of state of the window's frame (Shell.jsx, SidePanel.jsx) says whether it is
+// what is open. Only the Shell's open is, so a second holder of a project or a conversation to show fails here until it
+// is listed with why it is not one; new state not listed fails, and so does a listing of state no longer there. A
+// declaration check, as the ones above: it sees each useState in the two files, not a ref, a reducer, or state that a
+// component or a hook of another file holds.
+const OPEN = 'OPEN';
+const FRAME = {
+  'components/Shell.jsx: open': OPEN,
+  'components/Shell.jsx: lost': 'the projects this window knows deleted (left: a DELETE answered, or a 404 on the project\'s own record), never emptied: setOpen leaves each, askProject asks for none, the list shows none. It lives as long as the Shell, which App draws once a page load (it leaves only for the damaged database\'s screen, whose way back is a reload), as live.js gone lives as long as the module; a restore reloads the window (design review AB)',
+  'components/Shell.jsx: chosen': 'which side panel is drawn (the Library, the manuscript or none), not what it shows: undecided at each project opened, and the project\'s ui.panel setting decides it only while undecided, in that visit (design review U); else the researcher\'s toggle, or open_place',
+  'components/Shell.jsx: width': 'the window\'s width (useWindowWidth)',
+  'components/Shell.jsx: layout': 'the dividers and whether the sidebar shows, kept in [ui.layout]',
+  'components/Shell.jsx: drawer': 'whether the narrow window\'s sidebar drawer is out',
+  'components/Shell.jsx: removals': 'the two lists\' generations (libraryRead.js generation), moved at each removal',
+  'components/Shell.jsx: settingsOpen': 'whether Settings is open',
+  'components/Shell.jsx: settingsPage': 'the Settings page open_place asked for, until Settings closes',
+  'components/Shell.jsx: notice': 'the window\'s notice, in words',
+  'components/Shell.jsx: dropping': 'whether files are dragged over the window',
+  'components/Shell.jsx: newestDrop': 'a counter: only the newest drop says how it ended (newest)',
+};
+// Each useState of a file, by the name its state is held under; one written another way, by its line (so unlisted).
+const frameState = (file, source) => source.split('\n').filter((line) => /\buseState\(/.test(line) && !/^\s*\/\//.test(line))
+  .map((line) => `${file}: ${/const \[(\w+)(?:, \w+)?\] = useState\(/.exec(line)?.[1] ?? line.trim()}`);
+// What a listing of the frame gets wrong against the state found: state not listed, listings of none, and anything
+// listed as what is open but the Shell's open.
+const frameErrors = (listed, found) => ({
+  unlisted: found.filter((key) => !listed[key]),
+  gone: Object.keys(listed).filter((key) => !found.includes(key)),
+  open: Object.keys(listed).filter((key) => listed[key] === OPEN && key !== 'components/Shell.jsx: open'),
+});
+
+test('every state of the window\'s frame says whether it is part of what is open', () => {
+  const found = ['components/Shell.jsx', 'components/SidePanel.jsx']
+    .flatMap((file) => frameState(file, readFileSync(join(SRC, file), 'utf8')));
+  assert.deepEqual(frameErrors(FRAME, found), { unlisted: [], gone: [], open: [] });
+});
+
+test('the frame check finds state not listed, a listing of none, and a second what is open', () => {
+  const shell = 'import { useState } from \'react\';\nconst [open, setRaw] = useState({});\n'
+    + 'const [picked, setPicked] = useState(null); // a project to show, beside open\nconst held = useState(0);';
+  const found = frameState('components/Shell.jsx', shell);
+  assert.deepEqual(found, ['components/Shell.jsx: open', 'components/Shell.jsx: picked',
+    'components/Shell.jsx: const held = useState(0);']);
+  const [open, picked, held] = found;
+  assert.deepEqual(frameErrors({ [open]: OPEN, 'components/Shell.jsx: gone': 'a flag' }, found),
+    { unlisted: [picked, held], gone: ['components/Shell.jsx: gone'], open: [] });
+  assert.deepEqual(frameErrors({ [open]: OPEN, [picked]: OPEN, [held]: 'a count' }, found).open, [picked]);
+  assert.deepEqual(frameErrors({ [open]: OPEN, [picked]: 'why it is not what is open', [held]: 'a count' }, found),
+    { unlisted: [], gone: [], open: [] });
+});

@@ -4,13 +4,17 @@
 // Design review AF: a component that draws a text field for others (CommitField, FolderField, Passphrase) is a field at
 // each place it is used, since each form decides whether its answer closes it; and a form whose field goes read-only is
 // closed, and its fields written, only by its answer: its other buttons are busy with it (design review U's rule C).
+// An editable surface is a text field too: any tag with contentEditable (not false), and a rich-text editor's content
+// (EditorContent). Neither goes read-only by its tag, so each is listed with its rule. Every .jsx under src is read but
+// the ui kit's; a field is named by its file from components/ (one in src/App.jsx is ../App.jsx's).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'components');
+const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
+const DIR = join(SRC, 'components');
 const COMMITTED = 'CommitField: its commit\'s answer leaves it drawn, and a saved value replaces its text only if nothing was typed since';
 // file: the field's id as written (or its tag's first attribute) -> why no answer changes it over newer text
 const OTHER_RULE = {
@@ -72,25 +76,50 @@ function tags(source, names) {
 }
 // A shared field component (one that draws a text field for others) is named here, so each use is checked: a new one
 // that forwards readOnly to its Input passes at its definition, and must be added (the batch I review).
-const FIELDS = 'Input|Textarea|textarea|input|CommitField|FolderField|Passphrase';
-const files = () => readdirSync(DIR).filter((name) => name.endsWith('.jsx')).map((file) => [file, readFileSync(join(DIR, file), 'utf8')]);
+const FIELDS = 'Input|Textarea|textarea|input|CommitField|FolderField|Passphrase|EditorContent';
+const files = () => readdirSync(SRC, { recursive: true })
+  .filter((name) => name.endsWith('.jsx') && !name.startsWith(`components${sep}ui${sep}`))
+  .map((name) => [relative(DIR, join(SRC, name)), readFileSync(join(SRC, name), 'utf8')]);
+// The text fields' opening tags: each named in FIELDS (or in also), and any tag made editable.
+const fields = (source, also = '') => tags(source, '[A-Za-z][\\w.]*').filter(({ tag }) =>
+  new RegExp(`^<(?:${FIELDS}${also})\\b`).test(tag) || /\bcontentEditable\b(?!=(\{false\}|"false"))/i.test(tag));
 const text = (tag) => !/type="(file|checkbox|radio|range)"/.test(tag);
 const locked = (tag) => /\b(readOnly|disabled)=/.test(tag);
 
-test('every text field keeps what is typed in it from an answer, by one of the two rules', () => {
+// The text fields of sources ([file, source] pairs) that neither go read-only nor are listed in rules, and the listed
+// ones found.
+function unruledFields(sources, rules) {
   const unruled = []; const used = new Set();
-  for (const [file, source] of files()) {
-    for (const { tag, line } of tags(source, FIELDS)) {
+  for (const [file, source] of sources) {
+    for (const { tag, line } of fields(source)) {
       if (!text(tag)) continue;
       const id = /\bid=("([^"]*)"|\{[^\n]*?\}(?=[\s/>]))/.exec(tag);
       const key = `${file}: ${id ? id[2] ?? id[1] : tag.slice(0, 40)}`;
       if (locked(tag)) continue;
-      if (OTHER_RULE[key]) { used.add(key); continue; }
+      if (rules[key]) { used.add(key); continue; }
       unruled.push(`${file}:${line} ${key}`);
     }
   }
+  return { unruled, used };
+}
+
+test('every text field keeps what is typed in it from an answer, by one of the two rules', () => {
+  const sources = files();
+  assert.ok(sources.some(([file]) => file === `..${sep}App.jsx`), 'the files outside components/ are read');
+  assert.ok(!sources.some(([file]) => file.startsWith(`ui${sep}`)), 'the ui kit is not');
+  const { unruled, used } = unruledFields(sources, OTHER_RULE);
   assert.deepEqual(unruled, [], 'text fields that neither go read-only while their request is under way nor are listed with their rule');
   assert.deepEqual(Object.keys(OTHER_RULE).filter((key) => !used.has(key)), [], 'listed fields that no longer exist');
+});
+
+test('an editable surface is a text field: read-only while its request is under way, or listed with its rule', () => {
+  const editor = [['Draft.jsx', '<div className="page" contentEditable onInput={typed} />\n'
+    + '<EditorContent editor={editor} />\n<span contentEditable={false}>{chip}</span>\n<p>{text}</p>']];
+  const [surface, content] = ['Draft.jsx: <div className="page" contentEditable on', 'Draft.jsx: <EditorContent editor={editor} />'];
+  assert.deepEqual(unruledFields(editor, {}).unruled, [`Draft.jsx:1 ${surface}`, `Draft.jsx:2 ${content}`]);
+  const listed = unruledFields(editor, { [surface]: 'a rule', [content]: 'a rule' });
+  assert.deepEqual([listed.unruled, [...listed.used]], [[], [surface, content]]);
+  assert.deepEqual(unruledFields([['Draft.jsx', '<EditorContent id="draft" editor={editor} readOnly={saving} />']], {}).unruled, []);
 });
 
 test('a form whose field goes read-only while its request is under way is closed only by its answer', () => {
@@ -98,7 +127,7 @@ test('a form whose field goes read-only while its request is under way is closed
   for (const [file, source] of files()) {
     for (const open of source.matchAll(/<form\b/g)) {
       const form = source.slice(open.index, source.indexOf('</form>', open.index));
-      if (!tags(form, `${FIELDS}|HoldsChoice`).some(({ tag }) => text(tag) && locked(tag))) continue;
+      if (!fields(form, '|HoldsChoice').some(({ tag }) => text(tag) && locked(tag))) continue;
       for (const { tag, after, at } of tags(form, 'Button|button')) {
         if (/\bdisabled=(?!\{false\})/.test(tag)) continue; // the batch I review: a plain button counts, and disabled={false} is not busy
         const key = `${file}: ${/t\('([^']+)'/.exec(after)?.[1] ?? tag.slice(0, 40)}`;
@@ -122,13 +151,13 @@ test('a form whose field goes read-only is closed only by its answer, whatever a
     const seen = new Set();
     for (const open of source.matchAll(/<form\b/g)) {
       const form = source.slice(open.index, source.indexOf('</form>', open.index));
-      if (!tags(form, `${FIELDS}|HoldsChoice`).some(({ tag }) => text(tag) && locked(tag))) continue;
+      if (!fields(form, '|HoldsChoice').some(({ tag }) => text(tag) && locked(tag))) continue;
       const from = Math.max(...starts.filter((at) => at < open.index));
       if (seen.has(from)) continue;
       seen.add(from);
       const part = source.slice(from, starts.find((at) => at > open.index) ?? source.length);
       const name = /function (\w+)/.exec(part)[1];
-      for (const { tag } of tags(part, FIELDS)) if (text(tag) && !locked(tag)) live.push(`${file}: ${name} ${tag.slice(0, 50)}`);
+      for (const { tag } of fields(part)) if (text(tag) && !locked(tag)) live.push(`${file}: ${name} ${tag.slice(0, 50)}`);
       for (const { tag, after } of tags(part, '[A-Za-z][\\w.]*')) {
         if (!/\bon(Click|Select|Pick|OpenChange)=/.test(tag) || /\bdisabled=(?!\{false\})/.test(tag)) continue;
         const type = /^<([\w.]+)/.exec(tag)[1];
