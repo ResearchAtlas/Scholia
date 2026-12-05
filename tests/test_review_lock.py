@@ -14,7 +14,7 @@ import json
 import pytest
 
 from backend.db import new_id
-from scholia_app import MockProvider, background_idle, declare, events, send, started
+from scholia_app import MockProvider, answer_runs_wait_for_the_close, background_idle, declare, events, send, started
 
 pytestmark = pytest.mark.asyncio
 
@@ -196,20 +196,21 @@ async def router_set(client):
 async def test_a_locked_project_refuses_the_router_and_the_citation_check_before_anything_is_sent(tmp_path):
     from cited import cited, conversation_in, with_papers
     from test_search import WAGES
-    async with cited(tmp_path) as client:
-        await router_set(client)
-        project, _ = await with_papers(client, WAGES)
-        conversation = await conversation_in(client, project)
-        answered = await send(client, conversation, "What does the panel show?")  # routed by the small model
-        assert answered[-1]["status"] == "succeeded"
-        sent = len(client.provider.chats)
-        assert (await lock(client, project, venue="J")).status_code == 200
-        refused = await client.post(f"/api/conversations/{conversation}/message/stream",
-                                    json={"content": "What does the panel show?"})
-        assert (refused.status_code, refused.json()["code"]) == (403, "review_locked")
-        check = await client.post("/api/citations/check", json={"run_id": answered[0]["run_id"]})
-        assert (check.status_code, check.json()["code"]) == (403, "review_locked")
-        assert len(client.provider.chats) == sent  # neither a router, an answer nor a judge call
+    with answer_runs_wait_for_the_close():  # the answer's extraction sends nothing while the requests are counted
+        async with cited(tmp_path) as client:
+            await router_set(client)
+            project, _ = await with_papers(client, WAGES)
+            conversation = await conversation_in(client, project)
+            answered = await send(client, conversation, "What does the panel show?")  # routed by the small model
+            assert answered[-1]["status"] == "succeeded"
+            sent = len(client.provider.chats)
+            assert (await lock(client, project, venue="J")).status_code == 200
+            refused = await client.post(f"/api/conversations/{conversation}/message/stream",
+                                        json={"content": "What does the panel show?"})
+            assert (refused.status_code, refused.json()["code"]) == (403, "review_locked")
+            check = await client.post("/api/citations/check", json={"run_id": answered[0]["run_id"]})
+            assert (check.status_code, check.json()["code"]) == (403, "review_locked")
+            assert len(client.provider.chats) == sent  # neither a router, an answer nor a judge call
 
 
 async def test_a_project_locked_while_its_router_call_runs_sends_nothing_more(tmp_path):
