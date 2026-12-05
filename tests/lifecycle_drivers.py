@@ -7,8 +7,9 @@ reading in tests/reading_stub.py's child, a request to MockScholarly or MockZote
 
 A driver gives:
 - app(path, again=False): the app on path's data folder, an async context manager yielding its client. The first
-  launch stores the key (but test_search's, which calls no model); a launch again (a graceful restart) keeps the driver's keyring, so a run started at launch
-  could call, and answers with a fresh provider, so it counts only the requests made since;
+  launch stores the key (but on test_search's app, which calls no model); a launch again (a graceful restart) keeps
+  the driver's keyring, so a run started at launch could call, and answers with a fresh provider, so it counts only
+  the requests made since;
 - setup(client, owner=None): the project, conversation and records the run works on; owner names the owner a
   scenario will delete, for a driver that sets one up only when it is needed (the agent's memory record);
 - start(client) -> run id: starts the run and returns once it is held at its hold point (a model kind: its model
@@ -19,10 +20,15 @@ A driver gives:
 - owners(client) -> {name: Owner}: its declared owners, the records in its scope, and the owner an L3 difference of
   its entry names; `await owner()` deletes one;
 - calls(client): the requests of this kind made so far in this launch (a model kind's to the provider; local work's to
-  a scholarly source, Zotero, the helper or the model's download source; a reading's children); none for a kind that
-  sends nothing and starts nothing;
+  a scholarly source, Zotero, the helper or the model's download source; a reading's children, counted as each is
+  started); None for a kind that makes none (merge, the archives), declared so, never counted as a zero;
 - changed: None, or changed(client), which changes the run's currency mark (L5);
-- what its entry's differences need: `tightened` (L4), `unrevoked` (L3), `restarted` (L2), `hold` ("published").
+- holds: the other hold points it offers, which a scenario sets as `hold`: "last" (the run's last request, whose answer
+  goes to its write, where its default hold point leaves another request to come) and "published" (an archive's file
+  published);
+- before_its_write(client, run_id) -> (reached, go), for a kind whose work's answer is applied by a later write: that
+  write waits on the writer thread, before it reads anything, until go is set;
+- what its entry's differences need: `tightened` (L4), `unrevoked` and `purged` (L3), `restarted` (L2).
 L9's holds(client) is a slot for S1-25 and is not built. No pytest API is used here, so a crash child can drive these
 (G1d); but the test modules it imports for their doubles (network_guard.py, test_search.py and others) import pytest,
 so the child must run where pytest is installed: the project's virtualenv, as the tests do.
@@ -41,7 +47,7 @@ from backend.db import deletion
 from backend.local_helper import EMBEDDING, Config
 from cited import ANSWER, Provider, conversation_in, rows, with_papers
 from network_guard import allow_command, allow_subprocess
-from scholia_app import FakeKeyring, MockProvider, MockScholarly, MockZotero, events, openalex_work, send, started
+from scholia_app import FakeKeyring, MockProvider, MockScholarly, MockZotero, crossref_work, events, send, started
 from test_local_helper import PIN, WEIGHTS, Fake
 from test_materials import Held, added, project_of
 from test_memory import set_project
@@ -54,6 +60,14 @@ UNCITED = "Minimum wages raise the earnings of low-paid workers."  # an answer t
 CANDIDATE = {"type": "decision", "content": "We study minimum wages.", "status": "proposed", "span": "", "replaces": ""}
 DELETE = {"project": "/api/projects/{}", "conversation": "/api/conversations/{}", "material": "/api/materials/{}",
           "memory": "/api/memory/{}?version=1"}
+
+
+async def until(condition, timeout=10):
+    """Once condition() holds, failing after timeout seconds."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline, "not reached"
+        await asyncio.sleep(0.01)
 
 
 class Owner:
@@ -76,7 +90,8 @@ class Driver:
     workflow = None  # its runs' workflow
     changed = None
     committed = []  # what its effect holds at its hold point: what a run that commits as it goes has committed by then
-    hold = None  # a second hold point a scenario may ask for ("published": an archive's file published)
+    hold, holds = None, ()  # the hold point a scenario asks for, of those the driver offers; None: its default
+    before_its_write = answer_read = None
     restarted = 0  # the requests a graceful restart makes once a Stop has ended its run
     tightened = None  # a kind that sends nothing and declares how a tightening changes it: (its record, its effect)
 
@@ -290,7 +305,8 @@ class CitationCheck(Cited):
 class Asked:
     """A run held at its question to the researcher (with an `option` and, once started, `client` and `run_id`):
     released, the question it has open is answered `option` through the API, again once a tightening has had it asked
-    anew, until the answer is taken or refused as closed, or the run is held no more."""
+    anew, until the answer is taken or refused as closed, or the run is held no more; replied() says whether it was
+    taken."""
 
     def release(self):
         client, run_id = self.client, self.run_id
@@ -302,41 +318,67 @@ class Asked:
                     response = await client.post(f"/api/runs/{run_id}/asks/{ask['ask_id']}",
                                                  json={"option": self.option})
                     if response.status_code == 200 or response.json().get("code") == "ask_closed":
-                        return
+                        return response.status_code == 200
                 await asyncio.sleep(0.01)
+            return False
         self.answering = asyncio.ensure_future(answering())
 
     async def replied(self):
-        """Once its answer is taken or refused: a run revoked only in its record waits on its question for the
-        deletion's stop."""
-        await self.answering
+        """Whether its answer was taken, once it is taken or refused (a run revoked only in its record then waits on its
+        question for the stop to reach it)."""
+        return await self.answering
 
 
 class Local(Driver):
     """On scholia_app.started's app, its reading child tests/reading_stub.py's `hold` (test_materials.Held): each
-    reading holds in its child, which checks for a stop as it waits, until released. Lookups and Zotero's requests are
-    paced and retried at once, as their tests have them, and lookups and merges look at their papers' readings, their
-    answers and their projects' policy every 10 ms."""
+    reading holds in its child, which checks for a stop as it waits, until released; the readings this launch starts
+    are counted as each child is started (`started`). Lookups and Zotero's requests are paced and retried at once, as
+    their tests have them, and lookups and merges look at their papers' readings, their answers and their projects'
+    policy every 10 ms."""
 
     @contextlib.asynccontextmanager
     async def app(self, path, again=False):
-        self.reads = Held(path / "held")
+        self.reads, self.started, self.restore = Held(path / "held"), 0, []
         self.reads.folder.mkdir(exist_ok=True)
         command = [sys.executable, str(Path(__file__).with_name("reading_stub.py")), "hold", str(self.reads.folder)]
+
+        def starting():  # each reading's child is started with its command
+            self.started += 1
+            return command
         real = (reading.command, lookup.SPACING, lookup.RETRIES, zotero.RETRIES, materials.WAIT_SECONDS,
                 references.POLICY_SECONDS)
-        reading.command = lambda: command
+        reading.command = starting
         lookup.SPACING, lookup.RETRIES = {source: 0.0 for source in lookup.SPACING}, (0.01, 0.02)
         zotero.RETRIES = (0.01, 0.02)
         materials.WAIT_SECONDS = references.POLICY_SECONDS = 0.01
         try:
             with allow_command(*command):
                 async with started(path / "data", self.provider(), keyring=self.keyring, setup=not again) as client:
-                    self.base = len(self.reads.held())  # the readings of earlier launches
                     yield client
         finally:
             (reading.command, lookup.SPACING, lookup.RETRIES, zotero.RETRIES, materials.WAIT_SECONDS,
              references.POLICY_SECONDS) = real
+            for owner, name, value in reversed(self.restore):
+                setattr(owner, name, value)
+
+    def paused(self, owner, name, when):
+        """owner.name made to wait, on the thread that calls it, before it runs, when when(*its arguments) holds, until
+        go is set: (reached, go). Put back as the app closes."""
+        reached, go, real = threading.Event(), threading.Event(), getattr(owner, name)
+
+        def waiting(*args, **kwargs):
+            if when(*args):
+                reached.set()
+                assert go.wait(10), f"{name} was never let go"
+            return real(*args, **kwargs)
+        setattr(owner, name, waiting)
+        self.restore.append((owner, name, real))
+        return reached, go
+
+    def finished_locally(self, client, run_id):
+        """before_its_write for a kind whose effect its terminal write applies (Harness._finish_local)."""
+        return self.paused(client.state["harness"], "_finish_local",
+                           lambda conn, active, *rest: active.run_id == run_id)
 
     def provider(self):
         return MockProvider()
@@ -351,11 +393,12 @@ class Reading(Local):
     reading that commits also records the project's index run and the search model's offer (search.queued)."""
     workflow, applied = "extract", [("complete", 1)]
     NOTES = ("notes.md", synthetic.paper_markdown(arxiv=""))
+    before_its_write = Local.finished_locally
 
     async def start(self, client):
         [paper] = (await added(client, self.project, self.NOTES))["materials"]
         self.paper = paper["id"]
-        assert await asyncio.to_thread(self.reads.wait, 10, self.base + 1), "the reading never held"
+        assert await asyncio.to_thread(self.reads.wait, 10, len(self.reads.held()) + 1), "the reading never held"
         [(self.file,)] = await rows(client, "SELECT file_sha256 FROM material_versions WHERE id = ?",
                                     paper["version_id"])
         return paper["run_id"]
@@ -371,25 +414,28 @@ class Reading(Local):
         return {"project": Owner(client, "project", self.project), "paper": Owner(client, "material", self.paper)}
 
     def calls(self, client):
-        """Its readings begun in this launch: a child is what it starts."""
-        return len(self.reads.held()) - self.base
+        """The readings started in this launch: a reading sends nothing, and starts its one child, so this counts a
+        child started again (by a kick, a restart or a retry), never a request after its own."""
+        return self.started
 
 
 class Lookup(Local):
     """The identifier lookup of a paper imported from a reference file (a RIS record naming a DOI, so no file is read
-    first), held at its request to the scholarly sources (MockScholarly's hold). Its effect is where its paper resolved,
-    and the steps that recorded resolving it."""
-    workflow, applied = "lookup", [("openalex:W0000000001", 1)]
+    first). OpenAlex, asked first, has no record of it, and Crossref has one: held at OpenAlex's request, Crossref's
+    still to come (MockScholarly's hold), or, with the `last` hold, at Crossref's, whose answer goes to the lookup's
+    write. Its effect is where its paper resolved, and the steps that recorded resolving it."""
+    workflow, holds, applied = "lookup", ("last",), [(f"doi:{DOI}", 1)]
 
     def provider(self):
-        return MockProvider(scholarly=MockScholarly(openalex={DOI: openalex_work(DOI, "A Resolved Title")}))
+        return MockProvider(scholarly=MockScholarly(crossref={DOI: crossref_work(DOI, "A Resolved Title")}))
 
     async def start(self, client):
         self.scholarly = client.provider.scholarly
-        self.scholarly.hold = asyncio.Event()
+        host = "api.crossref.org" if self.hold == "last" else "api.openalex.org"
+        self.scholarly.hold, self.scholarly.held = asyncio.Event(), {host}
         result = await imported(client, self.project, ris(("An Imported Paper", f"DO  - {DOI}\n")))
         [self.paper] = result["imported"]
-        await asyncio.wait_for(self.scholarly.started.wait(), 10)
+        await until(lambda: host in self.scholarly.hosts)
         return result["lookup_run_id"]
 
     def release(self):
@@ -406,13 +452,18 @@ class Lookup(Local):
     def calls(self, client):
         return len(client.provider.scholarly.requests)
 
+    def before_its_write(self, client, run_id):
+        """Its write of an identifier's outcome (materials._apply)."""
+        return self.paused(materials, "_apply", lambda conn, run, *rest: run == run_id)
+
 
 class Merge(Asked, Local):
     """A reference file's record that duplicates a paper imported before it (test_reference_import.with_duplicate), held
     at the merge's question until released, when it is answered Merge. Its effect is what the merge filled in the
     paper, with how many times its question was asked; it sends nothing, so it makes no request."""
     workflow, option, applied = "merge", "merge", [('["abstract"]', 1)]
-    tightened = ([("succeeded", None)], [('["abstract"]', 2)])  # its question asked again under the new policy
+    tightened = ([("succeeded", None)], None, [('["abstract"]', 2)])  # its question asked again under the new policy
+    calls, before_its_write = None, Local.finished_locally
 
     async def start(self, client):
         self.paper, ask = await with_duplicate(client, self.project)
@@ -421,21 +472,19 @@ class Merge(Asked, Local):
 
     async def effect(self, client, run_id):
         return await rows(client, "SELECT merge_filled, (SELECT count(*) FROM run_events WHERE run_id = ? AND type ="
-                                  " 'ask') FROM materials WHERE id = ? AND merge_filled IS NOT NULL", run_id, self.paper)
+                                  " 'ask') FROM materials WHERE id = ? AND merge_filled IS NOT NULL",
+                          run_id, self.paper)
 
     def owners(self, client):
         return {"project": Owner(client, "project", self.project), "paper": Owner(client, "material", self.paper)}
 
-    def calls(self, client):
-        return 0
-
 
 class ZoteroImport(Local):
     """An import of two of Zotero's items (MockZotero's, made up, with no file and no identifier, so it reads and looks
-    up nothing), held at the second item's last request, its attachments (MockZotero's hold), once the first item's
-    paper has committed (its hold point follows its first commit): its answer goes to the item's commit. Its effect is
-    the project's papers from Zotero."""
-    workflow, KEYS = "zotero_import", ("AAAA2222", "BBBB3333")
+    up nothing), held once the first item's paper has committed (its hold point follows its first commit) at the second
+    item's first request, its attachments' still to come (MockZotero's hold), or, with the `last` hold, at that last
+    request, whose answer goes to the item's commit. Its effect is the project's papers from Zotero."""
+    workflow, KEYS, holds = "zotero_import", ("AAAA2222", "BBBB3333"), ("last",)
     committed = [("users/0/items/AAAA2222",)]
     applied = [("users/0/items/AAAA2222",), ("users/0/items/BBBB3333",)]
 
@@ -446,7 +495,8 @@ class ZoteroImport(Local):
         return MockProvider(zotero=self.zotero)
 
     async def start(self, client):
-        self.zotero.hold, self.zotero.held = asyncio.Event(), f"items/{self.KEYS[1]}/children"
+        self.zotero.hold = asyncio.Event()
+        self.zotero.held = f"items/{self.KEYS[1]}/children" if self.hold == "last" else f"items/{self.KEYS[1]}?"
         response = await client.post(f"/api/projects/{self.project}/materials/import-zotero",
                                      json={"library": "users/0", "items": list(self.KEYS)})
         assert response.status_code == 201, response.text
@@ -467,6 +517,11 @@ class ZoteroImport(Local):
 
     def calls(self, client):
         return len(self.zotero.requests)
+
+    def before_its_write(self, client, run_id):
+        """The second item's commit (zotero._commit)."""
+        return self.paused(zotero, "_commit", lambda conn, ids, harness, active, project, inputs, key, *rest:
+                           key == self.KEYS[1])
 
 
 class Helped(Driver):
@@ -547,6 +602,21 @@ class Offer(Asked, Helped):
         return await rows(client, "SELECT json_extract(data, '$.download') FROM run_events WHERE run_id = ?"
                                   " AND type = 'step_started'", run_id)
 
+    def answer_read(self, client, run_id):
+        """The run's read of its question once that read finds the answer taken waits, on its worker thread, before it
+        returns, until go is set: (reached, go), as the offer reads its answer (search._offer_run)."""
+        db = client.state["db"]
+        reached, go, real = threading.Event(), threading.Event(), db.read
+
+        def read(fn):
+            found = real(fn)
+            if fn.__qualname__.startswith("_offer_run.") and "asked" in fn.__code__.co_names and found[1] is not None:
+                reached.set()
+                assert go.wait(10), "the offer's read was never let go"
+            return found
+        db.read = read
+        return reached, go
+
     def owners(self, client):
         return {"project": Owner(client, "project", self.project)}
 
@@ -555,12 +625,14 @@ class Offer(Asked, Helped):
 
 
 class Archive(Local):
-    """An archive written without a passphrase to a folder of its own, held on its worker thread as it begins writing
-    its file (backups._write_zip, where it names it), or, with the `published` hold, once its file is published
-    (backups._publish), until released or asked to stop (its own stop(): a Cancel, a revocation or the app closing).
-    Its effect is the files in its folder, by their suffix; it sends nothing, so it makes no request."""
-    applied = [".zip"]
-    tightened = ([("failed", None)], [])  # written without a passphrase: stopped, its file removed (Archives)
+    """An archive written without a passphrase to a folder of its own, held on its worker thread inside its write, its
+    file made under its temporary name and its first entry written (backups._write_zip's progress), or, with the
+    `published` hold, once its file is published (backups._publish), until released or asked to stop (its own stop():
+    a Cancel, a revocation or the app closing). Its effect is the files in its folder, by their suffix (effect); it
+    makes no request."""
+    applied, holds, calls = [".zip"], ("published",), None
+    # written without a passphrase: stopped, its file removed, its reason said (Archives)
+    tightened = ([("failed", None)], "passphrase_required", [])
 
     @contextlib.asynccontextmanager
     async def app(self, path, again=False):
@@ -569,11 +641,15 @@ class Archive(Local):
         self.reached, self.go, self.stop = threading.Event(), threading.Event(), None
         real = backups._write_zip, backups._publish
 
-        def writing(*args, stop, **options):
+        def writing(*args, stop, progress=None, **options):
             self.stop = stop
-            if self.hold is None:
-                self.held()
-            return real[0](*args, stop=stop, **options)
+
+            def counting(done, total):  # before each entry: its file made, the first entry written
+                if done == 1 and self.hold is None:
+                    self.held()
+                if progress is not None:
+                    progress(done, total)
+            return real[0](*args, stop=stop, progress=counting, **options)
 
         def publishing(tmp, final):
             real[1](tmp, final)
@@ -601,17 +677,17 @@ class Archive(Local):
         self.go.set()
 
     async def effect(self, client, run_id):
-        return sorted(path.suffix for path in self.destination.iterdir())
-
-    def calls(self, client):
-        return 0
+        """The files in its folder, by suffix: while it is held, its temporary file is its write under way, not counted;
+        once it has ended, any file left is."""
+        under_way = client.state["harness"].registry.is_active(run_id)
+        return sorted(path.suffix for path in self.destination.iterdir() if not (under_way and path.suffix == ".tmp"))
 
 
 class FullBackup(Archive):
     """A full backup, a run of the General project, which deletion refuses; a tightening of any project stops it, here
     of a project of the driver's own."""
     workflow = "full_backup"
-    unrevoked = (True, False, [("succeeded", None)], [".zip"], 0)  # General is not deleted: it goes on
+    unrevoked = (True, False, [("succeeded", None)], [".zip"], None)  # General is not deleted: it goes on
 
     async def setup(self, client, owner=None):
         await super().setup(client, owner)
@@ -627,7 +703,8 @@ class FullBackup(Archive):
 class ProjectExport(Archive):
     """An export of the driver's project."""
     workflow = "project_export"
-    unrevoked = (False, True, [], [".zip"], 0)  # its project's deletion waits for it: it ends with its file, then goes
+    unrevoked = (False, True, [], [".zip"], None)  # its project's deletion waits for it to end with its file, then goes
+    purged = (True, True, [], [], None)  # Delete everywhere: revoked at once, its file removed, and it goes
 
     def path(self):
         return f"/api/projects/{self.project}/export"

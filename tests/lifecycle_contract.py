@@ -146,11 +146,13 @@ CONTRACT = dict(
     project_export=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
                         path=_LOCAL, ending=False, details=None, label="settings.workflowExport", records=(),
                         effect_outside=True, differs={
-                            "L3": "deleting its project first takes the backups lock for the backup made before a"
-                                  " deletion, which it holds while it writes (backend/app.py:833-838,"
-                                  " backend/backups.py:570): the deletion waits until it has ended, succeeded with its"
-                                  " file published, then takes its run with the project; the file, outside the data"
-                                  " folder, stays",
+                            "L3": "deleting its project as the researcher does by default first takes the backups"
+                                  " lock, for the backup made before a deletion, which it holds while it writes"
+                                  " (backend/app.py:833-838, backend/backups.py:570): the deletion waits until it has"
+                                  " ended, succeeded with its file published, then takes its run with the project,"
+                                  " and the file, outside the data folder, stays. Delete everywhere (purge_backups)"
+                                  " takes that lock only once the deletion has committed (backend/app.py:851-852,"
+                                  " backend/app.py:860-864): it is revoked at once and leaves no file",
                             "L4": "it sends nothing, yet a stricter level or the review lock on its project stops one"
                                   " written without a passphrase: its file is removed and it ends failed,"
                                   " passphrase_required (backend/backups.py:1509, backend/backups.py:1887-1888)"},
