@@ -11,12 +11,15 @@ finished, nothing else of that run's in the folder, and every file it did not wr
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
+import threading
 import uuid
 import zipfile
 from pathlib import Path
@@ -24,6 +27,7 @@ from pathlib import Path
 import pytest
 
 import backend.backups as backups_module
+from backend.db import DB_NAME
 from network_guard import allow_subprocess
 from scholia_app import run_finished, started
 
@@ -60,8 +64,9 @@ class Keyring:
         pass
 
 
-write_zip, publish, remove, link, rename = (backups._write_zip, backups._publish, backups._remove_temporary, os.link,
-                                            os.rename)
+write_zip, publish, remove, start, link, rename = (backups._write_zip, backups._publish, backups._remove_temporary,
+                                                   backups._start_removal, os.link, os.rename)
+removal_done, entered = threading.Event(), threading.Event()
 
 
 def writing(*args, progress=None, **kwargs):
@@ -93,9 +98,20 @@ def renaming(source, target, **kwargs):  # its name taken, empty, and the file n
     return rename(source, target, **kwargs)
 
 
-def removed(*args):  # at the launch after: the file removed, the run's final record not yet written
+def removing(*args):
     remove(*args)
+    removal_done.set()
+
+
+def started_then_crash(*args):  # at the launch after, inside the run's final transaction: the file removed, uncommitted
+    start(*args)
+    removal_done.wait(10)
     crash()
+
+
+def stuck(*args):  # a folder that never answers (a share gone)
+    entered.set()
+    threading.Event().wait()
 
 
 backups._write_zip = writing
@@ -104,10 +120,9 @@ if scenario == "export_published":
 if scenario == "export_unlinked":
     os.link, os.rename = no_link, renaming
 if scenario == "restart_removed":
-    backups._remove_temporary = removed
-if scenario == "restart_blocked":  # a folder that never answers (a share gone)
-    backups.REMOVAL_SECONDS = 1
-    backups._remove_temporary = lambda *args: threading.Event().wait()
+    backups._remove_temporary, backups._start_removal = removing, started_then_crash
+if scenario == "restart_blocked":
+    backups._remove_temporary = stuck
 
 app = create_app(data, origin=ORIGIN, keyring_backend=Keyring(),
                  transport=httpx.MockTransport(lambda request: httpx.Response(404)))  # it calls no model
@@ -121,6 +136,8 @@ async def main():
             for _ in range(500):
                 if not await asyncio.to_thread(state["db"].read, lambda conn: conn.execute(
                         "SELECT 1 FROM runs WHERE status = 'running'").fetchone()):
+                    if scenario == "restart_blocked" and not entered.wait(5):
+                        sys.exit(5)  # its stand-in removal never began
                     return  # it ended; the app closes, and the process must end with it
                 await asyncio.sleep(0.02)
             sys.exit(4)  # it never ended
@@ -184,9 +201,23 @@ def found(destination):
     return {path.name: path.stat().st_size for path in destination.iterdir() if path.name not in BYSTANDERS}
 
 
+def removals_ended():
+    """Wait for the removals a run's ending started (backups._start_removal), which it does not wait for itself."""
+    for thread in threading.enumerate():
+        if thread.name == "scholia-archive-removal":
+            thread.join(10)
+
+
+def stored(data, run_id):
+    """The archive run's status as its record holds it, read from the data folder with the app closed."""
+    with contextlib.closing(sqlite3.connect(f"{(data / DB_NAME).as_uri()}?mode=ro", uri=True)) as conn:
+        return conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()[0]
+
+
 async def launched(data):
-    """Start the app on data again, wait for the archive's run, if its record is still there, to end, and return its
-    id and row (None, None without one) and the file names its audit recorded."""
+    """Start the app on data again, wait for the archive's run, if its record is still there, to end, and for the
+    removal its end started; return its id and stored status (None, None without one) and the file names its audit
+    recorded."""
     async with started(data, setup=False) as client:
         def read(conn):
             runs = conn.execute("SELECT id FROM runs WHERE workflow IN ('full_backup', 'project_export')").fetchall()
@@ -198,7 +229,11 @@ async def launched(data):
         if not runs:
             return None, None, files
         [(run_id,)] = runs
-        return run_id, await run_finished(client, run_id), files
+        await run_finished(client, run_id)
+        [(status,)] = await asyncio.to_thread(client.state["db"].read, lambda conn: conn.execute(
+            "SELECT status FROM runs WHERE id = ?", (run_id,)).fetchall())
+    removals_ended()
+    return run_id, status, files
 
 
 # export_first: an export without a passphrase, killed before its first entry (an empty file); export_writing: the same,
@@ -213,10 +248,10 @@ SCENARIOS = ["export_first", "export_writing", "backup_writing", "plain_backup_w
 async def test_a_killed_archive_reads_interrupted_and_leaves_only_what_it_finished(tmp_path, scenario):
     data, destination = killed(tmp_path, scenario)
     left = found(destination)
-    run_id, run, [final] = await launched(data)
+    run_id, status, [final] = await launched(data)
     temporary = f".scholia-{run_id}.zip.tmp"
     assert left[temporary] == 0 if scenario == "export_first" else left[temporary] > 0  # the kill left it
-    assert final.parent == destination and run["status"] == "interrupted"
+    assert final.parent == destination and status == "interrupted"
     after = found(destination)
     if scenario == "export_published":  # named only once complete: a whole archive stays
         assert after == {final.name: left[final.name]}
@@ -230,41 +265,47 @@ async def test_a_killed_archive_reads_interrupted_and_leaves_only_what_it_finish
 
 async def test_a_kill_after_the_removal_and_before_the_runs_final_record_leaves_it_to_the_next_launch(tmp_path):
     data, destination = killed(tmp_path, "export_writing")
-    run_child(data, destination, "restart_removed")
-    assert found(destination) == {}  # removed by the launch that was killed, before its run's final record
-    _, run, _ = await launched(data)
-    assert run["status"] == "interrupted" and found(destination) == {}
+    [temporary] = found(destination)
+    run_child(data, destination, "restart_removed")  # killed inside its run's final transaction, the file removed
+    assert found(destination) == {} and stored(data, temporary[len(".scholia-"):-len(".zip.tmp")]) == "running"
+    _, status, _ = await launched(data)
+    assert status == "interrupted" and found(destination) == {}
 
 
-async def test_a_restore_of_the_backup_the_launch_took_ends_the_run_again_and_removes_nothing_else(tmp_path,
-                                                                                                   monkeypatch, caplog):
+async def test_a_restore_of_the_backup_the_launch_took_ends_the_run_again_and_starts_no_removal(tmp_path,
+                                                                                                monkeypatch, caplog):
     data, destination = killed(tmp_path, "export_writing")
     caplog.set_level(logging.WARNING, logger="backend.backups")
     shutil.rmtree(data / "backups" / "daily")  # the launch's backup is then due: it holds the run as the kill left it
-    calls, remove_left = [], backups_module._remove_left
+    calls, start_removal = [], backups_module._start_removal
 
-    async def removing(destination, run_id):
+    def starting(destination, run_id):
         calls.append(run_id)
-        await remove_left(destination, run_id)
+        start_removal(destination, run_id)
 
-    monkeypatch.setattr(backups_module, "_remove_left", removing)
+    monkeypatch.setattr(backups_module, "_start_removal", starting)
     async with started(data, setup=False) as client:
         [(run_id,)] = await asyncio.to_thread(client.state["db"].read, lambda conn: conn.execute(
             "SELECT id FROM runs WHERE workflow = 'project_export'").fetchall())
         await run_finished(client, run_id)
+        removals_ended()
         [backup] = [b["id"] for b in (await client.get("/api/backups")).json()["backups"] if b["kind"] == "daily"]
         restored = await client.post("/api/backups/restore", json={"generation": backup})
         assert restored.status_code == 200, restored.text
-        assert (await run_finished(client, run_id))["status"] == "interrupted"
-    assert calls == [run_id, run_id] and found(destination) == {}  # restarted once more, by the restored record
-    assert "was left" not in caplog.text  # the second time, nothing there: nothing to say
+        await run_finished(client, run_id)
+        [(status, mark)] = await asyncio.to_thread(client.state["db"].read, lambda conn: conn.execute(
+            "SELECT status, json_extract(inputs, '$.restored') FROM runs WHERE id = ?", (run_id,)).fetchall())
+    assert (status, mark) == ("interrupted", 1)  # restarted once more, by the restored record, marked
+    assert calls == [run_id] and found(destination) == {}  # only the launch's own recovery removed; nothing else went
+    assert "was left" not in caplog.text
 
 
 async def test_a_removal_that_never_returns_holds_neither_the_run_nor_the_process(tmp_path):
     data, destination = killed(tmp_path, "export_writing")
-    run_child(data, destination, "restart_blocked", code=0)  # the run ended and the process exited, the removal stuck
-    run_id, run, _ = await launched(data)
-    assert run["status"] == "interrupted" and list(found(destination)) == [f".scholia-{run_id}.zip.tmp"]
+    run_child(data, destination, "restart_blocked", code=0)  # its stand-in entered and stuck; the run and process ended
+    run_id, status, _ = await launched(data)
+    # A known limit: its run ended before its removal could, and a quit then leaves the file for good.
+    assert status == "interrupted" and list(found(destination)) == [f".scholia-{run_id}.zip.tmp"]
 
 
 # Known limits, as they are: what one launch cannot reach stays.
@@ -275,8 +316,8 @@ async def test_a_folder_not_there_at_the_launch_keeps_the_file_after_later_launc
     left = found(destination)
     away = destination.rename(tmp_path / "unplugged")
     with caplog.at_level(logging.WARNING, logger="backend.backups"):
-        _, run, _ = await launched(data)
-    assert run["status"] == "interrupted"
+        _, status, _ = await launched(data)
+    assert status == "interrupted"
     assert "temporary file was left (FileNotFoundError)" in caplog.text
     assert str(tmp_path) not in caplog.text and ".scholia-" not in caplog.text  # no path, no name
     away.rename(destination)

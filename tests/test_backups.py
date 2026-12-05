@@ -9,8 +9,10 @@ import sqlite3
 import stat
 import shutil
 import threading
+import types
 import uuid
 import zipfile
+from pathlib import Path
 
 import pyzipper
 import pytest
@@ -2005,10 +2007,24 @@ async def test_an_archive_named_whose_temporary_name_cannot_be_removed_does_not_
 
 def remove(folder, run_id):
     """_remove_temporary, which must end within 5 s: it never opens what it finds at the name, so nothing holds it."""
-    thread = threading.Thread(target=backups_module._remove_temporary, args=(str(folder), run_id), daemon=True)
+    thread = threading.Thread(target=backups_module._remove_temporary, args=(str(folder), run_id), name="remover",
+                              daemon=True)
     thread.start()
     thread.join(5)
     assert not thread.is_alive()
+
+
+def removals_ended():
+    """Wait for the removals a run's ending started (backups._start_removal), which it does not wait for itself."""
+    for thread in threading.enumerate():
+        if thread.name == "scholia-archive-removal":
+            thread.join(10)
+
+
+async def ended(client, run_id, timeout=15.0):
+    """The run's status as its record holds it, once it has ended."""
+    await run_finished(client, run_id, timeout)
+    return (await rows(client, "SELECT status FROM runs WHERE id = ?", run_id))[0][0]
 
 
 @pytest.mark.parametrize("kind", ["link", "folder", "fifo", "hard link"])
@@ -2033,7 +2049,8 @@ async def test_no_temporary_name_is_built_but_from_an_id_of_the_form_runs_have(t
     folder = tmp_path / "chosen"
     (folder / ".scholia-x").mkdir(parents=True)
     (folder / ".scholia-x" / "y.zip.tmp").write_bytes(b"theirs")
-    for run_id in ("x/y", "../x", "", None, 7, str(uuid.uuid4()).upper()):
+    for run_id in ("x/y", "../x", "", None, 7, "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D",
+                   "0a1b2c3d-4e5f-1a6b-8c7d-9e0f1a2b3c4d"):  # upper case; not the form new_id gives (version 4)
         assert backups_module._temporary_name(run_id) is None
     remove(folder, "x/y")
     assert (folder / ".scholia-x" / "y.zip.tmp").read_bytes() == b"theirs"
@@ -2060,6 +2077,56 @@ async def test_a_removal_the_system_refuses_leaves_the_file_and_says_so_without_
     assert str(tmp_path) not in caplog.text and run_id not in caplog.text
 
 
+async def test_the_folders_handle_is_closed_whatever_the_removal_meets(tmp_path):
+    folder, run_id, fifo = tmp_path / "chosen", str(uuid.uuid4()), str(uuid.uuid4())
+    folder.mkdir()
+    (folder / f".scholia-{run_id}.zip.tmp").write_bytes(b"partial")
+    os.mkfifo(folder / f".scholia-{fifo}.zip.tmp")
+    before = len(os.listdir("/dev/fd"))
+    for at, name in ((folder, run_id), (folder, run_id), (folder, fifo), (tmp_path / "unplugged", run_id)):
+        remove(at, name)  # removed; then not there; not a file; no folder
+    assert len(os.listdir("/dev/fd")) == before
+
+
+@pytest.mark.parametrize("fails", [None, "the sync", "the close"])
+async def test_a_removed_file_is_synced_gone_and_never_said_left(tmp_path, monkeypatch, caplog, fails):
+    import errno
+    folder, run_id, synced = tmp_path / "chosen", str(uuid.uuid4()), []
+    folder.mkdir()
+    at = folder / f".scholia-{run_id}.zip.tmp"
+    at.write_bytes(b"partial")
+    real_fcntl, real_close = backups_module.fcntl.fcntl, os.close
+
+    def fcntl(fd, command, *args):  # the remover's own calls, told by its thread
+        if threading.current_thread().name == "remover" and command == backups_module.fcntl.F_FULLFSYNC:
+            synced.append(not at.exists())
+            if fails == "the sync":
+                raise OSError(errno.EIO, "I/O error")
+        return real_fcntl(fd, command, *args)
+
+    def close(fd):
+        real_close(fd)
+        if threading.current_thread().name == "remover" and fails == "the close":
+            raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(backups_module.fcntl, "fcntl", fcntl)
+    monkeypatch.setattr(os, "close", close)
+    with caplog.at_level(logging.WARNING, logger="backend.backups"):
+        remove(folder, run_id)
+    assert not at.exists() and synced == [True]  # its folder synced once the name was gone
+    assert "was left" not in caplog.text
+
+
+async def test_a_removal_whose_thread_cannot_start_is_said_left_and_raises_nothing(monkeypatch, caplog):
+    def refused(*args, **kwargs):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(backups_module, "threading", types.SimpleNamespace(Thread=refused))
+    with caplog.at_level(logging.WARNING, logger="backend.backups"):
+        backups_module._start_removal("/nowhere", str(uuid.uuid4()))
+    assert "temporary file was left (RuntimeError)" in caplog.text
+
+
 async def test_a_folder_moved_and_linked_from_where_it_was_is_still_reached(tmp_path):
     moved, run_id = tmp_path / "moved", str(uuid.uuid4())
     moved.mkdir()
@@ -2082,8 +2149,7 @@ async def left_running(data, *destinations):
     return ids
 
 
-async def test_a_launch_removes_the_file_its_unfinished_archive_was_writing_before_its_end_and_nothing_else(
-        tmp_path, monkeypatch):
+async def test_a_launch_removes_the_file_its_unfinished_archive_was_writing_and_nothing_else(tmp_path):
     data, folder = tmp_path / "data", tmp_path / "chosen"
     folder.mkdir()
     [run_id] = await left_running(data, str(folder))
@@ -2092,17 +2158,10 @@ async def test_a_launch_removes_the_file_its_unfinished_archive_was_writing_befo
     others = {"notes.txt": b"notes", ".other.tmp": b"another program's", f".scholia-{uuid.uuid4()}.zip.tmp": b"other"}
     for name, content in others.items():
         (folder / name).write_bytes(content)
-    seen, finish = [], runs_module.Harness._finish_local
-
-    def finishing(self, conn, active, *args, **kwargs):  # its final record
-        seen.append(at.exists())
-        return finish(self, conn, active, *args, **kwargs)
-
-    monkeypatch.setattr(runs_module.Harness, "_finish_local", finishing)
     async with started(data, setup=False) as client:
-        run = await run_finished(client, run_id)
-    assert run["status"] == "interrupted" and seen == [False]  # removed before the run's final record
-    assert {path.name: path.read_bytes() for path in folder.iterdir()} == others
+        status = await ended(client, run_id)
+    removals_ended()
+    assert status == "interrupted" and {path.name: path.read_bytes() for path in folder.iterdir()} == others
 
 
 async def test_a_record_naming_no_folder_the_app_writes_to_removes_nothing_and_its_run_ends_interrupted(
@@ -2115,12 +2174,14 @@ async def test_a_record_naming_no_folder_the_app_writes_to_removes_nothing_and_i
         (folder / f".scholia-{run_id}.zip.tmp").write_bytes(b"partial")
     with caplog.at_level(logging.WARNING, logger="backend.backups"):
         async with started(data, setup=False) as client:
-            statuses = [(await run_finished(client, run_id))["status"] for run_id in ids]
+            statuses = [await ended(client, run_id) for run_id in ids]
+        removals_ended()
     assert statuses == ["interrupted"] * 3 and len(list(folder.iterdir())) == 3  # never failed; nothing removed
     assert caplog.text.count("temporary file was left (ValueError)") == 3 and str(tmp_path) not in caplog.text
 
 
-async def test_a_removal_that_does_not_answer_ends_its_run_interrupted_within_its_bound(tmp_path, monkeypatch, caplog):
+async def test_a_removal_that_does_not_answer_holds_neither_its_runs_final_record_nor_other_writes(tmp_path,
+                                                                                                   monkeypatch):
     data = tmp_path / "data"
     [run_id] = await left_running(data, str(tmp_path))
     reached, release = threading.Event(), threading.Event()
@@ -2130,17 +2191,135 @@ async def test_a_removal_that_does_not_answer_ends_its_run_interrupted_within_it
         release.wait(30)
 
     monkeypatch.setattr(backups_module, "_remove_temporary", stuck)
-    monkeypatch.setattr(backups_module, "REMOVAL_SECONDS", 0.5)
     try:
-        with caplog.at_level(logging.WARNING, logger="backend.backups"):
-            async with started(data, setup=False) as client:
-                await asyncio.to_thread(reached.wait, 10)
-                assert not client.state["backups_lock"].locked()  # never held by the removal
-                run = await run_finished(client, run_id, timeout=5)
-                assert run["status"] == "interrupted" and not release.is_set()  # its removal still stuck
-        assert "did not answer within 0.5 s" in caplog.text
+        async with started(data, setup=False) as client:
+            assert await asyncio.to_thread(reached.wait, 10)  # its removal began, and does not return
+            assert await ended(client, run_id, timeout=5) == "interrupted"  # its final record committed meanwhile
+            assert (await client.post("/api/projects", json={"name": "Another"})).status_code == 201  # writes go on
+            assert not client.state["backups_lock"].locked() and not release.is_set()
     finally:
         release.set()
+
+
+async def test_an_unfinished_archive_run_cancelled_before_its_restart_did_anything_still_has_its_file_removed(
+        tmp_path, monkeypatch):
+    data, folder = tmp_path / "data", tmp_path / "chosen"
+    folder.mkdir()
+    [run_id] = await left_running(data, str(folder))
+    at = folder / f".scholia-{run_id}.zip.tmp"
+    at.write_bytes(b"partial")
+    reached = asyncio.Event()
+
+    async def held(self, active, *args):  # the restart, before archive runs: a Cancel ends it here
+        reached.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(runs_module.Harness, "_local", held)
+    async with started(data, setup=False) as client:
+        await asyncio.wait_for(reached.wait(), 10)
+        assert (await client.post(f"/api/runs/{run_id}/cancel")).json()["status"] == "cancelled"
+    monkeypatch.undo()
+    removals_ended()
+    async with started(data, setup=False) as client:  # the next launch, its folder there
+        status = await ended(client, run_id)
+    assert status == "cancelled" and not at.exists()
+
+
+async def test_a_cancel_and_a_close_while_the_removal_is_held_leave_the_file_with_its_run_ended(tmp_path, monkeypatch):
+    data, folder = tmp_path / "data", tmp_path / "chosen"
+    folder.mkdir()
+    [run_id] = await left_running(data, str(folder))
+    at = folder / f".scholia-{run_id}.zip.tmp"
+    at.write_bytes(b"partial")
+    reached, release, closed, real = threading.Event(), threading.Event(), [], backups_module._remove_temporary
+
+    def held(destination, run_id):  # not done when the app closes: as a quit before the unlink
+        reached.set()
+        release.wait(30)
+        if not closed:
+            real(destination, run_id)
+
+    monkeypatch.setattr(backups_module, "_remove_temporary", held)
+    try:
+        async with started(data, setup=False) as client:
+            assert await asyncio.to_thread(reached.wait, 10)
+            cancelled = (await client.post(f"/api/runs/{run_id}/cancel")).json()
+        closed.append(True)
+    finally:
+        release.set()
+    removals_ended()
+    monkeypatch.undo()
+    async with started(data, setup=False) as client:
+        status = await ended(client, run_id)
+    # A known limit: its final record committed as its removal began, so a quit before the unlink leaves the file.
+    assert (cancelled["status"], status) == ("interrupted", "interrupted") and at.exists()
+
+
+async def test_an_archive_written_in_this_launch_starts_no_removal_however_it_ends(tmp_path, monkeypatch):
+    folder, calls = tmp_path / "chosen", []
+    folder.mkdir()
+    monkeypatch.setattr(backups_module, "_start_removal", lambda *args: calls.append(args))
+    async with started(tmp_path / "data") as client:
+        project = await new_project(client)
+        export = f"/api/projects/{project}/export"
+        succeeded = await archived_run(client, export, {"destination": str(folder)})
+        reached, go = held_at(monkeypatch, "_free_name")
+        run_id = (await client.post(export, json={"destination": str(folder)})).json()["run_id"]
+        await asyncio.to_thread(reached.wait, 10)
+        cancelling = asyncio.create_task(client.post(f"/api/runs/{run_id}/cancel"))
+        await asyncio.sleep(0.1)
+        go.set()
+        await cancelling
+        cancelled = await ended(client, run_id)
+        folder.chmod(0o500)
+        try:
+            failed = await archived_run(client, export, {"destination": str(folder)})
+        finally:
+            folder.chmod(0o700)
+    assert (succeeded.status, cancelled, failed.status) == ("succeeded", "cancelled", "failed")
+    assert calls == [] and [path.name for path in folder.iterdir()] == [Path(succeeded.result["file"]).name]
+
+
+async def test_a_restored_copy_never_removes_the_file_a_live_writer_elsewhere_is_writing(tmp_path, monkeypatch):
+    first, second, shared, kept = (tmp_path / name for name in ("first", "second", "shared", "kept"))
+    shared.mkdir()
+    kept.mkdir()
+    entered, go, real = threading.Event(), threading.Event(), backups_module._write_zip
+
+    def writing(destination, prefix, *args, progress=None, **kwargs):
+        def progressed(done, total):
+            if prefix.startswith("scholia-project") and done == 0:  # the export's file made, nothing in it yet
+                entered.set()
+                go.wait(30)
+            progress(done, total)
+        return real(destination, prefix, *args, progress=progressed, **kwargs)
+
+    monkeypatch.setattr(backups_module, "_write_zip", writing)
+    reached, release = held_at(monkeypatch, "_staging")  # a full backup holding backups_lock, before its copy
+    try:
+        async with started(first) as one:
+            project = await new_project(one)
+            backup = asyncio.create_task(archived_run(one, "/api/backups/full", {"destination": str(kept)}))
+            assert await asyncio.to_thread(reached.wait, 10)
+            export = (await one.post(f"/api/projects/{project}/export",
+                                     json={"destination": str(shared)})).json()["run_id"]  # recorded, waiting
+            release.set()
+            copy = await backup  # its copy holds the export running
+            assert copy.status == "succeeded" and await asyncio.to_thread(entered.wait, 10)  # the export now writes
+            async with started(second) as two:  # another installation, reaching the same shared folder
+                restored = await two.post("/api/backups/restore", json={"file": copy.result["file"]})
+                assert restored.status_code == 200, restored.text
+                assert await ended(two, export) == "interrupted"  # brought in running, ended by the restore's kick
+            removals_ended()
+            go.set()
+            run = await run_finished(one, export)
+        assert run["status"] == "succeeded", run
+        with zipfile.ZipFile(run["result"]["file"]) as archive:
+            assert archive.testzip() is None
+        assert [path.name for path in shared.iterdir()] == [Path(run["result"]["file"]).name]
+    finally:
+        release.set()
+        go.set()
 
 
 async def test_an_archive_whose_failure_left_its_temporary_file_keeps_it_after_a_launch(tmp_path, monkeypatch):

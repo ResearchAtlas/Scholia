@@ -24,6 +24,7 @@ import asyncio
 import collections
 import contextlib
 import errno
+import fcntl
 import hashlib
 import logging
 import mimetypes
@@ -557,13 +558,12 @@ async def full_backup(body: FullBackup, request: Request):
 
 def register(harness, state):
     """Full backups and project exports as the harness's local background work. The passphrase is
-    held in memory only, so a run a restart left unfinished ends interrupted, once the temporary file
-    it was writing is removed (_remove_left; no live writer of it can be left by then). A run holds
-    backups_lock while it writes, as every backup, restore and export does."""
+    held in memory only, so a run a restart left unfinished ends interrupted, and its ending removes the
+    temporary file it was writing. A run holds backups_lock while it writes, as every backup, restore and export
+    does."""
 
     async def archive(harness, active, project_id, inputs):
         if active.context is None:
-            await _remove_left(inputs.get("destination"), active.run_id)
             raise RunOutcome("interrupted")
         passphrase = active.context.get("passphrase")
 
@@ -591,8 +591,23 @@ def register(harness, state):
         result.pop("ok", None)
         return result, None
 
+    def ending(conn, active, project_id):
+        """In the final transaction of a run a restart found unfinished, however it ends (interrupted by archive, or
+        cancelled or revoked before that): the removal of the temporary file this process left when it died starts,
+        and is not waited for (_start_removal). No live writer of it can be left here by then. One written in this
+        launch has its context and removed what it made itself; one a restore brought in running (inputs.restored)
+        may have a live writer elsewhere: neither starts one."""
+        if active.context is not None:
+            return
+        destination, restored = conn.execute(  # its row is there: the final write checked it is still running
+            "SELECT json_extract(inputs, '$.destination'), json_extract(inputs, '$.restored') FROM runs WHERE id = ?",
+            (active.run_id,)).fetchone()
+        if not restored:
+            _start_removal(destination, active.run_id)
+
     harness.workflows["full_backup"] = archive
     harness.workflows["project_export"] = archive
+    harness.endings["full_backup"] = harness.endings["project_export"] = ending
 
 
 def _full_backup(db, destination, passphrase, archives, stop=None, progress=None, store=None, run_id=None):
@@ -820,6 +835,11 @@ async def _replace(state, body, staging, purges):
             # as a launch opens it: a backup before its first migration, which rotates nothing under a week old (R3)
             restored = await asyncio.to_thread(Database, data_dir)  # its checks and migrations
             await state["start"](restored, kick=False)  # recovered; nothing is served or runs on its own yet
+            # Before its commit: an archive run it brings in running may have a live writer elsewhere (a copy taken
+            # while it waited for backups_lock, restored on another Mac), so none removes what it was writing.
+            await asyncio.to_thread(restored.write, lambda conn: conn.execute(
+                "UPDATE runs SET inputs = json_set(inputs, '$.restored', 1) WHERE status = 'running'"
+                " AND workflow IN ('full_backup', 'project_export')"))
             missing = await recorded("missing_files", _missing_files, restored)
             record = {
                 "id": journal["id"],
@@ -1817,14 +1837,11 @@ def _temporary_name(run_id):
     return f".scholia-{run_id}.zip.tmp" if isinstance(run_id, str) and re.fullmatch(_UUID, run_id) else None
 
 
-REMOVAL_SECONDS = 10  # how long a restarted archive run waits for its folder to answer before it ends anyway
-
-
 def _remove_temporary(destination, run_id):
     """Remove the temporary file archive run run_id left unfinished in destination (an absolute path, as text): that
-    one name, only if it is a regular file, checked and removed through the folder's handle without following a link.
-    The file is never opened, the folder never listed. Raises no Exception: any failure leaves it, logged without a
-    path (a BaseException still passes, the folder's handle closed)."""
+    one name, only if it is a regular file, checked and removed through the folder's handle without following a link,
+    and the folder synced after. The file is never opened, the folder never listed. Raises no Exception: any failure
+    leaves it, logged without a path (a BaseException still passes, the folder's handle closed)."""
     try:
         name = _temporary_name(run_id)
         if name is None or not isinstance(destination, str) or not os.path.isabs(destination):
@@ -1834,29 +1851,26 @@ def _remove_temporary(destination, run_id):
             with contextlib.suppress(FileNotFoundError):  # never made, or removed already
                 if stat.S_ISREG(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
                     os.unlink(name, dir_fd=folder)
+                    with contextlib.suppress(OSError):  # best effort, so the name stays gone after a power loss
+                        if hasattr(fcntl, "F_FULLFSYNC"):
+                            fcntl.fcntl(folder, fcntl.F_FULLFSYNC)  # as _fsync does: the drive's cache too
+                        else:
+                            os.fsync(folder)
         finally:
-            os.close(folder)
+            with contextlib.suppress(OSError):  # after its removal, or a failure said below: never a file left
+                os.close(folder)
     except Exception as error:  # its folder not there (a disk not plugged in), the removal refused, a bad record
         log.warning("an interrupted archive's temporary file was left (%s)", type(error).__name__)
 
 
-async def _remove_left(destination, run_id):
-    """_remove_temporary in a daemon thread, waited for at most REMOVAL_SECONDS: a folder that does not answer (a
-    share gone) holds neither the run nor, as a worker of asyncio.to_thread would, the process's exit. Raises only a
-    cancellation."""
-    loop, done = asyncio.get_running_loop(), asyncio.Event()
-
-    def remove():
-        _remove_temporary(destination, run_id)
-        with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
-            loop.call_soon_threadsafe(done.set)
-
+def _start_removal(destination, run_id):
+    """_remove_temporary in a daemon thread, not waited for: a folder that does not answer (a share gone) holds neither
+    the caller, a run's final transaction on the database's one writer, nor the process's exit, which never waits for
+    such a thread. Raises no Exception."""
     try:
-        threading.Thread(target=remove, name="scholia-archive-removal", daemon=True).start()
-        await asyncio.wait_for(done.wait(), REMOVAL_SECONDS)
-    except TimeoutError:
-        log.warning("an interrupted archive's folder did not answer within %s s; its run ends anyway", REMOVAL_SECONDS)
-    except Exception as error:
+        threading.Thread(target=_remove_temporary, args=(destination, run_id), name="scholia-archive-removal",
+                         daemon=True).start()
+    except Exception as error:  # a thread that could not start
         log.warning("an interrupted archive's temporary file was left (%s)", type(error).__name__)
 
 
