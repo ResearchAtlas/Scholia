@@ -175,6 +175,41 @@ const scenarios = {
     await s.gone();
     await s.tick();
     assert.deepEqual(s.asked.slice(since), [], 'asked once the section went during the pending rebuild\'s run');
+    // asked while another index run ran, gone during that run: nothing is asked of what its end records
+    await s.section();
+    await s.press('Rebuild');
+    await s.release(REBUILD, { run_id: 'r5', rebuild_pending: true });
+    await s.release(READ('r5'), running('r5'));
+    since = s.asked.length;
+    await s.gone();
+    await s.tick();
+    assert.deepEqual(s.asked.slice(since), [], 'asked once the section went during the run a pending rebuild waits for');
+  },
+  // A rebuild whose section went while its start was under way: once the start answers, nothing is asked.
+  async aRebuildWhoseSectionWentBeforeItStartedAsksNothing(w, strict) {
+    const s = await indexWorld(w, strict);
+    await s.press('Rebuild');
+    const since = s.asked.length;
+    await s.gone();
+    await s.release(REBUILD, { run_id: 'r1', rebuild_pending: false });
+    await s.tick();
+    assert.deepEqual(s.asked.slice(since), [], 'asked once the section went before the rebuild started');
+  },
+  // A rebuild asked while another index run ran, whose section went while that run's end was looked up: whether the end
+  // records no rebuild (a Cancel dropped it) or one, nothing is asked once the answer comes.
+  async aPendingRebuildWhoseSectionWentWhileItsRunWasLookedUpAsksNothing(w, strict) {
+    const s = await indexWorld(w, strict);
+    for (const record of [INDEX, { ...INDEX, last_rebuild: { run_id: 'r2', status: 'running', after: 'r1' } }]) {
+      await s.section();
+      await s.press('Rebuild');
+      await s.release(REBUILD, { run_id: 'r1', rebuild_pending: true });
+      await s.release(READ('r1'), ended('r1', 'succeeded'));
+      const since = s.asked.length;
+      await s.gone();
+      await s.release(`${STATUS}?after=r1`, record);
+      await s.tick();
+      assert.deepEqual(s.asked.slice(since), [], `asked once the section went, the end recording ${record.last_rebuild ? 'a rebuild' : 'none'}`);
+    }
   },
   // While the section is drawn: "Rebuilt" only once the run has succeeded, the requests as before; "Rebuild stopped" for
   // a run that failed or that is no longer listed (its project deleted).

@@ -812,12 +812,15 @@ test('a run that no longer exists has ended, and following stops when what follo
 test('following a run without a way to stop is refused before any request', async () => {
   const original = globalThis.fetch;
   let reads = 0;
-  globalThis.fetch = async () => { reads += 1; return { ok: true, json: async () => ({ runs: [{ status: 'running' }] }) }; };
+  // a run no longer listed: a follow wrongly let through ends at once (GONE), and fails here, rather than running on
+  globalThis.fetch = async () => { reads += 1; return { ok: true, json: async () => ({ runs: [] }) }; };
   try {
+    // its own message, which says what is missing, not the language's for calling what is not a function
+    const refused = { name: 'TypeError', message: 'followRun needs alive(): true while what follows the run is drawn' };
     for (const alive of [undefined, null, true]) {
-      await assert.rejects(followRun('r', () => {}, async () => {}, alive), TypeError, String(alive));
+      await assert.rejects(followRun('r', () => {}, async () => {}, alive), refused, String(alive));
     }
-    await assert.rejects(followRun('r'), TypeError);
+    await assert.rejects(followRun('r'), refused);
     assert.equal(reads, 0);
   } finally {
     globalThis.fetch = original;

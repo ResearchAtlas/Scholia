@@ -36,15 +36,15 @@ export function IndexSection({ project }) {
   async function rebuild() {
     setOutcome(null);
     const started = await run(() => rebuildIndex(project.id));
-    if (!started) return;
+    if (!started || !drawn.current) return; // no longer drawn: nothing more is asked or set
     load();
     let ended = await followRun(started.run_id, () => load(), undefined, () => drawn.current);
-    if (!ended) return; // no longer drawn: nothing more is asked or set
+    if (!ended) return;
     if (started.rebuild_pending) { // asked while another run ran: the rebuild is the run that one's end records
       const next = rebuildAfter(started, ended, await indexStatus(project.id, started.run_id).catch(() => null));
       ended = next ? await followRun(next, () => load(), undefined, () => drawn.current) : { status: 'cancelled' };
-      if (!ended) return;
     }
+    if (!drawn.current) return; // gone while that end was looked up or that rebuild followed (followRun's null)
     setOutcome(ended.status === 'succeeded' ? 'rebuilt' : 'stopped');
     load();
   }
