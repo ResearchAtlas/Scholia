@@ -596,14 +596,18 @@ def register(harness, state):
         cancelled or revoked before that): the removal of the temporary file this process left when it died starts,
         and is not waited for (_start_removal). No live writer of it can be left here by then. One written in this
         launch has its context and removed what it made itself; one a restore brought in running (inputs.restored)
-        may have a live writer elsewhere: neither starts one."""
+        may have a live writer elsewhere: neither starts one. Nothing raises out of it: what it cannot read or decide
+        starts no removal, and the final record commits as it would without it."""
         if active.context is not None:
             return
-        destination, restored = conn.execute(  # its row is there: the final write checked it is still running
-            "SELECT json_extract(inputs, '$.destination'), json_extract(inputs, '$.restored') FROM runs WHERE id = ?",
-            (active.run_id,)).fetchone()
-        if not restored:
-            _start_removal(destination, active.run_id)
+        try:
+            destination, restored = conn.execute(
+                "SELECT json_extract(inputs, '$.destination'), json_extract(inputs, '$.restored') FROM runs WHERE id = ?",
+                (active.run_id,)).fetchone()
+            if not restored:
+                _start_removal(destination, active.run_id)
+        except Exception as error:  # a record it cannot read (text that does not decode, say): no removal
+            log.warning("an interrupted archive's temporary file was left (%s)", type(error).__name__)
 
     harness.workflows["full_backup"] = archive
     harness.workflows["project_export"] = archive

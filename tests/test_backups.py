@@ -2225,7 +2225,7 @@ async def test_an_unfinished_archive_run_cancelled_before_its_restart_did_anythi
     assert status == "cancelled" and not at.exists()
 
 
-async def test_a_cancel_and_a_close_while_the_removal_is_held_leave_the_file_with_its_run_ended(tmp_path, monkeypatch):
+async def test_a_cancel_finds_the_run_ended_and_a_quit_before_the_unlink_leaves_the_file_for_good(tmp_path, monkeypatch):
     data, folder = tmp_path / "data", tmp_path / "chosen"
     folder.mkdir()
     [run_id] = await left_running(data, str(folder))
@@ -2253,6 +2253,63 @@ async def test_a_cancel_and_a_close_while_the_removal_is_held_leave_the_file_wit
         status = await ended(client, run_id)
     # A known limit: its final record committed as its removal began, so a quit before the unlink leaves the file.
     assert (cancelled["status"], status) == ("interrupted", "interrupted") and at.exists()
+
+
+async def test_a_record_whose_folder_does_not_decode_ends_its_run_interrupted_and_is_never_restarted(
+        tmp_path, monkeypatch, caplog):
+    data, calls = tmp_path / "data", []
+    [run_id] = await left_running(data, "/tmp/ab\udcffcd")  # valid JSON, whose text SQLite cannot give back as UTF-8
+    monkeypatch.setattr(backups_module, "_start_removal", lambda *args: calls.append(args))
+    with caplog.at_level(logging.WARNING, logger="backend.backups"):
+        async with started(data, setup=False) as client:
+            assert await ended(client, run_id) == "interrupted"  # its final record committed, as without the ending
+    assert "temporary file was left (OperationalError)" in caplog.text and "/tmp/ab" not in caplog.text
+    async with started(data, setup=False) as client:  # the next launch finds it ended: not restarted
+        assert await rows(client, "SELECT status, (SELECT count(*) FROM run_events WHERE run_id = ? AND"
+                                  " type = 'run_finished') FROM runs WHERE id = ?", run_id, run_id) == [("interrupted", 1)]
+    assert calls == []
+
+
+async def test_an_ending_that_meets_any_other_error_lets_its_run_end_as_without_it(tmp_path, monkeypatch, caplog):
+    data = tmp_path / "data"
+    [run_id] = await left_running(data, str(tmp_path))
+
+    def failing(*args):  # the one other statement it runs
+        raise RuntimeError("anything")
+
+    monkeypatch.setattr(backups_module, "_start_removal", failing)
+    with caplog.at_level(logging.WARNING, logger="backend.backups"):
+        async with started(data, setup=False) as client:
+            assert await ended(client, run_id) == "interrupted"
+    assert "temporary file was left (RuntimeError)" in caplog.text
+
+
+async def test_a_restore_marks_its_running_archive_runs_and_only_them_before_its_kick(tmp_path, monkeypatch):
+    data, folder, seen, kick = tmp_path / "data", tmp_path / "chosen", [], runs_module.Harness.kick_background
+    folder.mkdir()
+
+    async def kicking(self):  # what each start of background runs finds in the record
+        seen.append(dict(await asyncio.to_thread(self.db.read, lambda conn: conn.execute(
+            "SELECT id, json_extract(inputs, '$.restored') FROM runs").fetchall())))
+        await kick(self)
+
+    monkeypatch.setattr(runs_module.Harness, "kick_background", kicking)
+    archive, odd, finished, other = (str(uuid.uuid4()) for _ in range(4))
+    async with started(data) as client:
+        [general] = [p["id"] for p in (await client.get("/api/projects")).json()["projects"] if p["kind"] == "general"]
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.executemany(
+            "INSERT INTO runs (id, project_id, kind, workflow, inputs, status, finished_at)"
+            " VALUES (?, ?, 'background', ?, ?, ?, ?)",
+            [(archive, general, "full_backup", json.dumps({"destination": str(folder)}), "running", None),
+             (odd, general, "full_backup", json.dumps({"destination": "/tmp/ab\udcffcd"}), "running", None),
+             (finished, general, "project_export", json.dumps({"destination": str(folder)}), "interrupted",
+              "2026-12-01T00:00:00.000Z"),
+             (other, general, "title", "{}", "running", None)]))
+        backup = (await client.post("/api/backups")).json()["id"]  # it holds them as they are
+        assert (await client.post("/api/backups/restore", json={"generation": backup})).status_code == 200
+        assert [await ended(client, run_id) for run_id in (archive, odd)] == ["interrupted", "interrupted"]
+    assert (seen[-1][archive], seen[-1][odd]) == (1, 1)  # marked before the restore's kick started them again
+    assert (seen[-1][finished], seen[-1][other]) == (None, None)  # an ended archive run, a run of another workflow
 
 
 async def test_an_archive_written_in_this_launch_starts_no_removal_however_it_ends(tmp_path, monkeypatch):
