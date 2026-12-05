@@ -149,15 +149,17 @@ async def test_a_title_run_in_a_project_locked_meanwhile_sends_nothing(tmp_path)
     async with started(tmp_path / "data", provider) as client:
         project = (await client.post("/api/projects", json={"name": "Review"})).json()["id"]
         conversation = (await client.post("/api/conversations", json={"project_id": project})).json()["id"]
-        db = client.state["db"]
-        real = client.state["harness"].kick_background
+        db, harness = client.state["db"], client.state["harness"]
+        real = harness._ended
 
-        async def lock_first():  # the lock lands, in the record, before the title run starts
-            await asyncio.to_thread(db.write, lambda conn: conn.execute(
-                "UPDATE projects SET review_lock = 1, sensitivity = 'local_only' WHERE id = ?", (project,)))
-            await real()
+        async def lock_first(active, fn):  # the lock lands, in the record, before the title run starts: once the
+            final = await real(active, fn)  # answer's commit has returned, before the runs it recorded start (G1f)
+            if active.kind == "turn":
+                await asyncio.to_thread(db.write, lambda conn: conn.execute(
+                    "UPDATE projects SET review_lock = 1, sensitivity = 'local_only' WHERE id = ?", (project,)))
+            return final
 
-        client.state["harness"].kick_background = lock_first
+        harness._ended = lock_first
         await send(client, conversation)
         await background_idle(client)
         assert provider.titles == []

@@ -155,6 +155,7 @@ async def test_auto_in_a_private_project_picks_only_a_model_it_allows(tmp_path):
         _, conversation = await private_conversation(client, offer=[PLAIN_MODEL, ZDR_MODEL])
         assert (await send(client, conversation, model="auto"))[-1]["status"] == "succeeded"
         assert provider.answers[-1]["model"] == ZDR_MODEL
+        await background_idle(client)  # the answer's detached runs call the provider until they end
         await save(client, {"providers.openrouter.models": [PLAIN_MODEL]})
         refused = await client.post(f"/api/conversations/{conversation}/message/stream",
                                     json={"content": "hi", "model": "auto"})
