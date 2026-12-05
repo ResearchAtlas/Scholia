@@ -153,10 +153,12 @@ sys.exit(0 if scenario == "restart_blocked" else 3)  # 3: not killed, the kill p
 """
 
 # Files the archive did not write, put in the chosen folder before it starts: a person's, another program's, another
-# run's temporary file, and one a build before this fix left (a random name nothing records).
+# run's temporary file, one a build before this fix left (a random name nothing records), and earlier finished archives.
 BYSTANDERS = {"notes.txt": b"a person's notes", ".other.tmp": b"another program's temporary file",
               f".scholia-{uuid.uuid4()}.zip.tmp": b"another run's unfinished archive",
-              ".scholia-backup-20261201T000000Z.zip.0a1b2c3d.tmp": b"a leftover from before the fix"}
+              ".scholia-backup-20261201T000000Z.zip.0a1b2c3d.tmp": b"a leftover from before the fix",
+              "scholia-backup-20261130T120000Z.zip": b"an earlier full backup",
+              "scholia-project-0a1b2c3d-20261130T120000Z.zip": b"an earlier export"}
 
 
 def run_child(data, destination, scenario, code=-signal.SIGKILL):
@@ -229,6 +231,7 @@ async def test_a_killed_archive_reads_interrupted_and_leaves_only_what_it_finish
 async def test_a_kill_after_the_removal_and_before_the_runs_final_record_leaves_it_to_the_next_launch(tmp_path):
     data, destination = killed(tmp_path, "export_writing")
     run_child(data, destination, "restart_removed")
+    assert found(destination) == {}  # removed by the launch that was killed, before its run's final record
     _, run, _ = await launched(data)
     assert run["status"] == "interrupted" and found(destination) == {}
 

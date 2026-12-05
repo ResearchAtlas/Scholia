@@ -1947,6 +1947,17 @@ async def test_a_temporary_name_taken_by_someone_else_is_never_written_to_nor_re
     assert [p.read_bytes() for p in destination.iterdir()] == [theirs]  # theirs is left as it was
 
 
+async def test_a_run_id_that_gives_no_temporary_name_writes_under_a_fresh_one(tmp_path):
+    destination, audited = tmp_path / "Backups", []
+    destination.mkdir()
+    source = tmp_path / "a.txt"
+    source.write_bytes(b"x")
+    path = await asyncio.to_thread(backups_module._write_zip, destination, "scholia-backup", [("a.txt", source)],
+                                   None, stop=lambda: False, audit=audited.append, run_id="../not-a-run")
+    assert audited == [path] and list(destination.iterdir()) == [path]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["Backups", "a.txt"]  # nothing written beside it
+
+
 async def test_a_temporary_file_that_cannot_be_removed_after_a_failure_leaves_that_failure_as_it_was(tmp_path):
     destination, checks = tmp_path / "Backups", []
     destination.mkdir()

@@ -1823,7 +1823,8 @@ REMOVAL_SECONDS = 10  # how long a restarted archive run waits for its folder to
 def _remove_temporary(destination, run_id):
     """Remove the temporary file archive run run_id left unfinished in destination (an absolute path, as text): that
     one name, only if it is a regular file, checked and removed through the folder's handle without following a link.
-    The file is never opened, the folder never listed. Raises nothing: any failure leaves it, logged without a path."""
+    The file is never opened, the folder never listed. Raises no Exception: any failure leaves it, logged without a
+    path (a BaseException still passes, the folder's handle closed)."""
     try:
         name = _temporary_name(run_id)
         if name is None or not isinstance(destination, str) or not os.path.isabs(destination):
@@ -1864,7 +1865,7 @@ def _write_zip(destination, prefix, entries, passphrase, *, stop, audit, archive
     AES-encrypted with passphrase when given. audit(path) records it first, before anything is
     written there, so no file ever leaves the data folder unrecorded; a failure afterwards leaves
     the record of an attempt. It is written under a temporary name (_temporary_name of run_id, the run
-    writing it; a fresh id when none is given) and given its name when complete and synced, never
+    writing it; of a fresh id when it gives none) and given its name when complete and synced, never
     replacing a file that appeared there meanwhile (it takes the next free name, recorded too); on any
     failure, what was written there is removed. stop() is checked before each
     entry and chunk, and before the file is named; when true (the app is closing, or the run was
@@ -1881,7 +1882,7 @@ def _write_zip(destination, prefix, entries, passphrase, *, stop, audit, archive
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     final = _free_name(destination, prefix, stamp)
     # A temporary name of its own, removed on failure only once this call has made it.
-    tmp, made, published = destination / _temporary_name(run_id or str(uuid.uuid4())), False, False
+    tmp, made, published = destination / (_temporary_name(run_id) or _temporary_name(str(uuid.uuid4()))), False, False
     audit(final)
     pyzipper = _pyzipper()
     options = {"encryption": pyzipper.WZ_AES} if passphrase else {}
