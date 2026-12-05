@@ -135,7 +135,8 @@ test('what is open changes in one place, and no view holds a conversation of its
 // held under, and a name held twice in a file fails (a second component's open would pass as the Shell's). It does not
 // see useState asked under another name (a renamed import, React.useState kept in a variable) or written with a space
 // before its parenthesis, a ref, a reducer, an external store, or state that a component or a hook of another file
-// holds.
+// holds. A useState( written only in a comment after code on its line is counted as a call: it fails as unlisted, never
+// passes.
 const OPEN = 'OPEN';
 const FRAME = {
   'components/Shell.jsx: open': OPEN,

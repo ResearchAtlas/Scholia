@@ -179,7 +179,8 @@ test('the stream check finds a stream asked outside send, and not the helper\'s 
 // it again: a possible defect, reported, which the todo test below lists until it is decided. A read in READS with no
 // statement fails, and so does a statement for a read no longer there. A declaration check, as READS: it makes a read
 // say what a change does; of a DROPPED it checks only that its file hears the change, and it does not prove the rest. A
-// mention on a line not a comment counts as hearing: an unused import does, and so does one in a comment after code.
+// mention on a line that does not start with // counts as hearing: an unused import does, and so does one in a comment
+// after code, in a block comment (/* readGuard */, a JSDoc * line, JSX's {/* */}) or in a string ('useLibraryRead').
 const DROPPED = (file, how) => ({ file, how });
 const GAP = (how) => ({ gap: how });
 const HEARS = /\blibraryEvents\.addEventListener\('changed'|\b(useLibraryRead|watchLibrary|readGuard)\b/;
