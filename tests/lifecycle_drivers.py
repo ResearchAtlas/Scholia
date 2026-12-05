@@ -432,8 +432,9 @@ class Merge(Asked, Local):
 
 class ZoteroImport(Local):
     """An import of two of Zotero's items (MockZotero's, made up, with no file and no identifier, so it reads and looks
-    up nothing), held at the second item's first request (MockZotero's hold), once the first item's paper has committed
-    (its hold point follows its first commit). Its effect is the project's papers from Zotero."""
+    up nothing), held at the second item's last request, its attachments (MockZotero's hold), once the first item's
+    paper has committed (its hold point follows its first commit): its answer goes to the item's commit. Its effect is
+    the project's papers from Zotero."""
     workflow, KEYS = "zotero_import", ("AAAA2222", "BBBB3333")
     committed = [("users/0/items/AAAA2222",)]
     applied = [("users/0/items/AAAA2222",), ("users/0/items/BBBB3333",)]
@@ -445,7 +446,7 @@ class ZoteroImport(Local):
         return MockProvider(zotero=self.zotero)
 
     async def start(self, client):
-        self.zotero.hold, self.zotero.held = asyncio.Event(), f"items/{self.KEYS[1]}?"
+        self.zotero.hold, self.zotero.held = asyncio.Event(), f"items/{self.KEYS[1]}/children"
         response = await client.post(f"/api/projects/{self.project}/materials/import-zotero",
                                      json={"library": "users/0", "items": list(self.KEYS)})
         assert response.status_code == 201, response.text

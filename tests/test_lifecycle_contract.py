@@ -324,6 +324,7 @@ async def test_success(name, tmp_path):
             assert await reservation(client, held) == [("settled", "reported", COST)]
         await costs(client, run_id)
         await through(client, watch, name, run_id)
+        assert watch.paths[run_id] == [CONTRACT[name].path[0]]  # its success's path (G1c item 3: _finish_local)
     held_or_finished(watches)
 
 
@@ -610,6 +611,7 @@ async def test_a_restore_refuses_its_index_runs_list_and_cancel_until_its_kick_h
     records a fresh run for its project as its database is put in place (search.open_index), held by nothing, and starts
     background work only once it has committed (backups.start_background, held here): meanwhile the list and the run's
     Cancel answer 503 restoring, so nothing reads it interrupted. Then its kick holds it and it runs to its end."""
+    assert "L1" in CONTRACT["index"].differs
     driver = driver_of("index")
     async with driver.app(tmp_path) as client:
         await driver.setup(client)
