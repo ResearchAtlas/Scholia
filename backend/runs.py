@@ -673,16 +673,20 @@ class Harness:
         A run decides at its commit whether the request came first: one whose result
         commits before it sees the request keeps that result, and the reply says so
         rather than promising a cancellation. The reply is "cancelling" if the run has not
-        ended within CANCEL_WAIT_SECONDS, or, for a background run held whose task is still
-        to come and whose record still says running, at once: that task ends it as it starts
-        (M3 G1f). Repeating it is safe; a finished run is left as it is. S1-33 (PR 52 cycle 5,
+        ended within CANCEL_WAIT_SECONDS; or at once if, when the request came, the run was
+        held here with its task still to come (a background run whose record a write is
+        recording or has just recorded: record_background, the answer's commit) and its record
+        still says running when the reply reads it, whether that task has started since or not:
+        the task ends it as it starts (M3 G1f). A run held by nothing when the request came is
+        asked nothing, and the reply is how it then reads: interrupted, or running if a kick has
+        held it since. Repeating it is safe; a finished run is left as it is. S1-33 (PR 52 cycle 5,
         B1): the run is marked stopped before any await, one that had ended too
         (a Stop from another window after its answer committed), so no waiting message starts on its own after it
         meanwhile; the mark goes again for no such run."""
         self.stopped.add(run_id)
         await self._record_dropped()
         active = self.registry.runs.get(run_id)
-        unstarted = active is not None and active.task is None  # a background run held, its task still to come
+        unstarted = active is not None and active.task is None  # held, its task to come: read now, it may start soon
         if active is not None:
             self._request_cancel(active, reason)
             if active.closing is not None:  # its response never started: recorded now

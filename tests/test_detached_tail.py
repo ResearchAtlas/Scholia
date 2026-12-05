@@ -865,3 +865,80 @@ async def test_a_second_message_sent_at_once_is_accepted_and_records_no_second_t
             ("memory", 2, 2), ("title", 1, 1)]
         assert (len(provider.titles), len(provider.extractions)) == (1, 2)
         assert (await conversation(client, conversation_id))["title"] == "The first title"
+
+
+CANCEL_READ = "SELECT status FROM runs WHERE id = ?"  # Harness.cancel's read of the run's record, for its reply
+
+
+def paused_cancel_read(harness):
+    """Harness.cancel's read of the record waits, before it reads, until `read`: (reading, read), asyncio events."""
+    reading, read, real = asyncio.Event(), asyncio.Event(), harness._read
+
+    async def paused(fn):
+        if CANCEL_READ in fn.__code__.co_consts:
+            reading.set()
+            await read.wait()
+        return await real(fn)
+    harness._read = paused
+    return reading, read
+
+
+async def test_a_cancel_whose_run_starts_while_its_reply_reads_the_record_is_answered_cancelling(tmp_path):
+    """Cancel on a run the answer's commit holds, its task still to come; that task starts while the reply reads the
+    record, and has not ended (its terminal write waits): the reply is cancelling, decided from before the read, never
+    running, and the run ends cancelled with nothing sent."""
+    provider = MockProvider()
+    async with started(tmp_path / "data", provider) as client:
+        harness = client.state["harness"]
+        reached, go = paused_after_the_answers_commit(harness)
+        conversation_id = await new_conversation(client)
+        sending = asyncio.create_task(send(client, conversation_id))
+        await asyncio.wait_for(reached.wait(), 10)
+        title = (await answer_runs(client, conversation_id))["title"]
+        reading, read = paused_cancel_read(harness)
+        writing, written, finish = threading.Event(), threading.Event(), harness._finish_background
+
+        def paused_finish(conn, active, *args, **kwargs):  # the title run's terminal write waits until `written`
+            if active.run_id == title:
+                writing.set()
+                assert written.wait(10)
+            return finish(conn, active, *args, **kwargs)
+        harness._finish_background = paused_finish
+        cancel = asyncio.create_task(client.post(f"/api/runs/{title}/cancel"))
+        await asyncio.wait_for(reading.wait(), 10)  # asked to stop, its task still to come
+        go.set()  # the commit's runs start: the title run's task begins and waits in its terminal write
+        assert await asyncio.to_thread(writing.wait, 10)
+        assert harness.registry.runs[title].task is not None  # started, not ended
+        read.set()
+        assert (await cancel).json() == {"run_id": title, "status": "cancelling"}
+        written.set()
+        await sending
+        await background_idle(client)
+        assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", title) == [
+            ("cancelled", "researcher")]
+        assert provider.titles == []
+
+
+async def test_a_cancel_that_finds_its_run_held_by_nothing_is_not_answered_cancelling_once_a_kick_starts_it(tmp_path):
+    """Cancel on a run recorded running and held by nothing (it reads interrupted) asks nothing to stop; a kick holds
+    and starts it while the reply reads the record. The reply says running, as it is, not cancelling: the run goes on
+    and ends succeeded."""
+    provider = MockProvider()
+    release = hold_titles(provider)
+    async with started(tmp_path / "data", provider) as client:
+        harness = client.state["harness"]
+        conversation_id = await new_conversation(client, title="Named first, so no title run is queued")
+        await send(client, conversation_id)
+        await background_idle(client)
+        run_id = await seed_title_run(client, conversation_id, attempts=0)  # held by nothing
+        reading, read = paused_cancel_read(harness)
+        cancel = asyncio.create_task(client.post(f"/api/runs/{run_id}/cancel"))
+        await asyncio.wait_for(reading.wait(), 10)
+        await harness.kick_background()  # holds it anew and starts it, asked nothing
+        await wait_for(lambda: provider.titles)  # its request is out
+        read.set()
+        assert (await cancel).json() == {"run_id": run_id, "status": "running"}
+        release.set()
+        await background_idle(client)
+        assert await rows(client, "SELECT status FROM runs WHERE id = ?", run_id) == [("succeeded",)]
+        assert len(provider.titles) == 1
