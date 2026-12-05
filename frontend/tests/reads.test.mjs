@@ -8,7 +8,9 @@
 // holders.test.mjs: it makes a read say its rule; the scenarios named beside a rule hold it. What it does not see (the
 // batch K review): a second read inside a function already listed (one entry per top-level function, not per call); a
 // read written as anything but get( or getBlob( (api.get, a POST used as a read, api(); what a key names (only
-// that one is there: the scenarios hold what it must name); a key written after an arrow function in the same tag.
+// that one is there: the scenarios hold what it must name); a key written after an arrow function in the same tag; a read
+// under a top-level class, function*, export default function or let, counted as the function above it (a top-level
+// scope starts only at a function, async function or const written at the line's start: TOP).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -143,7 +145,10 @@ test('every read says why another key\'s answer is not shown under it', () => {
 // when Stop was pressed since, a stream is under way in the conversation here, or the conversation is known deleted. A
 // call of the streamed-request helper (api.js stream) in a top-level function not listed here fails until it is listed
 // with its rule; a listed one that no longer calls it fails too. What it does not see: the helper asked under another
-// name (an alias, api.stream).
+// name (an alias, api.stream), written stream ( or stream?.(, passed on by reference (.map(stream)) or loaded by a
+// dynamic import; a call in a file that is not .js or .jsx, or under components/ui; a turn started by a POST to a stream
+// route without the helper; and, as READS, a call under a top-level class, function*, export default function or let
+// placed after send in live.js, which is counted as send's.
 const STREAM = /(?<![.\w]|function )stream\(/; // a call, not the helper's own definition
 const STREAMS = {
   'live.js: send': 'the one place a turn starts (a message, a waiting message\'s Send, Continue, the drain): Stop pressed since, a stream under way here, or the conversation known deleted refuses it before its request',
@@ -173,10 +178,12 @@ test('the stream check finds a stream asked outside send, and not the helper\'s 
 // it shows, or what reads it again while it is shown. GAP: a change alters what it shows and nothing drops it or reads
 // it again: a possible defect, reported, which the todo test below lists until it is decided. A read in READS with no
 // statement fails, and so does a statement for a read no longer there. A declaration check, as READS: it makes a read
-// say what a change does; of a DROPPED it checks only that its file hears the change, and it does not prove the rest.
+// say what a change does; of a DROPPED it checks only that its file hears the change, and it does not prove the rest. A
+// mention on a line not a comment counts as hearing: an unused import does, and so does one in a comment after code.
 const DROPPED = (file, how) => ({ file, how });
 const GAP = (how) => ({ gap: how });
 const HEARS = /\blibraryEvents\.addEventListener\('changed'|\b(useLibraryRead|watchLibrary|readGuard)\b/;
+const uncommented = (text = '') => text.split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n');
 const AFTER_A_CHANGE = {
   'App.jsx: App': 'health, the setup and the language setting: nothing of a paper or a memory record',
   'api.js: saveNow': 'nothing shown: a settings file\'s hash, read for the save that follows',
@@ -221,7 +228,7 @@ const AFTER_A_CHANGE = {
 const afterErrors = (said, reads, texts) => ({
   unsaid: reads.filter((key) => !said[key]),
   stale: Object.keys(said).filter((key) => !reads.includes(key)),
-  unheard: Object.keys(said).filter((key) => said[key].file && !HEARS.test(texts[said[key].file] ?? '')),
+  unheard: Object.keys(said).filter((key) => said[key].file && !HEARS.test(uncommented(texts[said[key].file]))),
 });
 
 test('every read says what a papers or memory change does to what it shows', () => {
@@ -230,7 +237,8 @@ test('every read says what a papers or memory change does to what it shows', () 
 
 test('the change check finds a read with no statement, one left behind, and a drop in a file deaf to the change', () => {
   const planted = {
-    'components/Card.jsx': 'libraryEvents.addEventListener(\'open\', take); // another event of the same target',
+    'components/Card.jsx': '// readGuard is not used here: a comment hears nothing\n'
+      + 'libraryEvents.addEventListener(\'open\', take); // another event of the same target',
     'components/Deck.jsx': 'const guard = useRef(readGuard());',
   };
   const reads = ['cards.js: readCard', 'decks.js: readDeck', 'notes.js: readNote'];

@@ -131,8 +131,11 @@ test('what is open changes in one place, and no view holds a conversation of its
 // Design review AE, the frame: every piece of state of the window's frame (Shell.jsx, SidePanel.jsx) says whether it is
 // what is open. Only the Shell's open is, so a second holder of a project or a conversation to show fails here until it
 // is listed with why it is not one; new state not listed fails, and so does a listing of state no longer there. A
-// declaration check, as the ones above: it sees each useState in the two files, not a ref, a reducer, or state that a
-// component or a hook of another file holds.
+// declaration check, as the ones above: it sees every useState( call in the two files, each by the name its state is
+// held under, and a name held twice in a file fails (a second component's open would pass as the Shell's). It does not
+// see useState asked under another name (a renamed import, React.useState kept in a variable) or written with a space
+// before its parenthesis, a ref, a reducer, an external store, or state that a component or a hook of another file
+// holds.
 const OPEN = 'OPEN';
 const FRAME = {
   'components/Shell.jsx: open': OPEN,
@@ -148,24 +151,26 @@ const FRAME = {
   'components/Shell.jsx: dropping': 'whether files are dragged over the window',
   'components/Shell.jsx: newestDrop': 'a counter: only the newest drop says how it ended (newest)',
 };
-// Each useState of a file, by the name its state is held under; one written another way, by its line (so unlisted).
-const frameState = (file, source) => source.split('\n').filter((line) => /\buseState\(/.test(line) && !/^\s*\/\//.test(line))
-  .map((line) => `${file}: ${/const \[(\w+)(?:, \w+)?\] = useState\(/.exec(line)?.[1] ?? line.trim()}`);
-// What a listing of the frame gets wrong against the state found: state not listed, listings of none, and anything
-// listed as what is open but the Shell's open.
+// Each useState( of a file, by the name its state is held under; one written another way, by its line (so unlisted).
+const frameState = (file, source) => source.split('\n').filter((line) => !/^\s*\/\//.test(line))
+  .flatMap((line) => [...line.matchAll(/(?:const \[(\w+)(?:, \w+)?\] = (?:React\.)?)?\buseState\(/g)]
+    .map((match) => `${file}: ${match[1] ?? line.trim()}`));
+// What a listing of the frame gets wrong against the state found: state not listed, listings of none, anything listed
+// as what is open but the Shell's open, and a name found twice in a file (one listing would pass both).
 const frameErrors = (listed, found) => ({
   unlisted: found.filter((key) => !listed[key]),
   gone: Object.keys(listed).filter((key) => !found.includes(key)),
   open: Object.keys(listed).filter((key) => listed[key] === OPEN && key !== 'components/Shell.jsx: open'),
+  twice: found.filter((key, at) => found.indexOf(key) !== at),
 });
 
 test('every state of the window\'s frame says whether it is part of what is open', () => {
   const found = ['components/Shell.jsx', 'components/SidePanel.jsx']
     .flatMap((file) => frameState(file, readFileSync(join(SRC, file), 'utf8')));
-  assert.deepEqual(frameErrors(FRAME, found), { unlisted: [], gone: [], open: [] });
+  assert.deepEqual(frameErrors(FRAME, found), { unlisted: [], gone: [], open: [], twice: [] });
 });
 
-test('the frame check finds state not listed, a listing of none, and a second what is open', () => {
+test('the frame check finds state not listed, a listing of none, a second what is open, and a name held twice', () => {
   const shell = 'import { useState } from \'react\';\nconst [open, setRaw] = useState({});\n'
     + 'const [picked, setPicked] = useState(null); // a project to show, beside open\nconst held = useState(0);';
   const found = frameState('components/Shell.jsx', shell);
@@ -173,8 +178,14 @@ test('the frame check finds state not listed, a listing of none, and a second wh
     'components/Shell.jsx: const held = useState(0);']);
   const [open, picked, held] = found;
   assert.deepEqual(frameErrors({ [open]: OPEN, 'components/Shell.jsx: gone': 'a flag' }, found),
-    { unlisted: [picked, held], gone: ['components/Shell.jsx: gone'], open: [] });
+    { unlisted: [picked, held], gone: ['components/Shell.jsx: gone'], open: [], twice: [] });
   assert.deepEqual(frameErrors({ [open]: OPEN, [picked]: OPEN, [held]: 'a count' }, found).open, [picked]);
-  assert.deepEqual(frameErrors({ [open]: OPEN, [picked]: 'why it is not what is open', [held]: 'a count' }, found),
-    { unlisted: [], gone: [], open: [] });
+  const listed = { [open]: OPEN, [picked]: 'why it is not what is open', [held]: 'a count' };
+  assert.deepEqual(frameErrors(listed, found), { unlisted: [], gone: [], open: [], twice: [] });
+  const other = frameState('components/Shell.jsx', `${shell}\nfunction Other() { const [open, setOpen] = useState(null); }`);
+  assert.deepEqual(frameErrors(listed, other), { unlisted: [], gone: [], open: [], twice: [open] });
+  const forms = 'const [a, setA] = useState(0); const [b, setB] = React.useState(1);\n'
+    + 'const [, setQuiet] = useState(false);\nconst [c, setC] =\n  useState(2);';
+  assert.deepEqual(frameState('f.jsx', forms), ['f.jsx: a', 'f.jsx: b', 'f.jsx: const [, setQuiet] = useState(false);',
+    'f.jsx: useState(2);']);
 });

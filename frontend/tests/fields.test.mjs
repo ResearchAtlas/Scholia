@@ -5,8 +5,11 @@
 // each place it is used, since each form decides whether its answer closes it; and a form whose field goes read-only is
 // closed, and its fields written, only by its answer: its other buttons are busy with it (design review U's rule C).
 // An editable surface is a text field too: any tag with contentEditable (not false), and a rich-text editor's content
-// (EditorContent). Neither goes read-only by its tag, so each is listed with its rule. Every .jsx under src is read but
-// the ui kit's; a field is named by its file from components/ (one in src/App.jsx is ../App.jsx's).
+// (EditorContent). Neither goes read-only by its tag (a readOnly or disabled on it counts for nothing), so each is listed
+// with its rule. What it does not see: contentEditable spread in from a variable ({...props}), given through
+// React.createElement or set in code (ref.current.contentEditable = ...), and another editor's content under another
+// name (Slate's Editable): such a field is named in FIELDS when it comes. Every .jsx under src is read but the ui kit's;
+// a field is named by its file from components/ (one in src/App.jsx is ../App.jsx's).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -77,14 +80,17 @@ function tags(source, names) {
 // A shared field component (one that draws a text field for others) is named here, so each use is checked: a new one
 // that forwards readOnly to its Input passes at its definition, and must be added (the batch I review).
 const FIELDS = 'Input|Textarea|textarea|input|CommitField|FolderField|Passphrase|EditorContent';
-const files = () => readdirSync(SRC, { recursive: true })
-  .filter((name) => name.endsWith('.jsx') && !name.startsWith(`components${sep}ui${sep}`))
+const JSX = readdirSync(SRC, { recursive: true }).filter((name) => name.endsWith('.jsx'));
+const files = () => JSX.filter((name) => !name.startsWith(`components${sep}ui${sep}`))
   .map((name) => [relative(DIR, join(SRC, name)), readFileSync(join(SRC, name), 'utf8')]);
-// The text fields' opening tags: each named in FIELDS (or in also), and any tag made editable.
+// An editable surface: a tag made editable, or a rich-text editor's content.
+const editable = (tag) => /^<EditorContent\b/.test(tag) || /\bcontentEditable\b(?!=(\{false\}|"false"))/i.test(tag);
+// The text fields' opening tags: each named in FIELDS (or in also), and every editable surface.
 const fields = (source, also = '') => tags(source, '[A-Za-z][\\w.]*').filter(({ tag }) =>
-  new RegExp(`^<(?:${FIELDS}${also})\\b`).test(tag) || /\bcontentEditable\b(?!=(\{false\}|"false"))/i.test(tag));
+  new RegExp(`^<(?:${FIELDS}${also})\\b`).test(tag) || editable(tag));
 const text = (tag) => !/type="(file|checkbox|radio|range)"/.test(tag);
-const locked = (tag) => /\b(readOnly|disabled)=/.test(tag);
+// readOnly and disabled do nothing on an editable surface, so it is never read-only by its tag.
+const locked = (tag) => !editable(tag) && /\b(readOnly|disabled)=/.test(tag);
 
 // The text fields of sources ([file, source] pairs) that neither go read-only nor are listed in rules, and the listed
 // ones found.
@@ -106,20 +112,23 @@ function unruledFields(sources, rules) {
 test('every text field keeps what is typed in it from an answer, by one of the two rules', () => {
   const sources = files();
   assert.ok(sources.some(([file]) => file === `..${sep}App.jsx`), 'the files outside components/ are read');
+  assert.ok(JSX.some((name) => name.startsWith(`components${sep}ui${sep}`)), 'src is read at every depth (only the ui kit is deeper today)');
   assert.ok(!sources.some(([file]) => file.startsWith(`ui${sep}`)), 'the ui kit is not');
   const { unruled, used } = unruledFields(sources, OTHER_RULE);
   assert.deepEqual(unruled, [], 'text fields that neither go read-only while their request is under way nor are listed with their rule');
   assert.deepEqual(Object.keys(OTHER_RULE).filter((key) => !used.has(key)), [], 'listed fields that no longer exist');
 });
 
-test('an editable surface is a text field: read-only while its request is under way, or listed with its rule', () => {
+test('an editable surface is a text field, never read-only by its tag: each is listed with its rule', () => {
   const editor = [['Draft.jsx', '<div className="page" contentEditable onInput={typed} />\n'
     + '<EditorContent editor={editor} />\n<span contentEditable={false}>{chip}</span>\n<p>{text}</p>']];
   const [surface, content] = ['Draft.jsx: <div className="page" contentEditable on', 'Draft.jsx: <EditorContent editor={editor} />'];
   assert.deepEqual(unruledFields(editor, {}).unruled, [`Draft.jsx:1 ${surface}`, `Draft.jsx:2 ${content}`]);
   const listed = unruledFields(editor, { [surface]: 'a rule', [content]: 'a rule' });
   assert.deepEqual([listed.unruled, [...listed.used]], [[], [surface, content]]);
-  assert.deepEqual(unruledFields([['Draft.jsx', '<EditorContent id="draft" editor={editor} readOnly={saving} />']], {}).unruled, []);
+  const inert = [['Draft.jsx', '<EditorContent id="draft" editor={editor} readOnly={saving} />\n'
+    + '<div id="page" contentEditable="true" readOnly={busy} disabled={busy} />']]; // neither attribute stops typing there
+  assert.deepEqual(unruledFields(inert, {}).unruled, ['Draft.jsx:1 Draft.jsx: draft', 'Draft.jsx:2 Draft.jsx: page']);
 });
 
 test('a form whose field goes read-only while its request is under way is closed only by its answer', () => {
