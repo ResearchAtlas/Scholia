@@ -16,6 +16,14 @@ that reaches a run only through a `?` placeholder (Harness.start_local, Harness.
 materials.py and zotero.py) and is neither registered nor dispatched; and a model workflow dispatched from
 Harness._background outside Harness._background_call. A difference's code reference is checked only to name a line that
 exists, not that the line still says what the reason says: an edit that moves the cited code leaves it stale silently.
+The SQL is read, not parsed: a `--` comment inside a writer's column list can fuse with the next column and hide it, and
+a writer to a schema-qualified or quoted table name (`main.runs`, `"runs"`) is not read but counted, so it fails as
+unread. The count check counts the words "into runs" anywhere in a module's text, so a comment or docstring saying them
+fails it too: reword the prose. `workflow` is read only where it is compared on the left: `"x" == workflow`, an alias of
+it or a method call such as `workflow.startswith(...)` is not seen, and a comparison of it to anything but a string or a
+tuple of strings (`workflow is None`) fails as unreadable, by design. A scope link is read through
+`json_each(r.inputs, '$.key')` only: a link that reads one key that way and another some other way passes with the
+second unseen.
 
 asks.SHOWN is not one of these lists: it is keyed by ask kind ("choice", the memory commands' asks, "merge"), not by
 run kind; the merge run's ask kind only shares its workflow's name.
@@ -35,7 +43,7 @@ from scholia_app import started
 from test_dispatch_path import MODULES, ROOT, _sources
 
 WRITER = re.compile(r"\binsert\s+(?:or\s+\w+\s+)?into\s+runs\b", re.I)  # a writer of runs, as the scan reads one
-WRITES = re.compile(r"\binto\s+runs\b", re.I)  # looser, for the count check: a writer the scan misses fails it
+WRITES = re.compile(r"\binto\s+(?:\S+\.)?[\\\"`\[]*runs\b", re.I)  # looser, for the count check: one the scan misses fails it
 VALUES = re.compile(r"\s*values\s*", re.I)
 REFERENCE = re.compile(r"\b((?:backend|frontend|tests)/[\w/.-]+\.\w+):(\d+)")
 BEHAVIOURS = {f"L{n}" for n in range(1, 10)} | {"writer"}
@@ -76,6 +84,11 @@ def _listed(text, at):
     return None, at
 
 
+def _literal(value):
+    """A value quoted in either quote, as its text; None for anything else (a placeholder, an expression)."""
+    return value[1:-1] if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"" else None
+
+
 def runs_written(sources):
     """(name, kind, "file:line") for every `INSERT [OR ...] INTO runs` in sources ({module file name: source}), in any
     case and spacing: its name is its literal workflow (or "child" for a child run), None when its workflow is a
@@ -90,10 +103,9 @@ def runs_written(sources):
                 values, _ = _listed(node.value, after.end()) if after else (None, end)
                 assert columns and values and len(columns) == len(values), f"{where}: cannot read the run it writes"
                 row = dict(zip((c.lower() for c in columns), values))
-                kind, workflow = row.get("kind", "?"), row.get("workflow", "?")
-                assert kind != "?", f"{where}: writes a run whose kind is not a literal"
-                literal = workflow.strip("'") if workflow.startswith("'") else None
-                found.append(("child" if kind == "'child'" else literal, kind.strip("'"), where))
+                kind, workflow = _literal(row.get("kind", "?")), _literal(row.get("workflow", "?"))
+                assert kind is not None, f"{where}: writes a run whose kind is not a literal"
+                found.append(("child" if kind == "child" else workflow, kind, where))
     return found
 
 
@@ -297,16 +309,21 @@ def test_planted_a_child_writer_a_new_literal_kind_and_a_stale_or_missing_entry_
         " 'digest')\", ids)\n"
         "    conn.execute(\"INSERT  INTO runs (id, project_id, kind, workflow) VALUES (?, ?, 'background', 'brief')\", ids)\n"
         "    conn.execute(\"INSERT INTO runs (id, project_id, kind, inputs, workflow)\"\n"
-        "                 \" VALUES (?, ?, 'background', json_object('a', 1), 'outline')\", ids)\n")}
+        "                 \" VALUES (?, ?, 'background', json_object('a', 1), 'outline')\", ids)\n"
+        "    conn.execute('INSERT INTO runs (id, project_id, kind) VALUES (?, ?, \"child\")', ids)\n")}
     assert census_problems(CONTRACT, found_kinds(planted, registered[0])) == [
         "child: its entry says no backend module writes one, but roles/council.py:2 does",
         "digest: found at roles/council.py:4, but it has no entry in tests/lifecycle_contract.py",
         "brief: found at roles/council.py:5, but it has no entry in tests/lifecycle_contract.py",
-        "outline: found at roles/council.py:6, but it has no entry in tests/lifecycle_contract.py"]
+        "outline: found at roles/council.py:6, but it has no entry in tests/lifecycle_contract.py",
+        "child: its entry says no backend module writes one, but roles/council.py:8 does"]
     assert unread_writers(planted) == {}
     # A writer the scan does not read is counted, and one it cannot read fails.
-    assert unread_writers({"roles/council.py": "q = \"REPLACE INTO runs (id, kind) VALUES (?, 'child')\"\n"}) == {
-        "roles/council.py": (1, 0)}
+    for unread in ("REPLACE INTO runs", "INSERT INTO main.runs", 'INSERT INTO \\"runs\\"'):
+        assert unread_writers({"roles/council.py": f"q = \"{unread} (id, kind) VALUES (?, 'child')\"\n"}) == {
+            "roles/council.py": (1, 0)}, unread
+    assert unread_writers({"roles/council.py": "q = 'INSERT INTO runs_archive (id) VALUES (?)'\n"
+                                               "r = 'INSERT INTO runs_tmp (id) VALUES (?)'\n"}) == {}  # other tables
     with pytest.raises(AssertionError, match="roles/council.py:1: cannot read the run it writes"):
         runs_written({"roles/council.py": "q = \"INSERT INTO runs (id, kind, workflow) VALUES (?, 'background')\"\n"})
     found = found_kinds(sources, registered[0])
