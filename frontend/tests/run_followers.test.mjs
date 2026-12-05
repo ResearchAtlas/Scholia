@@ -61,7 +61,7 @@ async function world({ mount, jsx }, strict, gets = {}) {
     const said = `${init.method ?? 'GET'} ${path}`;
     asked.push(said);
     if (said in gets) return Promise.resolve(response(200, structuredClone(gets[said])));
-    return new Promise((resolve) => held.push({ said, answer: (body) => resolve(response(200, body)) }));
+    return new Promise((resolve) => held.push({ said, answer: (body, status = 200) => resolve(response(status, body)) }));
   };
   globalThis.setTimeout = (fn) => { timers.set(++ids, fn); return ids; };
   globalThis.clearTimeout = (id) => { timers.delete(id); };
@@ -81,16 +81,16 @@ async function world({ mount, jsx }, strict, gets = {}) {
     draw: async (file, name, props = {}) => s.show(jsx((await load.component(file))[name], props)),
     gone: () => s.show(null), // the section or form is no longer drawn: its page left, Settings closed
     // answers the first request held that was asked as said
-    release: async (said, body) => {
+    release: async (said, body, status) => {
       const i = held.findIndex((r) => r.said === said);
       if (i < 0) throw new Error(`${said} is not asked: ${held.map((r) => r.said).join(', ')}`);
-      await act(() => held.splice(i, 1)[0].answer(body));
+      await act(() => held.splice(i, 1)[0].answer(body, status));
     },
     // the timers due run: a follow's next turn, and a poll's
     tick: () => act(() => { const due = [...timers.values()]; timers.clear(); due.forEach((fn) => fn()); }),
     says: (role) => elements().filter((e) => e.props.role === role).map((e) => e.text),
-    press: (label) => act(() => one(elements().filter((e) => e.type === 'ui:Button' && e.props.onClick && e.text.trim() === label), label)
-      .props.onClick({ preventDefault() {} })),
+    button: (label) => one(elements().filter((e) => e.type === 'ui:Button' && e.props.onClick && e.text.trim() === label), label),
+    press: (label) => act(() => s.button(label).props.onClick({ preventDefault() {} })),
     // the folder typed into the form whose text has heading, then the form sent
     send: async (heading, folder) => {
       const form = () => one(elements().filter((e) => e.type === 'form' && e.text.includes(heading)), heading);
@@ -184,6 +184,20 @@ const scenarios = {
     await s.gone();
     await s.tick();
     assert.deepEqual(s.asked.slice(since), [], 'asked once the section went during the run a pending rebuild waits for');
+  },
+  // A rebuild whose start is refused (its project gone: 404) while the section stays drawn: the press ends without
+  // throwing, nothing is followed, and the refusal is said beside Rebuild, as useAction says a failed request.
+  async aRefusedRebuildFollowsNothing(w, strict) {
+    const s = await indexWorld(w, strict);
+    const since = s.asked.length;
+    const pressed = s.button('Rebuild').props.onClick({ preventDefault() {} });
+    await s.settle();
+    await s.release(REBUILD, { code: 'not_found' }, 404);
+    await pressed; // throws nothing
+    await s.tick();
+    assert.ok(!s.asked.slice(since).some((said) => said.startsWith('GET /api/activity')), 'a refused rebuild followed a run');
+    assert.deepEqual(s.says('alert'), ['This item no longer exists.']);
+    assert.ok(!s.button('Rebuild').props.disabled && !s.says('status').some((text) => [REBUILT, STOPPED].includes(text)));
   },
   // A rebuild whose section went while its start was under way: once the start answers, nothing is asked.
   async aRebuildWhoseSectionWentBeforeItStartedAsksNothing(w, strict) {
