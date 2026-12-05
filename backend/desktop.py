@@ -40,36 +40,6 @@ ALREADY_OPEN = (
     "<body style='font:15px -apple-system,sans-serif;padding:24px'>"
     "<p>Scholia is already open.</p><p>Scholia 已经打开。</p>"
 )
-# What the app asks before quitting while work runs (slice-1 spec F11), in each interface language. A line's two
-# forms are for one and for several; no line says anything of a run's content, a project or a paper.
-QUIT_QUESTION = {
-    "en": {
-        "heading": "Quit Scholia?",
-        "turns": ("An answer being written will be cut off. You can continue it later.",
-                  "{count} answers being written will be cut off. You can continue them later."),
-        "again": ("A background run will stop and start again the next time Scholia opens.",
-                  "{count} background runs will stop and start again the next time Scholia opens."),
-        "archives": ("A backup or export being written will stop and will not be finished.",
-                     "{count} backups or exports being written will stop and will not be finished."),
-        "unfinished": ("A background run will stop and will not be finished.",
-                       "{count} background runs will stop and will not be finished."),
-        "quit": "Quit",
-        "cancel": "Cancel",
-    },
-    "zh-CN": {
-        "heading": "要退出 Scholia 吗？",
-        "turns": ("正在生成的回答会被中断，之后可以继续。",
-                  "{count} 个正在生成的回答会被中断，之后可以继续。"),
-        "again": ("一项后台任务会停止，下次打开 Scholia 时重新开始。",
-                  "{count} 项后台任务会停止，下次打开 Scholia 时重新开始。"),
-        "archives": ("正在写入的备份或导出会停止，不会完成。",
-                     "{count} 个正在写入的备份或导出会停止，不会完成。"),
-        "unfinished": ("一项后台任务会停止，不会完成。",
-                       "{count} 项后台任务会停止，不会完成。"),
-        "quit": "退出",
-        "cancel": "取消",
-    },
-}
 # Their passphrase is held in memory only: the next launch ends them interrupted (backups.register).
 ARCHIVES = ("full_backup", "project_export")
 
@@ -452,13 +422,16 @@ def quit_question(state, locale):
     None to quit without asking: nothing runs, or the harness cannot be read (the backend did not start or has
     stopped, or it is stopping or held by a restore: its registry is closed).
 
-    What runs is what the registry holds and has not asked to stop. Each turn, whether being admitted, answered or
-    waiting for an answer, is said as cut off with Continue. Each background run whose record says running is said as
-    the next launch takes it (tests/lifecycle_contract.py, `restart`), unless it waits for the researcher's answer
-    (it does nothing meanwhile, and asks again after a launch): an archive ends interrupted; a model call's run on its
-    last attempt with no finished step ends interrupted (spec 6.1, rule 4); every other starts again. The idle daily
-    backup, a restore and a model download are not runs the registry holds."""
-    from backend.i18n import resolve_language
+    What runs is what the registry holds and has not asked to stop. Each turn whose response has started (its task,
+    started once its run was recorded at admission), answering or waiting for an answer to its question, is said as
+    cut off with Continue. A claim still in admission is not: at a shutdown it writes nothing and its message is
+    refused, and it may yet start while the question is up, so no line would be true of it; nor is a stale claim,
+    whose response never started. Each background run whose record says running is said as the next launch takes it
+    (tests/lifecycle_contract.py, `restart`), unless it waits for the researcher's answer (it does nothing meanwhile,
+    and asks again after a launch): an archive ends interrupted; a model call's run on its last attempt with no
+    finished step ends interrupted (spec 6.1, rule 4); every other starts again. The idle daily backup, a restore and
+    a model download are not runs the registry holds."""
+    from backend import i18n
     from backend.runs import BACKGROUND_ATTEMPTS
     from backend.settings import load_settings
 
@@ -476,14 +449,16 @@ def quit_question(state, locale):
     archives = sum(workflow in ARCHIVES for workflow, _, _ in rows)
     unfinished = sum(workflow not in harness.workflows and attempts >= BACKGROUND_ATTEMPTS and not stepped
                      for workflow, attempts, stepped in rows)
-    counts = {"turns": sum(active.kind == "turn" and active.run_id not in registry.finished for active in held),
+    counts = {"turns": sum(active.kind == "turn" and active.task is not None and active.run_id not in registry.finished
+                           for active in held),
               "again": len(rows) - archives - unfinished, "archives": archives, "unfinished": unfinished}
     if not any(counts.values()):
         return None
-    texts = QUIT_QUESTION[resolve_language(load_settings(harness.data_dir).values["ui"]["language"], locale)]
-    lines = [texts[key][0] if count == 1 else texts[key][1].format(count=count)
+    language = i18n.resolve_language(load_settings(harness.data_dir).values["ui"]["language"], locale)
+    lines = [i18n.render(f"quit.{key}.{'one' if count == 1 else 'other'}", language, count=count)
              for key, count in counts.items() if count]
-    return "\n".join([texts["heading"], *lines]), texts["quit"], texts["cancel"]
+    return ("\n".join([i18n.render("quit.heading", language), *lines]), i18n.render("quit.confirm", language),
+            i18n.render("quit.cancel", language))
 
 
 def closing_handler(window, question, ask):
@@ -492,23 +467,24 @@ def closing_handler(window, question, ask):
     applicationShouldTerminate_, through BrowserView.should_close), and keeps the app open when it returns False.
     question() is what to ask (quit_question) or None; ask(message, quit, cancel) shows it and says whether to quit.
     Accepted, the window is closed (destroy) and the quit refused, so it ends as a closed window does, through _stop:
-    a quit let through ends the process inside AppKit, where _stop never runs. Only one prompt is ever up, and a
-    question or dialog that fails lets the close go on as before."""
+    a quit let through ends the process inside AppKit, where _stop never runs. Only one prompt is ever up (the lock is
+    held only while one is), and a question or dialog that fails lets the close go on as before."""
     asking = threading.Lock()
 
     def closing():
-        if not asking.acquire(blocking=False):  # a prompt is up, or the window is closing already
+        if not asking.acquire(blocking=False):  # a prompt is up: this request is refused, never a second prompt
             return False
         try:
             asked = question()
-            if asked is not None and not ask(*asked):
-                asking.release()  # declined: nothing was stopped, and the next close asks again
-                return False
+            if asked is None:
+                return True
+            if not ask(*asked):
+                return False  # declined: nothing was stopped
         except Exception as error:
             log.warning("quitting without asking about running work (%s)", type(error).__name__)
             return True
-        if asked is None:
-            return True
+        finally:
+            asking.release()
         window.destroy()
         return False
 
@@ -518,6 +494,7 @@ def closing_handler(window, question, ask):
 def _ask(message, quit, cancel):
     """The dialog pywebview's own close confirmation shows, on this, the main thread (BrowserView.should_close):
     Window.create_confirmation_dialog would wait for this thread to show it, and never return."""
+    # macOS only, as the app is: elsewhere this import fails, and the app closes without asking (one log line)
     from webview.platforms.cocoa import BrowserView
 
     return BrowserView.display_confirmation_dialog(quit, cancel, message)

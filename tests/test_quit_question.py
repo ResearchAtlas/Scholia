@@ -8,29 +8,57 @@ a closed window always had. The real window and its dialog are not driven here.
 """
 
 import asyncio
+import json
 import logging
 import os
+import subprocess
 import sys
 import threading
+import time
 import types
+from pathlib import Path
 
 import httpx
 import pytest
 
 from backend import desktop, i18n
 from backend.db import Database, new_id
-from backend.runs import BACKGROUND_ATTEMPTS
+from backend.runs import BACKGROUND_ATTEMPTS, STALE_CLAIM_SECONDS
 from backend.settings import load_settings
 from lifecycle_contract import CONTRACT
-from network_guard import register_server
+from network_guard import allow_subprocess, register_server
 from scholia_app import KEY, FakeKeyring, MockProvider, background_idle, started, streamed
 
-EN = {  # each line for one
-    "turns": "An answer being written will be cut off. You can continue it later.",
-    "again": "A background run will stop and start again the next time Scholia opens.",
-    "archives": "A backup or export being written will stop and will not be finished.",
-    "unfinished": "A background run will stop and will not be finished.",
+# Every string of the question, as the owner reviewed it: a change to one is a deliberate change here too.
+TEXTS = {
+    "en": {
+        "quit.heading": "Quit Scholia?",
+        "quit.turns.one": "An answer being written will be cut off. You can continue it later.",
+        "quit.turns.other": "{count} answers being written will be cut off. You can continue them later.",
+        "quit.again.one": "A background run will stop and start again the next time Scholia opens.",
+        "quit.again.other": "{count} background runs will stop and start again the next time Scholia opens.",
+        "quit.archives.one": "A backup or export being written will stop and will not be finished.",
+        "quit.archives.other": "{count} backups or exports being written will stop and will not be finished.",
+        "quit.unfinished.one": "A background run will stop and will not be finished.",
+        "quit.unfinished.other": "{count} background runs will stop and will not be finished.",
+        "quit.confirm": "Quit",
+        "quit.cancel": "Cancel",
+    },
+    "zh-CN": {
+        "quit.heading": "要退出 Scholia 吗？",
+        "quit.turns.one": "正在生成的回答会被中断，之后可以继续。",
+        "quit.turns.other": "{count} 个正在生成的回答会被中断，之后可以继续。",
+        "quit.again.one": "一项后台任务会停止，下次打开 Scholia 时重新开始。",
+        "quit.again.other": "{count} 项后台任务会停止，下次打开 Scholia 时重新开始。",
+        "quit.archives.one": "正在写入的备份或导出会停止，不会完成。",
+        "quit.archives.other": "{count} 个正在写入的备份或导出会停止，不会完成。",
+        "quit.unfinished.one": "一项后台任务会停止，不会完成。",
+        "quit.unfinished.other": "{count} 项后台任务会停止，不会完成。",
+        "quit.confirm": "退出",
+        "quit.cancel": "取消",
+    },
 }
+EN = {key.split(".")[1]: TEXTS["en"][key] for key in TEXTS["en"] if key.endswith(".one")}  # each line for one
 # How the next launch takes each kind of background run (tests/lifecycle_contract.py, `restart`), as the question
 # says it.
 SAID = {"interrupted": "archives", "rules": "again", "inputs": "again", "fresh": "again"}
@@ -54,6 +82,20 @@ async def _hold(harness, workflow, *, attempts=0, stepped=False, waiting=None, s
     return harness.registry.add_background(run_id)
 
 
+def _answering(registry, conversation):
+    """A turn held as one whose response has started: claimed, and its task at work."""
+    claim = registry.claim_turn(conversation)
+    claim.task = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+    return claim
+
+
+def _let_go(registry, held):
+    for active in held:
+        registry.release(active)
+        if active.task is not None:
+            active.task.cancel()
+
+
 def _asked(state, locale="en-US"):
     return asyncio.to_thread(desktop.quit_question, state, locale)  # off the loop, as the window's main thread is
 
@@ -69,24 +111,27 @@ async def test_nothing_is_asked_when_no_work_runs(tmp_path):
         state, harness = client.state, client.state["harness"]
         registry = harness.registry
         assert await _asked(state) is None
-        stopped = registry.claim_turn("stopped")
+        stopped = _answering(registry, "stopped")
         stopped.cancel_requested.set()  # Stop was pressed: it is ending already
-        finished = registry.claim_turn("finished")
+        finished = _answering(registry, "finished")
         registry.finished.add(finished.run_id)  # its final record committed, its release still to come
-        held = [stopped, finished,
+        # In admission: no run written yet; a shutdown now refuses its message and writes nothing
+        admitting = registry.claim_turn("admitting")
+        stale = registry.claim_turn("stale")  # admitted, but its response was dropped before it started
+        stale.admitted = time.monotonic() - STALE_CLAIM_SECONDS - 1
+        held = [stopped, finished, admitting, stale,
                 await _hold(harness, "model_offer", waiting="ask"),  # waits for the researcher, and asks again later
                 await _hold(harness, "extract", status="succeeded"),  # its final record committed, its release to come
                 await _hold(harness, "title", recorded=False)]  # held for a record not committed (record_background)
         archive = await _hold(harness, "full_backup")
         archive.cancel_requested.set()
         assert await _asked(state) is None
-        live = registry.claim_turn("live")
+        live = _answering(registry, "live")
         assert await _asked(state) == _english(EN["turns"])
         registry.closed = True  # stopping, or a restore holds the harness: the app closes as before
         assert await _asked(state) is None
         registry.closed = False
-        for active in [*held, archive, live]:
-            registry.release(active)
+        _let_go(registry, [*held, archive, live])
         assert await _asked(state) is None
     assert desktop.quit_question({}, "en-US") is None  # the backend never started, or has stopped
 
@@ -118,36 +163,44 @@ async def test_the_question_counts_each_kind_in_the_interface_language(tmp_path)
     async with started(data) as client:
         await background_idle(client)
         state, harness = client.state, client.state["harness"]
-        held = [harness.registry.claim_turn("one"), harness.registry.claim_turn("two"),
-                await _hold(harness, "extract"), await _hold(harness, "full_backup"),
-                await _hold(harness, "project_export"), await _hold(harness, "title", attempts=BACKGROUND_ATTEMPTS)]
-        english = ("Quit Scholia?\n2 answers being written will be cut off. You can continue them later.\n"
-                   f"{EN['again']}\n2 backups or exports being written will stop and will not be finished.\n"
-                   f"{EN['unfinished']}", "Quit", "Cancel")
-        chinese = ("要退出 Scholia 吗？\n2 个正在生成的回答会被中断，之后可以继续。\n"
-                   "一项后台任务会停止，下次打开 Scholia 时重新开始。\n"
-                   "2 个正在写入的备份或导出会停止，不会完成。\n一项后台任务会停止，不会完成。", "退出", "取消")
-        assert await _asked(state, "en-US") == english  # [ui] language "system" follows the system's language
-        assert await _asked(state, "zh-Hans-CN") == chinese
+        registry = harness.registry
+        # Every form: two turns, one run again, two archives, one not finished; then the other way round.
+        held = [_answering(registry, "one"), _answering(registry, "two"), await _hold(harness, "extract"),
+                await _hold(harness, "full_backup"), await _hold(harness, "project_export"),
+                await _hold(harness, "title", attempts=BACKGROUND_ATTEMPTS)]
+        first = {"en": ("Quit Scholia?\n2 answers being written will be cut off. You can continue them later.\n"
+                        "A background run will stop and start again the next time Scholia opens.\n"
+                        "2 backups or exports being written will stop and will not be finished.\n"
+                        "A background run will stop and will not be finished.", "Quit", "Cancel"),
+                 "zh-CN": ("要退出 Scholia 吗？\n2 个正在生成的回答会被中断，之后可以继续。\n"
+                           "一项后台任务会停止，下次打开 Scholia 时重新开始。\n"
+                           "2 个正在写入的备份或导出会停止，不会完成。\n一项后台任务会停止，不会完成。", "退出", "取消")}
+        assert await _asked(state, "en-US") == first["en"]  # [ui] language "system" follows the system's language
+        assert await _asked(state, "zh-Hans-CN") == first["zh-CN"]
         load_settings(data).save({"ui.language": "en"})
-        assert await _asked(state, "zh-Hans-CN") == english
+        assert await _asked(state, "zh-Hans-CN") == first["en"]
         load_settings(data).save({"ui.language": "zh-CN"})
-        assert await _asked(state, "en-US") == chinese
-        for active in held:
-            harness.registry.release(active)
+        assert await _asked(state, "en-US") == first["zh-CN"]
+        _let_go(registry, held)
+        held = [_answering(registry, "three"), await _hold(harness, "lookup"), await _hold(harness, "index"),
+                await _hold(harness, "project_export"), await _hold(harness, "memory", attempts=BACKGROUND_ATTEMPTS),
+                await _hold(harness, "citation_check", attempts=BACKGROUND_ATTEMPTS)]
+        second = {"en": ("Quit Scholia?\nAn answer being written will be cut off. You can continue it later.\n"
+                         "2 background runs will stop and start again the next time Scholia opens.\n"
+                         "A backup or export being written will stop and will not be finished.\n"
+                         "2 background runs will stop and will not be finished.", "Quit", "Cancel"),
+                  "zh-CN": ("要退出 Scholia 吗？\n正在生成的回答会被中断，之后可以继续。\n"
+                            "2 项后台任务会停止，下次打开 Scholia 时重新开始。\n"
+                            "正在写入的备份或导出会停止，不会完成。\n2 项后台任务会停止，不会完成。", "退出", "取消")}
+        assert await _asked(state) == second["zh-CN"]
+        load_settings(data).save({"ui.language": "en"})
+        assert await _asked(state) == second["en"]
+        _let_go(registry, held)
 
 
-def test_both_languages_have_every_line_with_its_count_in_the_same_place():
-    english, chinese = desktop.QUIT_QUESTION["en"], desktop.QUIT_QUESTION["zh-CN"]
-    assert set(desktop.QUIT_QUESTION) == set(i18n.LANGUAGES) and english.keys() == chinese.keys()
-    for key, text in english.items():
-        assert type(chinese[key]) is type(text), key
-        for forms in (text, chinese[key]):
-            if isinstance(forms, tuple):  # for one, without a count, and for several, with it
-                one, several = forms
-                assert "{" not in one and several.replace("{count}", "", 1).count("{") == 0 < several.count("{count}")
-            else:
-                assert "{" not in forms
+def test_every_string_of_the_question_is_the_one_reviewed():
+    for language, texts in TEXTS.items():
+        assert {key: text for key, text in i18n.TEMPLATES[language].items() if key.startswith("quit.")} == texts
 
 
 QUESTION = _english(EN["turns"])
@@ -167,15 +220,15 @@ def test_with_nothing_running_the_close_goes_on_without_a_prompt():
     window, shown = Window(), []
     closing = desktop.closing_handler(window, lambda: None, lambda *asked: shown.append(asked))
     assert closing() is True  # the window closes, or a quit from the menu goes on, as before
+    assert closing() is True  # and if no close followed, the next one is let through too
     assert shown == [] and window.destroyed == 0
 
 
-def test_an_accepted_quit_closes_the_window_and_asks_nothing_more():
+def test_an_accepted_quit_closes_the_window():
     window, shown = Window(), []
     closing = desktop.closing_handler(window, lambda: QUESTION, lambda *asked: shown.append(asked) or True)
     assert closing() is False and window.destroyed == 1  # ended through the window, whichever way the quit came
     assert shown == [QUESTION]
-    assert closing() is False and shown == [QUESTION] and window.destroyed == 1  # another quit meanwhile asks nothing
 
 
 def test_a_declined_quit_keeps_the_app_open_and_the_next_quit_asks_again():
@@ -195,9 +248,49 @@ def test_a_question_or_dialog_that_fails_lets_the_close_go_on_with_one_line_and_
                                       fail if failing == "dialog" else lambda *_: False)
     with caplog.at_level(logging.DEBUG):
         assert closing() is True and window.destroyed == 0
-    [record] = caplog.records
+        [record] = caplog.records
+        assert closing() is True  # and if no close followed, the next one is let through too
     assert record.name == "backend.desktop" and record.exc_info is None
     assert "\n" not in record.getMessage() and "paper" not in record.getMessage()
+
+
+LIBRARY = """
+import inspect, json
+from webview.platforms.cocoa import BrowserView
+from backend import desktop
+
+shape = [type(inspect.getattr_static(BrowserView, "display_confirmation_dialog")).__name__,
+         list(inspect.signature(BrowserView.display_confirmation_dialog).parameters)]
+calls = []
+BrowserView.display_confirmation_dialog = staticmethod(lambda *args: calls.append(args) or len(calls) == 1)
+answers = [desktop._ask("the message", "Quit", "Cancel") for _ in range(2)]
+print(json.dumps({"shape": shape, "calls": calls, "answers": answers}))
+"""
+
+
+@pytest.fixture(scope="module")
+def library():
+    """What the installed pywebview gives _ask, read in a child process: importing its macOS module makes a process an
+    app with a Dock icon, which the test process should not become."""
+    if sys.platform != "darwin":
+        pytest.skip("the app's window is macOS only")
+    with allow_subprocess(sys.executable):
+        done = subprocess.run([sys.executable, "-c", LIBRARY], cwd=Path(__file__).resolve().parents[1],
+                              capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout.splitlines()[-1])
+
+
+def test_ask_shows_the_librarys_dialog_with_quit_first_and_gives_back_its_answer(library):
+    # The library's real method, replaced by a recorder: it takes (first_button, second_button, message), and the
+    # first, Quit, is the dialog's default button.
+    assert library["calls"] == [["Quit", "Cancel", "the message"]] * 2
+    assert library["answers"] == [True, False]
+
+
+def test_the_installed_library_still_has_the_dialog_ask_calls(library):
+    # An upgrade that renames or reshapes it fails here, rather than every quit closing without asking.
+    assert library["shape"] == ["staticmethod", ["first_button", "second_button", "message"]]
 
 
 def test_a_second_request_while_the_prompt_is_up_opens_no_second_prompt():
