@@ -14,11 +14,12 @@ doubles only, behind the tests' network block, to POINT (the kill points of test
   attempts, its last event, its reservations and the last audit row then;
 - never: the hold point, where it says so and stays until it is killed (the timeout's proof).
 There it writes PATH/point.json (written beside it and renamed, so it is read whole) with the run's id, what it had
-committed at the hold point, its step's reservation, the driver's state the parent's launch needs, the papers that had a
-source key (a lookup's resolved record, or a Zotero item's key from its import) with their details and times, the last
-audit row, the index's rows (a kind a launch replaces with a fresh run), the question it was held at (a driver of a
-question), the pids of the reading children that held (a driver of readings), the name and inode of each file in an
-archive's folder, and every Internet socket made, connection, sending or name lookup in the child's own Python process
+committed at the hold point, its step's reservation (its id, and its row whole), the driver's state the parent's launch
+needs, the papers that had a source key (a lookup's resolved record, or a Zotero item's key from its import) with their
+details and times, the last audit row, the index's rows (a kind a launch replaces with a fresh run), the question it
+was held at (a driver of a question), the pids of the reading children that held (a driver of readings), the name and
+inode of each file in an archive's folder, and every Internet socket made, connection, sending or name lookup in the
+child's own Python process
 (an audit hook added before the block's own, so a refused one is listed too; the event loop's own UNIX sockets are not
 counted; of the processes it starts, a reading's child has a guard of its own, and the stand-in helper is a script that
 opens no socket); then it sends itself SIGKILL, so nothing of the app's shutdown runs, no finally, atexit or context
@@ -96,8 +97,11 @@ async def main():
         papers = await rows(client, "SELECT id, title, source_key, csl, retraction, resolved_at, updated_at,"
                                     " retraction_checked_at FROM materials WHERE source_key IS NOT NULL ORDER BY id")
         [(audit,)] = await rows(client, "SELECT coalesce(max(seq), 0) FROM audit_log")
+        reserved = await asyncio.to_thread(client.state["db"].read, lambda conn: [
+            dict(zip([column[0] for column in cursor.description], row))
+            for cursor in [conn.execute("SELECT * FROM budget_reservations WHERE id = ?", (held,))] for row in cursor])
         marker = {"run_id": run_id, "held": held, "committed": await driver.effect(client, run_id),
-                  "driver": kept(driver), "papers": papers, "audit": audit,
+                  "driver": kept(driver), "papers": papers, "audit": audit, "reserved": reserved[0] if held else None,
                   "readers": sorted(driver.reads.held()) if hasattr(driver, "reads") else [],
                   "files": sorted([path.name, path.stat().st_ino] for path in driver.destination.iterdir())
                   if hasattr(driver, "destination") else []}

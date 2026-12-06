@@ -41,12 +41,14 @@ watch on the writer included), and what the launch does with the run is checked 
   asked before the kill, its requests the work left (but a lookup killed once its first identifier has committed,
   which asks for that one again: its entry's L6 difference), and a paper that had a source key at the kill as it was in
   its details, its times written again, later, only by that declared repeat;
-- fresh (the index): the run left ends interrupted, its project's rows are by passage those at the kill, and one fresh
-  run embeds the passages it left, each once, each marked embedded with one vector on its row that names it.
+- fresh (the index): the run left ends interrupted, its project's rows are by passage and paper those at the kill,
+  and one fresh run embeds the passages it left, each once, each marked embedded with one vector on its row that names
+  it.
 In each, once the launch's background work is idle, no reservation is open or outside a run, every run's settled cost
-is its own settled reservations', the run's step settled once, nothing is applied twice (a paper, a version, a reading,
-a memory record), and no run is recorded running and held by nothing (the watch after each commit, and once more at the
-end).
+is its own settled reservations', the reservation of the step held at the kill is the row the child recorded but for
+what settling it writes (and, its call out at the kill, settled at the estimate recorded), nothing is applied twice (a
+paper, a version, a reading, a memory record), and no run is recorded running and held by nothing (the watch, after
+each commit from the return of the launch's kick until its registry closes, and once more at the end).
 test_killed_once_its_stop_is_answered: a kind whose Stop is recorded, killed once a Stop on its held run has been
 answered without an error (its final writes failing, so its own end had not committed): the launch ends it cancelled,
 researcher, with no call, nothing sent and nothing applied but what had committed before the Stop, its call out recorded
@@ -265,12 +267,36 @@ async def twice(client):
                               " GROUP BY 2, 3 HAVING count(*) > 1")
 
 
-async def nothing_left(client, run_id):
+async def whole(client, sql, *args):
+    """The rows sql selects, each a dict by column."""
+    def read(conn):
+        cursor = conn.execute(sql, args)
+        return [dict(zip([column[0] for column in cursor.description], row)) for row in cursor]
+    return await asyncio.to_thread(client.state["db"].read, read)
+
+
+SETTLING = ("status", "settled_usd", "basis", "settled_at")  # what settling a reservation writes in its row
+
+
+async def nothing_left(client, marker, out):
     """Items 11 and 12, the launch's background work idle: no reservation open, the run's settled cost its
-    reservations', nothing applied twice, and no run recorded running and held by nothing."""
+    reservations', the reservation of the step held at the kill the row the child recorded but for what settling
+    writes (out, its call out at the kill: settled at the estimate the child recorded), nothing applied twice, and no
+    run recorded running and held by nothing."""
+    run_id, held = marker["run_id"], marker["held"]
     await background_idle(client)
     assert await rows(client, "SELECT id, run_id FROM budget_reservations WHERE status = 'open'") == []
     await costs(client, run_id)
+    if held:
+        before = marker["reserved"]
+        [after] = await whole(client, "SELECT * FROM budget_reservations WHERE id = ?", held)
+        assert {k: v for k, v in after.items() if k not in SETTLING} == {
+            k: v for k, v in before.items() if k not in SETTLING}
+        if out:
+            assert (after["status"], after["basis"], after["settled_usd"]) == ("settled", "estimated",
+                                                                                before["estimate_usd"])
+    # Deletion keeps a project's spending with its run cleared, so a correct record after a deleted conversation or run
+    # would fail this; no kill case deletes one.
     assert await rows(client, "SELECT id FROM budget_reservations WHERE run_id IS NULL OR run_id NOT IN"
                               " (SELECT id FROM runs)") == []  # no charge of a project that is no run's
     assert await rows(client, "SELECT id FROM runs r WHERE round(coalesce(settled_cost_usd, 0), 9) != round(coalesce(("
@@ -413,10 +439,10 @@ async def inputs(driver, client, watch, name, point, marker):
 
 async def fresh(driver, client, watch, name, point, marker):
     """Item 10: the index run left ends interrupted, as its run_finished event says; its project's rows are then, by
-    passage, those the child saw at the kill; one fresh run sends the texts of the passages the left run had not
-    embedded, each once (by their digests, as a multiset: two passages of the same text are two), in requests none of
-    them empty; and every passage, the one embedded before the kill too, is marked embedded, exactly, with one vector
-    on its row that names it (not the project the vector is filed under: the module's limits)."""
+    passage and paper, those the child saw at the kill; one fresh run sends the texts of the passages the left run had
+    not embedded, each once (by their digests, as a multiset: two passages of the same text are two), in requests none
+    of them empty; and every passage, the one embedded before the kill too, is marked embedded, exactly, with one
+    vector on its row that names it (not the project the vector is filed under: the module's limits)."""
     run_id = marker["run_id"]
     await background_idle(client)
     [first, *after] = await rows(client, "SELECT id, status FROM runs WHERE workflow = 'index' AND project_id = ?"
@@ -427,16 +453,16 @@ async def fresh(driver, client, watch, name, point, marker):
     assert plain(await driver.effect(client, run_id)) == plain(driver.applied)
     stored = await asyncio.to_thread(client.state["index"]._read, lambda conn: conn.execute(
         "SELECT passage_id, embedded, digest, (SELECT group_concat(v.passage_id) FROM vec_passages v"
-        " WHERE v.rowid = r.id) FROM index_rows r WHERE project_id = ? AND kind != 'reference' ORDER BY id",
-        (driver.project,)).fetchall())
-    assert [(passage, embedded, vector) for passage, embedded, _, vector in stored] == [
+        " WHERE v.rowid = r.id), material_id FROM index_rows r WHERE project_id = ? AND kind != 'reference'"
+        " ORDER BY id", (driver.project,)).fetchall())
+    assert [(passage, embedded, vector) for passage, embedded, _, vector, _ in stored] == [
         (passage, 1, passage) for passage, *_ in stored]
-    assert sorted(passage for passage, *_ in stored) == sorted(  # the kill's rows: none gone, none new
-        passage for passage, _, kind, _ in marker["rows"] if kind != "reference")
+    assert sorted((passage, paper) for passage, *_, paper in stored) == sorted(  # the kill's, none gone or new
+        (passage, paper) for passage, paper, kind, _ in marker["rows"] if kind != "reference")
     left = {passage for passage, _, kind, embedded in marker["rows"] if kind != "reference" and embedded == 0}
     assert driver.remote.indexing and all(driver.remote.indexing)
     assert Counter(digest(text) for texts in driver.remote.indexing for text in texts) == Counter(
-        mark for passage, _, mark, _ in stored if passage in left)
+        mark for passage, _, mark, *_ in stored if passage in left)
     await through(client, watch, name, after[0][0])
 
 
@@ -514,7 +540,7 @@ async def test_killed(name, point, tmp_path, monkeypatch):
         monkeypatch.setattr(lifecycle_drivers, "started", answered)
     async with launched(driver, tmp_path, watches, again=True) as (client, watch):
         await RESTARTS[entry.restart](driver, client, watch, name, point, marker)
-        await nothing_left(client, marker["run_id"])
+        await nothing_left(client, marker, point != "recorded")
     held_or_finished(watches)
     left(marker, driver, tmp_path)
 
@@ -558,7 +584,7 @@ async def test_killed_once_its_stop_is_answered(name, tmp_path):
         assert await rows(client, "SELECT event, data FROM audit_log WHERE seq > ? AND (event != 'outbound' OR"
                                   " json_extract(data, '$.kind') != 'local_helper')", at_kill["audit"]) == []
         await through(client, watch, name, run_id)
-        await nothing_left(client, run_id)
+        await nothing_left(client, marker, True)
     held_or_finished(watches)
     left(marker, driver, tmp_path)
 
