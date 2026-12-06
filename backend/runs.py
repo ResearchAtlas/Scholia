@@ -90,6 +90,11 @@ CANCEL_WAIT_SECONDS = 10  # how long a cancel request waits to report how the ru
 # index run's project gets a fresh run, an archive ends interrupted), so their Stop stays in memory, as before. Every
 # other workflow's is recorded, a new one's too (tests/test_lifecycle_census.py pins this to the contract).
 STOP_NOT_RECORDED = ("index", "full_backup", "project_export")
+# The run a Stop is recorded on (Harness.cancel): a background run still running whose record stops it for nothing yet, of
+# a kind a launch would start again. A row this does not match never comes to: no writer sets a run running again, takes
+# the reason off a running run, or changes its kind or workflow.
+_STOPPABLE = ("id = ? AND kind = 'background' AND status = 'running' AND cancel_reason IS NULL"
+              f" AND workflow NOT IN ({', '.join('?' * len(STOP_NOT_RECORDED))})")
 SYSTEM_RULES = (
     "You are Scholia, a research assistant working inside the researcher's own project. "
     "Answer in the language of the researcher's message unless they ask otherwise. "
@@ -697,13 +702,13 @@ class Harness:
         their write records it and until they start it), whether that task has started since or
         not: the task ends it as it starts (M3 G1f). The recorded Stop (ticket 74): after asking in
         memory, a Cancel writes the researcher's reason into the record of a background run still
-        running with none, of a kind a launch would start again (not STOP_NOT_RECORDED), then asks
-        whoever holds the run now (one a kick, start_again or a resume took during that write; one
-        taken after reads the Stop as it starts, _background), and only then waits and replies; if
-        that write fails the reply is an error, never cancelling. A run held by nothing is asked
-        nothing more: the reply is how it reads, interrupted, and its next start ends it. A turn's
-        Stop is written with its final record only. Repeating it is safe; a finished run is left as
-        it is. S1-33 (PR 52 cycle 5,
+        running with none, of a kind a launch would start again (not STOP_NOT_RECORDED; read first,
+        so any other run takes no write), then asks whoever holds the run now (one a kick,
+        start_again or a resume took meanwhile; one taken after reads the Stop as it starts,
+        _background), and only then waits and replies; if that write fails the reply is an error,
+        never cancelling. A run held by nothing is asked nothing more: the reply is how it reads,
+        interrupted, and its next start ends it. A turn's Stop is written with its final record
+        only. Repeating it is safe; a finished run is left as it is. S1-33 (PR 52 cycle 5,
         B1): the run is marked stopped before any await, one that had ended too
         (a Stop from another window after its answer committed), so no waiting message starts on its own after it
         meanwhile; the mark goes again for no such run."""
@@ -716,24 +721,26 @@ class Harness:
         if active is not None and active.closing is not None:  # its response never started: recorded now
             # Shielded: a request cancelled while it waits never cancels the write, its finished mark or its release.
             return await asyncio.shield(active.closing)
-        if active is None or active.kind == "background":
-            # The Stop in the record, so no later start runs the work (_background) and its final record applies nothing
-            # (_finish_background, _finish_local): only a run still running that nothing has stopped in its record.
+        # The Stop in the record, so no later start runs the work (_background) and its final record applies nothing
+        # (_finish_background, _finish_local): read first, so a run it is not for (a turn, one ended, one no launch
+        # starts again) takes no write; then written, the write deciding, as the run may have ended or been revoked since.
+        stoppable, dropped = await _through(self._read(lambda conn: conn.execute(
+            f"SELECT 1 FROM runs WHERE {_STOPPABLE}", (run_id, *STOP_NOT_RECORDED)).fetchone()))
+        if stoppable:
             try:
-                _, dropped = await self._write_through(lambda conn: conn.execute(
-                    "UPDATE runs SET cancel_reason = 'researcher' WHERE id = ? AND kind = 'background'"
-                    " AND status = 'running' AND cancel_reason IS NULL"
-                    f" AND workflow NOT IN ({', '.join('?' * len(STOP_NOT_RECORDED))})", (run_id, *STOP_NOT_RECORDED)))
+                _, cancelled = await self._write_through(lambda conn: conn.execute(
+                    f"UPDATE runs SET cancel_reason = 'researcher' WHERE {_STOPPABLE}", (run_id, *STOP_NOT_RECORDED)))
+                dropped = dropped or cancelled
             except Exception as error:  # never answered cancelling: asked in memory only, nothing holds it past a restart
                 log.warning("a Stop could not be recorded (%s)", type(error).__name__)
                 raise AdmissionError(500, "stop_not_recorded", "The Stop could not be recorded") from None
-            finally:  # a holder taken during the write (a kick, start_again, a resume) may have read the record before
-                held = self.registry.runs.get(run_id)  # it: asked too; one taken after reads the Stop as it starts
+            finally:  # a holder taken meanwhile (a kick, start_again, a resume) may have read the record before the Stop:
+                held = self.registry.runs.get(run_id)  # asked too; one taken after reads the Stop as it starts
                 if held is not None and held is not active:
                     active, stopping = held, held.task is None
                     self._request_cancel(held, reason)
-            if dropped:
-                raise asyncio.CancelledError()
+        if dropped:
+            raise asyncio.CancelledError()
         if active is not None:
             if active.task is not None:
                 await asyncio.wait({active.task}, timeout=CANCEL_WAIT_SECONDS)

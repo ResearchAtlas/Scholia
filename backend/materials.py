@@ -566,7 +566,8 @@ async def read_outdated(harness):
             if conn.execute("SELECT 1 FROM runs r JOIN material_versions w ON w.id = json_extract(r.inputs, '$.version_id')"
                             " LEFT JOIN content_files d ON d.sha256 = w.file_sha256 WHERE r.workflow = 'extract'"
                             " AND w.file_sha256 = ? AND coalesce(w.media_type, d.media_type) = ?"
-                            " AND (r.status = 'running' OR json_extract(r.inputs, '$.outdated') = ?)",
+                            " AND (r.status = 'running' AND r.cancel_reason IS NULL"  # one stopped is no reading under way
+                            " OR json_extract(r.inputs, '$.outdated') = ?)",
                             (sha256, kind, mark)).fetchone() is None:
                 found.append((version, material, project, mark))
         return found

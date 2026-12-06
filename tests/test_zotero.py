@@ -275,6 +275,25 @@ async def test_a_deleted_zotero_paper_leaves_its_item_key_and_doi_in_no_run_and_
         assert not {"items", "done"} & set(json.loads(inputs))  # an ended import keeps no item key, of any paper
 
 
+async def test_an_item_imported_again_once_its_merge_was_stopped_gets_a_merge_that_asks(tmp_path):
+    """The recorded Stop (ticket 74): a Zotero item's merge stopped while nothing holds it (the app closed at its
+    question, then admits again, its kick still to come) reads running in its record with the researcher's reason
+    until its next start ends it. It is no question still waiting: the item imported again gets a merge that asks."""
+    async with started(tmp_path / "data", provider(library(tmp_path, pdfs=False))) as client:
+        harness = client.state["harness"]
+        project = await project_of(client)
+        await imported_references(client, project, ris(("Synthetic Wages in Small Towns", f"DO  - {DOI}\n")))
+        await imported(client, project, KEYS[:1])
+        [ask] = await merge_asks(client, project)
+        assert await harness.shutdown() == 0  # its question let go, the run still running for its next start
+        harness.registry.closed = False  # admitting again, as a resume does, before its kick
+        assert (await client.post(f"/api/runs/{ask['run_id']}/cancel")).json() == {"run_id": ask["run_id"],
+                                                                                    "status": "interrupted"}
+        await imported(client, project, KEYS[:1])
+        [again] = await merge_asks(client, project)
+        assert again["run_id"] != ask["run_id"]
+
+
 @pytest.mark.parametrize("option", ["merge", "already"])
 async def test_a_deleted_paper_another_zotero_item_matched_leaves_that_items_key_in_no_run(tmp_path, option):
     """M2 audit, area 1: a Zotero item merged into a reference file's paper, or reported already there by its PDF,

@@ -38,7 +38,8 @@ declaration (calls None, its entry sending nothing), and is not counted (`sent`)
   the Stop in memory only, as before, and the launch ends it interrupted (L2, L6).
   test_a_stop_in_its_record_that_it_has_not_heard_leaves_its_final_write_no_effect: a kind whose final write applies its
   effect, its final write finding a Stop in its record the run never heard, applies nothing (L2).
-  test_a_stop_on_a_turn_writes_nothing_while_it_runs: a turn's Stop is written with its final record only.
+  test_a_stop_on_a_turn_writes_nothing_while_it_runs: a turn's Stop is written with its final record only, and
+  test_a_stop_on_a_kind_no_launch_starts_again_takes_no_write: a Stop on such a kind writes nothing either.
   test_a_stop_and_a_tightening_on_a_run_nothing_holds_in_either_order: revoked wins where a tightening revokes the kind,
   the researcher's reason where it does not (L2, L4);
 - test_delete_owner: each declared owner, and each record in its scope, deleted through the API while it is held: no
@@ -576,31 +577,44 @@ async def test_stop_then_the_process_ends(name, tmp_path):
 
 async def test_a_stop_on_a_turn_writes_nothing_while_it_runs(tmp_path, monkeypatch):
     """A turn's Stop is written with its final record, as before, never while it runs: Stop on a turn at its answer's
-    call, its final write held on the writer, is answered (cancelling, past a shortened wait) with no write of its own,
-    which would wait behind that one, and its record still running with no reason; then it ends cancelled, researcher."""
+    call while a long write holds the writer (its final write queued behind it) is answered at once (cancelling, past a
+    shortened wait), which a write of the Stop's own, queued behind it too, would not let it be, and its record still
+    runs with no reason; once the writer is free it ends cancelled, researcher."""
     from backend import runs as runs_module
     driver, watches = driver_of("agent"), []
     async with launched(driver, tmp_path, watches) as (client, watch):
-        harness = client.state["harness"]
         await driver.setup(client)
         run_id, _ = await held_run(driver, client)
-        reached, written, finish = threading.Event(), threading.Event(), harness._finish_turn
-
-        def paused(conn, run, *args, **kwargs):  # its final write waits, holding the writer, until `written`
-            if run == run_id:
-                reached.set()
-                assert written.wait(10)
-            return finish(conn, run, *args, **kwargs)
-        harness._finish_turn = paused
         monkeypatch.setattr(runs_module, "CANCEL_WAIT_SECONDS", 0.2)
-        stop = asyncio.create_task(client.post(f"/api/runs/{run_id}/cancel"))
-        assert await asyncio.to_thread(reached.wait, 10)
-        assert (await asyncio.wait_for(stop, 5)).json() == {"run_id": run_id, "status": "cancelling"}
-        assert await record(client, run_id) == [("running", None)]
-        written.set()
+        async with writer_busy(client):
+            stop = client.post(f"/api/runs/{run_id}/cancel")
+            assert (await asyncio.wait_for(stop, 5)).json() == {"run_id": run_id, "status": "cancelling"}
+            assert await record(client, run_id) == [("running", None)]
         await ended(client, run_id)
         assert await record(client, run_id) == [("cancelled", "researcher")]
         await through(client, watch, "agent", run_id)
+    held_or_finished(watches)
+
+
+@pytest.mark.parametrize("name", [name for name in BACKGROUND if not recorded_stop(name)])
+async def test_a_stop_on_a_kind_no_launch_starts_again_takes_no_write(name, tmp_path, monkeypatch):
+    """A Stop on a kind no launch starts again (STOP_NOT_RECORDED) stays in memory, as before: held at its hold point
+    while a long write holds the writer, it is answered at once (cancelling, past a shortened wait, its own final write
+    queued behind that long write), which a write of the Stop's own would not let it be, and its record keeps no reason;
+    once the writer is free it ends cancelled, researcher, as a Stop always ended it."""
+    from backend import runs as runs_module
+    driver, watches = driver_of(name), []
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        await driver.setup(client)
+        run_id, _ = await held_run(driver, client)
+        monkeypatch.setattr(runs_module, "CANCEL_WAIT_SECONDS", 0.2)
+        async with writer_busy(client):
+            stop = client.post(f"/api/runs/{run_id}/cancel")
+            assert (await asyncio.wait_for(stop, 5)).json() == {"run_id": run_id, "status": "cancelling"}
+            assert await record(client, run_id) == [("running", None)]
+        await ended(client, run_id)
+        assert await record(client, run_id) == [("cancelled", "researcher")]
+        await through(client, watch, name, run_id)
     held_or_finished(watches)
 
 

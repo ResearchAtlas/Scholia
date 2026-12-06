@@ -402,7 +402,7 @@ def test_planted_a_child_writer_a_new_literal_kind_and_a_stale_or_missing_entry_
         "ghost: stale, its entry names a run no backend module writes or runs"]
     assert census_problems({name: e for name, e in CONTRACT.items() if name != "merge"}, found) == [
         "merge: found at Harness.workflows, but it has no entry in tests/lifecycle_contract.py",
-        "merge: found at references.py:170, but it has no entry in tests/lifecycle_contract.py"]
+        "merge: found at references.py:171, but it has no entry in tests/lifecycle_contract.py"]
 
 
 def test_planted_a_new_name_in_the_unsent_list_or_a_scope_link_removed_fails():
