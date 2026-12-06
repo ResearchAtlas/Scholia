@@ -482,6 +482,45 @@ async def test_a_reading_that_commits_after_its_lookup_was_stopped_brings_no_loo
         assert [path for _, path, _ in mock.requests] == [f"/works/doi:{second}"]
 
 
+async def test_a_reading_that_commits_after_its_lookup_was_declined_brings_a_lookup_that_asks_again(tmp_path, monkeypatch):
+    # A declined lookup is not a stopped one: a Local only project's batch records the first paper not read (its reading
+    # runs past the lookup's wait) and asks for the second paper's identifier; the researcher answers "skip". When the
+    # first paper's reading commits, the lookup it continues is recorded, and asks again. Nothing is sent.
+    monkeypatch.setattr(materials_module, "LOOKUP_WAIT_SECONDS", 0.3)
+    slow, release, real = synthetic.paper_pdf(), threading.Event(), extraction.extract
+
+    def overrunning(data, kind, stop=lambda: None, progress=lambda d, t: None):  # only the first paper's reading
+        if data == slow:
+            assert release.wait(20)
+        return real(data, kind, lambda: None, progress)
+
+    read_in_process(monkeypatch)  # the readings this test holds, by their files, here
+    monkeypatch.setattr(extraction, "extract", overrunning)
+    second = "10.5555/second.paper"
+    records = {DOI: openalex_work(DOI, TITLE), second: openalex_work(second, "Second")}
+    async with started(tmp_path / "data", scholarly(openalex=records)) as client:
+        project = await project_of(client, level="local_only")
+        result = await added(client, project, ("paper.pdf", slow), ("second.md", f"# Second\n\ndoi:{second}\n".encode()))
+        batch = result["lookup_run_id"]
+        try:
+            [ask] = await ask_of(client, project)
+            assert ask["run_id"] == batch and ask["params"]["identifiers"] == 1
+            assert await rows(client, "SELECT json_extract(data, '$.outcome') FROM run_events WHERE run_id = ?"
+                                      " AND type = 'step_finished'", batch) == [("not_read",)]
+            declined = await client.post(f"/api/runs/{batch}/asks/{ask['ask_id']}", json={"option": "skip"})
+            assert declined.status_code == 200
+            run = await run_finished(client, batch)
+            assert (run["status"], run["cancel_reason"], run["result"]) == ("cancelled", "researcher", {"reason": "declined"})
+        finally:
+            release.set()
+        assert (await run_finished(client, result["materials"][0]["run_id"]))["status"] == "succeeded"
+        await background_idle(client)
+        [again] = (await listing(client, project))["asks"]
+        assert again["run_id"] != batch and again["params"]["identifiers"] == 1
+        assert await rows(client, "SELECT status, waiting FROM runs WHERE id = ?", again["run_id"]) == [("running", "ask")]
+        assert client.provider.scholarly.requests == []
+
+
 async def test_the_lookup_a_late_reading_brings_asks_in_the_conversation_its_file_was_attached_in(tmp_path, monkeypatch):
     monkeypatch.setattr(materials_module, "LOOKUP_WAIT_SECONDS", 0.3)
     release, real = threading.Event(), extraction.extract
