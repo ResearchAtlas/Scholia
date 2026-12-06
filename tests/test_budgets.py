@@ -1311,7 +1311,9 @@ async def test_a_start_that_ends_a_run_stopped_or_revoked_in_its_record_settles_
     # settles that reservation as recovery does at a launch: at its estimate, marked estimated, recording the budget
     # notices that settlement reaches, as any settlement does. So it ends however it is cut short: a repeated Stop before
     # its task runs or once its start has read the Stop (its cancelled ending settles it too), or a Stop or the app
-    # closing as its ending begins (that ending's write, once asked for, is written to its end).
+    # closing as its ending begins, the cancellation landing before that ending's write is handed to a thread (the start
+    # awaits its ending through _through, so the write is still made; awaited plainly, the app closing would leave the
+    # run running, its reservation open).
     from scholia_app import background_idle, send
     from test_detached_tail import seed_title_run
     async with await _app(tmp_path) as client:
@@ -1340,6 +1342,7 @@ async def test_a_start_that_ends_a_run_stopped_or_revoked_in_its_record_settles_
                     if ending.startswith("closed"):
                         harness.registry.closed = True  # as Harness.shutdown does, then asks it to stop
                     harness._request_cancel(active, "shutdown" if ending.startswith("closed") else "researcher")
+                    await asyncio.sleep(0)  # the cancellation lands here, before the write is handed to a thread
                 return await real(active, fn)
             harness._ended = ending_begins
         if ending == "stopped once its start read it":
@@ -1368,6 +1371,67 @@ async def test_a_start_that_ends_a_run_stopped_or_revoked_in_its_record_settles_
         assert await _rows(client, "SELECT status, basis, settled_usd FROM budget_reservations WHERE run_id = ?",
                            run_id) == [("settled", "estimated", 0.05)]
         assert await _rows(client, "SELECT status FROM budget_reservations WHERE id = ?", other) == [("open",)]
+        assert await _rows(client, "SELECT json_extract(data, '$.budget'), json_extract(data, '$.percent')"
+                                   " FROM run_events WHERE run_id = ? AND type = 'budget_notice'", run_id) == [
+            ("project", 50)]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_once_the_app_closing_left_a_run_running_settles_what_it_left_open(tmp_path):
+    # The recorded Stop (ticket 74): a title run at work, its call's $0.05 reservation left open by an ending that failed
+    # in this launch. The app closes (as a restore that will be refused does): its stop for that commits and leaves it
+    # running, to start again; a Cancel comes once that has committed. It ends cancelled, researcher, and that ending
+    # settles the reservation as any cancelled ending does: at its estimate, marked estimated, with the notice it reaches.
+    from scholia_app import background_idle, send
+    from test_detached_tail import seed_title_run
+    async with await _app(tmp_path) as client:
+        harness = client.state["harness"]
+        conversation, project = await _conversation(client)
+        await _project_budget(client, project, 1.0)
+        await _spent(client, project, 0.49)
+        await send(client, conversation)  # its turn, at $0.002
+        await background_idle(client)  # its end's kick has run: nothing starts the title run before its record is set
+        run_id = await seed_title_run(client, conversation, attempts=1)
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.execute(
+            "INSERT INTO budget_reservations (id, run_id, step_seq, project_id, estimate_usd) VALUES (?, ?, 0, ?, 0.05)",
+            (new_id(), run_id, project)))
+        real_read, real_write, read, committed, go, stops = harness._read, harness._write, asyncio.Event(), \
+            asyncio.Event(), asyncio.Event(), []
+
+        async def start_read(fn):  # its start's read has run; the task waits there, at work, until the app closes
+            found = await real_read(fn)
+            if any(isinstance(c, str) and "t.user_message" in c for c in fn.__code__.co_consts):
+                read.set()
+                await asyncio.Event().wait()
+            return found
+
+        async def stop_write(fn):  # its stop for the shutdown commits, then waits until `go`
+            result = await real_write(fn)
+            if fn.__qualname__.endswith("_background.<locals>.stop"):
+                stops.append(result)
+                committed.set()
+                await go.wait()
+            return result
+        harness._read, harness._write = start_read, stop_write
+        await harness.kick_background()
+        await asyncio.wait_for(read.wait(), 10)
+        harness._read = real_read
+        closing = asyncio.create_task(harness.shutdown())
+        await asyncio.wait_for(committed.wait(), 10)
+        cancel = asyncio.create_task(harness.cancel(run_id))
+        holder = harness.registry.runs[run_id]
+        deadline = asyncio.get_running_loop().time() + 10
+        while holder.cancel_reason != "researcher":  # the Cancel is its reason now
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+        go.set()
+        assert await closing == 0
+        await cancel
+        assert stops == [True]  # its stop for the shutdown left it running: the Cancel's ending ended it
+        assert await _rows(client, "SELECT status, cancel_reason, settled_cost_usd FROM runs WHERE id = ?", run_id) == [
+            ("cancelled", "researcher", 0.05)]
+        assert await _rows(client, "SELECT status, basis, settled_usd FROM budget_reservations WHERE run_id = ?",
+                           run_id) == [("settled", "estimated", 0.05)]
         assert await _rows(client, "SELECT json_extract(data, '$.budget'), json_extract(data, '$.percent')"
                                    " FROM run_events WHERE run_id = ? AND type = 'budget_notice'", run_id) == [
             ("project", 50)]

@@ -2781,8 +2781,8 @@ class Harness:
             project_id, workflow, attempts, inputs, _, source, cancel_reason = row
             inputs = json.loads(inputs or "{}")
             if cancel_reason in ("revoked", "researcher"):  # revoked or stopped (Harness.cancel) in its record, while it
-                await self._ended(active, end_cancelled)  # waited or before a crash: no call, no effect
-                return
+                await _through(self._ended(active, end_cancelled))  # waited or before a crash: no call, no effect;
+                return  # written whatever cancellation came, which then has nothing left to end
             if workflow in self.workflows:  # it returns once its terminal record has committed
                 index_run = workflow == "index"
                 await self._local(active, project_id, workflow, inputs)
