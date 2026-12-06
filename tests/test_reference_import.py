@@ -105,6 +105,53 @@ async def test_a_merge_cancelled_while_its_question_waits_writes_nothing_and_clo
         assert run["cost_usd"] == 0  # no model call: nothing to settle
 
 
+async def test_a_merge_whose_question_is_refused_for_a_stop_it_has_not_heard_ends_stopped(tmp_path, caplog):
+    # The recorded Stop (ticket 74): a merge whose holder has not heard the Stop (one a kick took during its write) asks
+    # its question just after the Stop is in its record, and the question is refused (asks.raise_ask refuses a run that
+    # carries any reason). It ends as a Stop: cancelled, the researcher's reason, no summary reason, nothing written,
+    # never failed as a defect of the code.
+    async with started(tmp_path / "data") as client:
+        db = client.state["db"]
+        real = db.write
+
+        def write(fn, committed=None):  # the merge's question: the Stop committed in its own transaction just before
+            if fn.__qualname__ == "_merge_run.<locals>.ask":
+                real(lambda conn: conn.execute("UPDATE runs SET cancel_reason = 'researcher' WHERE workflow = 'merge'"
+                                               " AND status = 'running' AND cancel_reason IS NULL"))
+            return real(fn, committed)
+        db.write = write
+        project = await project_of(client)
+        first = await imported(client, project, ris(("A Paper Already Here", f"DO  - {DOI}\nPY  - 2020\n")))
+        before = await rows(client, "SELECT csl, updated_at FROM materials")
+        await imported(client, project, ris(("A Paper Already Here", f"DO  - {DOI}\nPY  - 2020\nAB  - An abstract.\n")))
+        [(run_id,)] = await rows(client, "SELECT id FROM runs WHERE workflow = 'merge'")
+        run = await run_finished(client, run_id)
+        assert (run["status"], run["cancel_reason"], run["ask"]) == ("cancelled", "researcher", None)
+        assert await rows(client, "SELECT summary FROM runs WHERE id = ?", run_id) == [(None,)]
+        assert await rows(client, "SELECT csl, updated_at FROM materials") == before and first["imported"]
+        assert not [r for r in caplog.records if "failed unexpectedly" in r.getMessage()]
+
+
+async def test_the_same_record_imported_again_once_its_merge_was_stopped_gets_a_merge_that_asks(tmp_path):
+    # The recorded Stop (ticket 74): a merge stopped while nothing holds it (the app closed at its question, then admits
+    # again, its kick still to come) reads running in its record with the researcher's reason until its next start ends
+    # it. It is no question still waiting: the same record imported again gets a merge of its own, which asks.
+    async with started(tmp_path / "data") as client:
+        harness = client.state["harness"]
+        project = await project_of(client)
+        paper, ask = await with_duplicate(client, project)
+        stopped = ask["run_id"]
+        assert await harness.shutdown() == 0  # its question let go, the run still running for its next start
+        harness.registry.closed = False  # admitting again, as a resume does, before its kick
+        assert (await client.post(f"/api/runs/{stopped}/cancel")).json() == {"run_id": stopped, "status": "interrupted"}
+        again = await imported(client, project, ris(("A Paper Already Here",
+                                                      f"DO  - {DOI}\nPY  - 2020\nAB  - The record's abstract.\n")))
+        [waiting] = again["waiting"]
+        assert waiting["run_id"] != stopped and waiting["material_id"] == paper
+        [asked] = await merge_asks(client, project)
+        assert asked["run_id"] == waiting["run_id"]
+
+
 async def test_the_imports_lookup_tried_again_takes_its_identifiers_from_the_records_and_asks_again(tmp_path):
     async with started(tmp_path / "data", scholarly(openalex={DOI: openalex_work(DOI, "Resolved")})) as client:
         project = await project_of(client, level="local_only")

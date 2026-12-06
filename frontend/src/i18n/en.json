@@ -250,6 +250,7 @@
   "errors.request_too_large": "That is more than Scholia takes in one request: one file of up to 100 MB at a time.",
   "errors.length_required": "Scholia takes a request only when its size is given first, so this one was not accepted.",
   "errors.not_retryable": "This can no longer be tried again.",
+  "errors.stop_not_recorded": "The cancellation could not be saved, so the run may continue or start again. Try again.",
   "errors.not_a_pdf": "Only a PDF has page images.",
   "errors.file_missing": "The stored file is missing or damaged. Add the file again.",
   "errors.unreadable_file": "The file could not be read. It may be damaged.",

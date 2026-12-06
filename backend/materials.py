@@ -550,8 +550,9 @@ async def read_outdated(harness):
     (its reading serves the others when it commits, _serve): a file with a reading by this version,
     one being read, or one read so already gets none (Retry and Read again cover a reading that
     failed). Local work, so at every sensitivity level and in a review-locked project too. Stated
-    limit: the other papers reading the file read outdated while that run runs, and if it is stopped
-    or its paper deleted, they wait for Read again or the next launch."""
+    limit: the other papers reading the file read outdated while that run runs; if it is stopped, they
+    wait for Read again or its Retry (it keeps its mark, so no later launch reads the file for this
+    version), and if its paper is deleted, for Read again or the next launch."""
     def outdated(conn):
         found, seen = [], set()
         for version, material, project, sha256, kind in conn.execute(
@@ -566,7 +567,8 @@ async def read_outdated(harness):
             if conn.execute("SELECT 1 FROM runs r JOIN material_versions w ON w.id = json_extract(r.inputs, '$.version_id')"
                             " LEFT JOIN content_files d ON d.sha256 = w.file_sha256 WHERE r.workflow = 'extract'"
                             " AND w.file_sha256 = ? AND coalesce(w.media_type, d.media_type) = ?"
-                            " AND (r.status = 'running' OR json_extract(r.inputs, '$.outdated') = ?)",
+                            " AND (r.status = 'running' AND r.cancel_reason IS NULL"  # one stopped is no reading under way
+                            " OR json_extract(r.inputs, '$.outdated') = ?)",
                             (sha256, kind, mark)).fetchone() is None:
                 found.append((version, material, project, mark))
         return found

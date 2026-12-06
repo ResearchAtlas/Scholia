@@ -128,6 +128,50 @@ async def test_an_extraction_whose_bound_does_not_fit_its_allowance_is_skipped_w
         assert [t["memory_status"] for t in turns] == ["skipped", "skipped"]
 
 
+ORDERS = {  # what is in the extraction's record just before its final write, in the order it was written
+    "the allowance alone": ((), ("cancelled", "limit", {"reason": "allowance"})),
+    "then a Stop": (("researcher",), ("cancelled", "researcher", None)),
+    "then a revocation": (("revoked",), ("cancelled", "revoked", {"reason": "allowance"})),
+    "then a Stop, then a revocation": (("researcher", "revoked"), ("cancelled", "revoked", {"reason": "allowance"})),
+}
+
+
+@pytest.mark.parametrize("order", list(ORDERS))
+async def test_an_extraction_skipped_for_its_allowance_records_the_notice_whatever_then_ends_it(
+        tmp_path, monkeypatch, order):
+    # Section 13: an extraction whose bound does not fit its allowance is skipped, with the quiet notice once per
+    # project, a fact about the project's allowance. The allowance check has raised; then, before its final write, the
+    # record takes a Stop (Harness.cancel), a revocation (a tightening, a deletion), or both in that order, or nothing.
+    # The record ends as its reason says (a Stop's ending shows no reason of the work's own), and the notice is recorded
+    # in each order, once.
+    reasons, ended = ORDERS[order]
+    provider = MockProvider()
+    monkeypatch.setattr(memory, "ALLOWANCE_USD", 0.0001)  # below any request's bound
+    async with started(tmp_path / "data", provider) as client:
+        harness = client.state["harness"]
+        finish = harness._finish_background
+
+        def written_first(conn, active, *args, **kwargs):  # each reason written just before its final write
+            for reason in reasons:  # as Harness.cancel, then governance.revoke_running, write them
+                conn.execute("UPDATE runs SET cancel_reason = ? WHERE id = ? AND workflow = 'memory'"
+                             " AND status = 'running'", (reason, active.run_id))
+            return finish(conn, active, *args, **kwargs)
+        harness._finish_background = written_first
+        project = await project_of(client)
+        conversation = await conversation_in(client, project)
+        await send(client, conversation, "We study wages")
+        await background_idle(client)
+        assert provider.extractions == []
+        [(status, reason, summary)] = await rows(client, "SELECT status, cancel_reason, summary FROM runs"
+                                                         " WHERE workflow = 'memory'")
+        assert (status, reason, summary and json.loads(summary)) == ended
+        assert await rows(client, "SELECT count(*) FROM audit_log WHERE event = 'memory_allowance_notice'"
+                                  " AND project_id = ?", project) == [(1,)]
+        assert (await client.get(f"/api/memory/review?project_id={project}")).json()["notice"] is True
+        turns = (await client.get(f"/api/conversations/{conversation}")).json()["turns"]
+        assert [t["memory_status"] for t in turns] == ["skipped"]
+
+
 async def queue_extraction(client, project, attempts=0, spent=None):
     """An extraction run queued for the project's first turn, as a primary commit writes one (attempts: as after a
     crash; spent: a settled first attempt's cost), started at once."""

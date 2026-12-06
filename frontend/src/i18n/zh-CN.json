@@ -248,6 +248,7 @@
   "errors.request_too_large": "这超出了 Scholia 单次请求可接收的大小：每次最多一个 100 MB 以内的文件。",
   "errors.length_required": "Scholia 只接收事先说明大小的请求，因此没有接收这一个。",
   "errors.not_retryable": "这一项已无法重试。",
+  "errors.stop_not_recorded": "未能保存这次取消，因此该任务可能会继续运行或重新开始。请重试。",
   "errors.not_a_pdf": "只有 PDF 文件有页面图像。",
   "errors.file_missing": "已保存的文件丢失或已损坏。请重新添加该文件。",
   "errors.unreadable_file": "无法读取该文件，它可能已损坏。",
