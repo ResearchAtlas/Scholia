@@ -395,8 +395,8 @@ def left(marker, driver, path):
     if not CONTRACT[driver.workflow].effect_outside:
         return
     seen = [driver.while_open, folder(driver.destination)]
-    assert all(found in ([], [(found[0][0], True)]) and (not found or TEMPORARY.fullmatch(found[0][0]))
-               for found in seen), seen
+    assert all(found == [] or len(found) == 1 and found[0][1] and TEMPORARY.fullmatch(found[0][0]) for found in seen), \
+        seen
     if any(seen):
         raise TemporaryFileLeft(seen)
 
