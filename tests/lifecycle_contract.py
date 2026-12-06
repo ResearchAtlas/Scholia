@@ -87,8 +87,8 @@ _LOCAL = ("_finish_local", "_finish_background")
 _DETACHED = ("project", "source_turn")
 _RULES_KILLS = ("hold", "recorded", "stopped")
 _INPUTS_KILLS = ("hold", "stopped")
-# The kinds killed once their Stop is answered by no point of theirs: the Stop is not in their record, so nothing of it
-# outlives the process to be checked at the launch after.
+# The kinds with no "stopped" kill point, and why: their Stop is not written into their record, so none of it outlives
+# the process for the launch after to honour.
 NO_KILL_ONCE_STOPPED = {
     "agent": "a turn's Stop is written with its final record only (backend/runs.py Harness.cancel), and a launch ends"
              " a turn left running interrupted (backend/runs.py Harness.recover)",
