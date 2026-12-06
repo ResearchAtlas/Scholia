@@ -49,7 +49,8 @@ from backend.db import deletion
 from backend.local_helper import EMBEDDING, Config
 from cited import ANSWER, Provider, conversation_in, rows, with_papers
 from network_guard import allow_command, allow_subprocess
-from scholia_app import FakeKeyring, MockProvider, MockScholarly, MockZotero, crossref_work, events, send, started
+from scholia_app import (FakeKeyring, MockProvider, MockScholarly, MockZotero, crossref_work, events, openalex_work,
+                         send, started)
 from test_local_helper import PIN, WEIGHTS, Fake
 from test_materials import Held, added, project_of
 from test_memory import set_project
@@ -59,6 +60,7 @@ from test_search import WAGES, Remote, index_rows, setting, until_offer
 COST = 0.0007  # what a held reply reports
 QUESTION = "What do minimum wages do to earnings?"
 UNCITED = "Minimum wages raise the earnings of low-paid workers."  # an answer that cites nothing
+SECOND = "10.5555/scholia.import.002"  # made up, as DOI is: a work only OpenAlex has
 CANDIDATE = {"type": "decision", "content": "We study minimum wages.", "status": "proposed", "span": "", "replaces": ""}
 DELETE = {"project": "/api/projects/{}", "conversation": "/api/conversations/{}", "material": "/api/materials/{}",
           "memory": "/api/memory/{}?version=1"}
@@ -435,18 +437,33 @@ class Lookup(Local):
     """The identifier lookup of a paper imported from a reference file (a RIS record naming a DOI, so no file is read
     first). OpenAlex, asked first, has no record of it, and Crossref has one: held at OpenAlex's request, Crossref's
     still to come (MockScholarly's hold), or, with the `last` hold, at Crossref's, whose answer goes to the lookup's
-    write. Its effect is where its paper resolved, and the steps that recorded resolving it."""
-    workflow, holds, applied = "lookup", ("last",), [(f"doi:{DOI}", 1)]
+    write. With the `committed` hold (G1d: a lookup commits as it goes), the file names SECOND first, which OpenAlex
+    has: its paper resolves and commits, and the run is held at Crossref's request for this one. Its effect is where
+    each of its papers resolved, and the steps that recorded resolving it."""
+    workflow, holds = "lookup", ("last", "committed")
+    # What a launch after a kill at the committed hold asks and leaves (its entry's L6 difference): the identifier
+    # committed before the kill asked for again, its outcome recorded again, with the rest of the work.
+    relaunched = (3, [(f"doi:{DOI}", 1), ("openalex:W0000000001", 2)])
+
+    @property
+    def committed(self):
+        return [("openalex:W0000000001", 1)] if self.hold == "committed" else []  # openalex_work's id
+
+    @property
+    def applied(self):
+        return [(f"doi:{DOI}", 1), *self.committed]
 
     def provider(self):
-        return MockProvider(scholarly=MockScholarly(crossref={DOI: crossref_work(DOI, "A Resolved Title")}))
+        return MockProvider(scholarly=MockScholarly(openalex={SECOND: openalex_work(SECOND, "A First Resolved Title")},
+                                                    crossref={DOI: crossref_work(DOI, "A Resolved Title")}))
 
     async def start(self, client):
         self.scholarly = client.provider.scholarly
-        host = "api.crossref.org" if self.hold == "last" else "api.openalex.org"
+        host = "api.openalex.org" if self.hold is None else "api.crossref.org"
         self.scholarly.hold, self.scholarly.held = asyncio.Event(), {host}
-        result = await imported(client, self.project, ris(("An Imported Paper", f"DO  - {DOI}\n")))
-        [self.paper] = result["imported"]
+        records = [("A First Paper", f"DO  - {SECOND}\n")] if self.hold == "committed" else []
+        result = await imported(client, self.project, ris(*records, ("An Imported Paper", f"DO  - {DOI}\n")))
+        *_, self.paper = self.papers = result["imported"]
         await until(lambda: host in self.scholarly.hosts)
         return result["lookup_run_id"]
 
@@ -455,8 +472,10 @@ class Lookup(Local):
 
     async def effect(self, client, run_id):
         return await rows(client, "SELECT source_key, (SELECT count(*) FROM run_events WHERE run_id = ? AND type ="
-                                  " 'step_finished' AND json_extract(data, '$.outcome') = 'resolved') FROM materials"
-                                  " WHERE id = ? AND source_key IS NOT NULL", run_id, self.paper)
+                                  " 'step_finished' AND json_extract(data, '$.outcome') = 'resolved'"
+                                  " AND json_extract(data, '$.material_id') = m.id) FROM materials m"
+                                  " WHERE id IN (SELECT value FROM json_each(?)) AND source_key IS NOT NULL"
+                                  " ORDER BY source_key", run_id, json.dumps(self.papers))
 
     def owners(self, client):
         return {"project": Owner(client, "project", self.project), "paper": Owner(client, "material", self.paper)}

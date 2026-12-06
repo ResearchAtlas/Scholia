@@ -51,10 +51,11 @@ The fields of an entry:
   writes yet.
 - driver: its driver of the shared scenarios (tests/lifecycle_drivers.py; G1b, G1c), on every entry but the child run's.
 - kill: the points a launch is killed at by SIGKILL with the run unfinished (G1d, tests/test_lifecycle_kill.py), on
-  every entry but the child run's: "hold", its driver's hold point (for a kind that commits as it goes, past its first
-  commit); "recorded", a run that calls a model at its terminal write, its steps recorded; "stopped", once a Stop on
-  its held run has been answered, for every kind whose Stop is recorded. NO_KILL_ONCE_STOPPED says why the others
-  have no "stopped".
+  every entry but the child run's: "hold", its driver's hold point (for index and Zotero runs, which commit as they go,
+  past their first commit); "committed", for a kind whose driver offers that hold, a run that commits as it goes past
+  its first commit (a lookup of two identifiers); "recorded", a run that calls a model at its terminal write, its
+  steps recorded; "stopped", once a Stop on its held run has been answered, for every kind whose Stop is recorded.
+  NO_KILL_ONCE_STOPPED says why the others have no "stopped".
 Where a value is None for the child run, nothing in the code says it yet: no backend module writes one.
 """
 
@@ -91,9 +92,10 @@ _INPUTS_KILLS = ("hold", "stopped")
 # the process for the launch after to honour.
 NO_KILL_ONCE_STOPPED = {
     "agent": "a turn's Stop is written with its final record only (backend/runs.py Harness.cancel), and a launch ends"
-             " a turn left running interrupted (backend/runs.py Harness.recover)",
+             " a turn left running interrupted, or cancelled if it was revoked (backend/runs.py Harness.recover)",
     "index": "its Stop is not recorded (backend/runs.py STOP_NOT_RECORDED): a launch ends an index run left running"
-             " interrupted and records a fresh run of its project (backend/search.py open_index)",
+             " interrupted and records a fresh run of its project (backend/search.py open_index), or, when the index"
+             " cannot be opened, starts it again (the entry's L6 difference)",
     "full_backup": "its Stop is not recorded (backend/runs.py STOP_NOT_RECORDED): a launch ends an archive left running"
                    " interrupted, its passphrase held in memory only (backend/backups.py register)",
     "project_export": "its Stop is not recorded (backend/runs.py STOP_NOT_RECORDED): a launch ends an archive left"
@@ -126,7 +128,11 @@ CONTRACT = dict(
                  effect_outside=False, differs={}, driver="Reading", kill=_INPUTS_KILLS),
     lookup=Kind(kind="background", owners=("project",), sends=True, restart="inputs", pays=False, path=_LOCAL,
                 ending=False, details="materials", label="settings.workflowLookup", records=("material_ids",),
-                effect_outside=False, differs={}, driver="Lookup", kill=_INPUTS_KILLS),
+                effect_outside=False,
+                differs={"L6": "a launch after a crash looks its identifiers up from the first again: one whose outcome"
+                               " committed before the crash is asked for again and its outcome recorded again, filling"
+                               " nothing more (backend/materials.py:636-648, backend/materials.py:681-700)"},
+                driver="Lookup", kill=("hold", "committed", "stopped")),
     index=Kind(kind="background", owners=("project",), sends=False, restart="fresh", pays=False, path=_LOCAL,
                ending=True, details="materials", label="settings.workflowIndex", records=(), effect_outside=False,
                differs={"L1": "a launch, and a restore once its database is in place, record the index runs a project"

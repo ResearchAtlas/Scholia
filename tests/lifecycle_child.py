@@ -6,6 +6,7 @@ tests/test_lifecycle_kill.py):
 It drives the run through its kind's driver (tests/lifecycle_drivers.py) on the folders under PATH, with the test
 doubles only, behind the tests' network block, to POINT (the kill points of tests/lifecycle_contract.py):
 - hold: the driver's hold point;
+- committed: the driver's `committed` hold, a kind that commits as it goes held once its first commit is in;
 - recorded: a run that calls a model, its held reply let go, at its terminal write (the answer's commit,
   Harness._finish_background): its steps recorded, its final record not;
 - stopped: once a Stop on the held run has been answered, its final writes failing as when the process ends inside
@@ -13,9 +14,12 @@ doubles only, behind the tests' network block, to POINT (the kill points of test
   attempts, its last event, its reservations and the last audit row then;
 - never: the hold point, where it says so and stays until it is killed (the timeout's proof).
 There it writes PATH/point.json (written beside it and renamed, so it is read whole) with the run's id, what it had
-committed at the hold point, its step's reservation, the driver's state the parent's launch needs, and every network
-socket, connection, sending or name lookup the child made (an audit hook added before the block's own, so a refused one
-is listed too); then it sends itself SIGKILL, so nothing of the app's shutdown runs, no finally, atexit or context
+committed at the hold point, its step's reservation, the driver's state the parent's launch needs, the papers that had
+a resolved record, the index's rows (a kind a launch replaces with a fresh run), the question it was held at (a driver
+of a question), the pids of the reading children that held (a driver of readings), and every Internet socket made,
+connection, sending or name lookup in the child's own Python process (an audit hook added before the block's own, so a
+refused one is listed too; the event loop's own UNIX sockets are not counted, and the processes it starts have their
+own guards); then it sends itself SIGKILL, so nothing of the app's shutdown runs, no finally, atexit or context
 manager's exit. Any other end is a failure, its stderr the parent's to report.
 """
 
@@ -31,7 +35,7 @@ import signal  # noqa: E402
 import socket  # noqa: E402
 import time  # noqa: E402
 
-SOCKETS = []  # the audit event of each network socket made, connection, sending and name lookup: none is allowed
+SOCKETS = []  # each Internet socket made, its connection or sending, and each name lookup, here: none is allowed
 _NETWORK = (socket.AF_INET, socket.AF_INET6)
 
 
@@ -45,10 +49,11 @@ def _audit(event, args):
 sys.addaudithook(_audit)
 import conftest  # noqa: E402,F401  the tests' network block (and pyzipper's word size), as every test runs behind it
 import lifecycle_drivers  # noqa: E402
-from backend import reading  # noqa: E402
+from backend import asks, reading  # noqa: E402
 from lifecycle_contract import CONTRACT  # noqa: E402
 from network_guard import allow_command  # noqa: E402
 from test_lifecycle_contract import ends_with_the_process, held_run, rows  # noqa: E402
+from test_search import index_rows  # noqa: E402
 
 PATH, NAME, POINT = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 
@@ -81,13 +86,22 @@ def kept(driver):
 
 async def main():
     driver = getattr(lifecycle_drivers, CONTRACT[NAME].driver)()
+    driver.hold = "committed" if POINT == "committed" else None
     async with driver.app(PATH) as client:
         harness = client.state["harness"]
         await driver.setup(client)
         run_id, held = await held_run(driver, client)
+        papers = await rows(client, "SELECT id, title, source_key, csl FROM materials WHERE source_key IS NOT NULL"
+                                    " ORDER BY id")
         marker = {"run_id": run_id, "held": held, "committed": await driver.effect(client, run_id),
-                  "driver": kept(driver)}
-        if POINT == "hold":
+                  "driver": kept(driver), "papers": papers,
+                  "readers": sorted(driver.reads.held()) if hasattr(driver, "reads") else []}
+        if CONTRACT[NAME].restart == "fresh":
+            marker["rows"] = await index_rows(client, driver.project)
+        if isinstance(driver, lifecycle_drivers.Asked):
+            [ask, _] = await asyncio.to_thread(client.state["db"].read, lambda conn: asks.asked(conn, run_id))
+            marker["ask"] = ask["ask_id"]
+        if POINT in ("hold", "committed"):
             kill(marker)
         elif POINT == "recorded":
             for path in ("_commit_answer", "_finish_background"):
