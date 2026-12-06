@@ -1298,6 +1298,42 @@ async def test_a_cancel_dropped_while_its_failing_write_waits_ends_cancelled_onc
             ("running", "researcher")]
 
 
+async def test_a_cancel_whose_caller_caught_a_cancellation_before_is_not_dropped_when_its_needless_write_fails(tmp_path):
+    """The same order with no request dropped: the Cancel's caller had caught a cancellation of its own before it asked
+    (its task still counts it), another Cancel records the Stop, and this Cancel's write fails. Nothing dropped this
+    request, so it answers as the run reads, never raising a cancellation that came before it."""
+    async with started(tmp_path / "data", MockProvider()) as client:
+        harness = client.state["harness"]
+        _, run_id = await unheld_title_run(client, attempts=0)
+        real, entered, go, caught = harness._write, asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def failing(fn):  # its write of the Stop: held, then refused
+            if "Harness.cancel" not in fn.__qualname__:
+                return await real(fn)
+            harness._write = real
+            entered.set()
+            await go.wait()
+            raise sqlite3.OperationalError("disk I/O error")
+
+        async def caller():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:  # caught, and still counted by its task (never uncancelled)
+                caught.set()
+            return await harness.cancel(run_id)
+        harness._write = failing
+        a = asyncio.create_task(caller())
+        await asyncio.sleep(0)
+        a.cancel()
+        await asyncio.wait_for(caught.wait(), 10)
+        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.execute(  # another Cancel records the Stop
+            "UPDATE runs SET cancel_reason = 'researcher' WHERE id = ?", (run_id,)))
+        go.set()
+        assert await asyncio.wait_for(a, 10) == {"run_id": run_id, "status": "interrupted"}  # held by nothing
+        assert a.cancelling() == 1  # the earlier cancellation, still counted
+
+
 @pytest.mark.parametrize("meanwhile", ["another Cancel recorded the Stop", "the run ended"])
 async def test_a_stop_whose_write_fails_once_it_needs_none_is_answered_as_the_run_reads(tmp_path, meanwhile):
     """Between a Cancel's read (the Stop still to record) and its write, which fails, another Cancel records the Stop

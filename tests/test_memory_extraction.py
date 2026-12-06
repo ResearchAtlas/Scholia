@@ -157,6 +157,35 @@ async def test_an_extraction_skipped_for_its_allowance_once_stopped_in_its_recor
         assert [t["memory_status"] for t in turns] == ["skipped"]
 
 
+async def test_an_extraction_skipped_for_its_allowance_once_stopped_and_then_revoked_in_its_record_writes_no_notice(
+        tmp_path, monkeypatch):
+    # The same order, a revocation (a tightening, a deletion) then replacing the Stop's reason before the final write:
+    # it ends as a revoked run, keeping its allowance reason, and records no allowance notice. A revocation written over
+    # a Stop cannot be told from a revocation alone, so neither writes one: only an ending with no Stop or revocation
+    # in its record does.
+    provider = MockProvider()
+    monkeypatch.setattr(memory, "ALLOWANCE_USD", 0.0001)  # below any request's bound
+    async with started(tmp_path / "data", provider) as client:
+        harness = client.state["harness"]
+        finish = harness._finish_background
+
+        def stopped_then_revoked(conn, active, *args, **kwargs):  # both committed just before its final write
+            for reason in ("researcher", "revoked"):  # as Harness.cancel, then governance.revoke_running, write them
+                conn.execute("UPDATE runs SET cancel_reason = ? WHERE id = ? AND workflow = 'memory'"
+                             " AND status = 'running'", (reason, active.run_id))
+            return finish(conn, active, *args, **kwargs)
+        harness._finish_background = stopped_then_revoked
+        project = await project_of(client)
+        conversation = await conversation_in(client, project)
+        await send(client, conversation, "We study wages")
+        await background_idle(client)
+        assert provider.extractions == []
+        assert await rows(client, "SELECT status, cancel_reason, json_extract(summary, '$.reason') FROM runs"
+                                  " WHERE workflow = 'memory'") == [("cancelled", "revoked", "allowance")]
+        assert await rows(client, "SELECT count(*) FROM audit_log WHERE event = 'memory_allowance_notice'") == [(0,)]
+        assert (await client.get(f"/api/memory/review?project_id={project}")).json()["notice"] is False
+
+
 async def queue_extraction(client, project, attempts=0, spent=None):
     """An extraction run queued for the project's first turn, as a primary commit writes one (attempts: as after a
     crash; spent: a settled first attempt's cost), started at once."""
