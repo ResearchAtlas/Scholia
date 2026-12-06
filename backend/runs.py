@@ -697,34 +697,40 @@ class Harness:
         within CANCEL_WAIT_SECONDS, or one held here with its task still to come when the request came (any background
         run held before its task exists: start_local, record_background, record_in and the answer's commit each hold one
         so while their write records it and until they start it), whether that task has started since or not: the task
-        ends it as it starts (M3 G1f). After the reply a run may still end as it had itself decided: a result that
-        commits before the run sees the request is kept, and local work with no effect left to apply keeps its own
-        ending even after a reply of cancelling. The recorded Stop (ticket 74): after asking in memory, a Cancel writes
-        the researcher's reason into the record of a background run still running with none, of a kind a launch would
-        start again (not STOP_NOT_RECORDED; read first, so any other run takes no write), then asks whoever holds the
-        run now (one a kick, start_again or a resume took meanwhile; one taken after reads the Stop as it starts,
-        _background), and only then waits and replies; if that write fails while the Stop is still to record, the reply
-        is an error, never cancelling (once another Cancel or a revocation recorded a reason, or the run ended,
-        meanwhile, it is the ordinary reply). A run held by nothing is asked nothing more. A turn's Stop is written with
-        its final record only. Repeating it is safe; a finished run is left as it is. S1-33 (PR 52 cycle 5, B1): the
-        run is marked stopped before any await, one that had ended too (a Stop from another window after its answer
-        committed), so no waiting message starts on its own after it meanwhile; the mark goes again for no such run.
+        ends it as it starts (M3 G1f). A run decides at its commit whether the request came first: a result that
+        commits before the run sees the request, and before the Stop is in its record, is kept; after that only local
+        work with no effect left to apply keeps its own ending, also after a reply of cancelling. The recorded Stop
+        (ticket 74): after asking in memory, a Cancel writes the researcher's reason into the record of a background run
+        still running with none, of a kind a launch would start again (not STOP_NOT_RECORDED; read first, so any other
+        run takes no write), then asks whoever holds the run now (one a kick, start_again or a resume took meanwhile;
+        one taken after reads the Stop as it starts, _background), and only then waits and replies; if that write fails
+        while the Stop is still to record, the reply is an error, never cancelling (once another Cancel or a revocation
+        recorded a reason, or the run ended, meanwhile, it is the ordinary reply). A run held by nothing is asked
+        nothing more. A turn's Stop is written with its final record only. Repeating it is safe; a finished run is left
+        as it is. S1-33 (PR 52 cycle 5, B1): the run is marked stopped before any await, one that had ended too (a Stop
+        from another window after its answer committed), so no waiting message starts on its own after it meanwhile;
+        the mark goes again for no such run.
 
         What it promises, for a background run of a kind a launch starts again whose record exists when the Cancel
-        arrives, once the Cancel is answered without an error and unless the run ends as it had itself decided: its
-        work is never begun again from its record (a launch, a kick, a resume or start_again ends it without running
-        it; Retry starts a new run instead); no model request of it is admitted; and a final record written for it
-        applies none of the work's results (a title, citation verdicts, memory records, a reading's passages, a merge).
-        An import's items are each committed in their own transaction, which refuses one once its holder has heard.
-        Its next start or its own final write ends it cancelled; Retry of a reading or a lookup nothing holds leaves it
-        interrupted, with its reason, and starts a new run. A revocation recorded before the Stop leaves the Stop
-        nothing to write, and one recorded after replaces the Stop's reason: either way the run is then a revoked run,
-        and ends as one does. What was already under way when the Stop landed may still complete, as with a Stop before
-        it was recorded: a request the gate had already admitted, a write already handed to the database (a lookup's
-        outcome write among them), an item already committed, a download already handed to the helper; and a restore
-        puts the record back as its backup had it. The Stop is on that run only: a later event still records a new run
-        for the same paper as after any other ending (a reading that commits later brings the paper's lookup, a launch
-        reads an outdated paper again, an item imported again asks its merge question again)."""
+        arrives, once the Cancel is answered without an error and unless the run ends as it had itself decided: before
+        the reply the Stop is in its record (a run nothing holds then reads interrupted), unless a revocation is there
+        or the run has ended; its work is never begun again from its record (a launch, a kick, a resume or start_again
+        ends it without running it; Retry starts a new run instead); no model request of it is admitted; once its
+        holder has heard, it sends no further request of any kind (a model request, a lookup's, a Zotero import's) and
+        hands off no download; and a final record written for it applies none of the work's results (a title, citation
+        verdicts, memory records, a reading's passages, a merge). An import's items are each committed in their own
+        transaction, which refuses one once its holder has heard. Its next start or its own final write ends it
+        cancelled, with the researcher's reason, or revoked if a revocation is in its record: one recorded before the
+        Stop leaves the Stop nothing to write, and one recorded after replaces the Stop's reason. Retry instead retires
+        a reading or a lookup nothing holds as interrupted, with its reason, and starts a new run. Every record that
+        ends a title, memory or citation-check run settles what it left open (_finish_background). What was already
+        under way when the Stop landed may still complete, as with a Stop before it was recorded: a request the gate
+        had already admitted, a write already handed to the database (a lookup's outcome write among them), an item
+        already committed, a download already handed to the helper; and a restore puts the record back as its backup
+        had it. The Stop is on that run only: a later event still records a new run for the same paper as after any
+        other ending (a reading that commits later brings the paper's lookup, an item imported again asks its merge
+        question again), and a stopped reading that was not a launch's own re-read does not keep the next launch from
+        reading its paper again."""
         before = asyncio.current_task().cancelling()  # its caller caught these before: none dropped this request
         self.stopped.add(run_id)
         active = self.registry.runs.get(run_id)

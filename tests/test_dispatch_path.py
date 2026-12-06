@@ -240,8 +240,10 @@ def calls_to(source, name):
 
 # What a crash, or an ending that failed, left open is settled at its estimate by recovery, for every run, and by every
 # ending of a background run of the kinds that reserve (a title, a memory extraction, a citation check: through
-# Harness._finish_background, the one place each passes), for that run alone; local work and Retry's retirement end
-# through other writers and hold no reservation. Those two calls, each there once, and no other.
+# Harness._finish_background, the one place each passes), for that run alone. Local work holds no reservation, so
+# nothing is settled for it: it ends through _finish_local, or through _finish_background when a Stop or a revocation
+# ends it before its handler began or a cancellation ends its handler (tests/lifecycle_contract.py, _LOCAL); Retry's
+# retirement holds none either. Those two calls, each there once, and no other.
 LEFT_OPEN = {(("recover", "record"), "spending.settle_left_open(conn)"),
              (("_finish_background",), "spending.settle_left_open(conn, run_id)")}
 

@@ -550,8 +550,9 @@ async def read_outdated(harness):
     (its reading serves the others when it commits, _serve): a file with a reading by this version,
     one being read, or one read so already gets none (Retry and Read again cover a reading that
     failed). Local work, so at every sensitivity level and in a review-locked project too. Stated
-    limit: the other papers reading the file read outdated while that run runs, and if it is stopped
-    or its paper deleted, they wait for Read again or the next launch."""
+    limit: the other papers reading the file read outdated while that run runs; if it is stopped, they
+    wait for Read again or its Retry (it keeps its mark, so no later launch reads the file for this
+    version), and if its paper is deleted, for Read again or the next launch."""
     def outdated(conn):
         found, seen = [], set()
         for version, material, project, sha256, kind in conn.execute(
