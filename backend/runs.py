@@ -715,7 +715,7 @@ class Harness:
         8. Waits up to CANCEL_WAIT_SECONDS for the task of the holder asked last, if it has one.
         9. Reads the row's status. With no row, takes the stopped mark off again and returns None. Otherwise returns
            {"run_id", "status"}: derived_status of what it read, or "cancelling" when that is "running" and the
-           holder asked last has no task yet or its task had not ended within the wait."""
+           holder asked last had no task at 8 or its task had not ended within the wait."""
         before = asyncio.current_task().cancelling()  # its caller caught these before: none dropped this request
         self.stopped.add(run_id)
         active = self.registry.runs.get(run_id)
@@ -3247,11 +3247,12 @@ class Harness:
         closes the call it cut off before it calls this); if a Stop or a revocation is in the record, or a cancel
         other than a shutdown was requested here, the status becomes cancelled with no output, for the record's
         reason first, and a recorded Stop drops the summary passed in; applies the output of a run that succeeded
-        (citation verdicts, memory records, the title); for an extraction, records the memory allowance notice, once a
+        (citation verdicts, memory records with a memory_proposed event, the title; a verdict and a title only where
+        the row still matches what the run was given); for an extraction, records the memory allowance notice, once a
         project, when the summary passed in gave the allowance as its reason, whatever status is then written
-        (section 13), and sets its turn's memory status, an extraction that succeeded and wrote nothing reading
-        skipped, its summary's reason sources_unavailable; takes out what the run held while it ran (_let_go), writes
-        run_finished and the row; runs the workflow's ending."""
+        (section 13), and sets its turn's memory status, an extraction that succeeded with no counts in its summary
+        (nothing was applied) reading skipped, its summary's reason sources_unavailable; takes out what the run held
+        while it ran (_let_go), writes run_finished and the row; runs the workflow's ending."""
         run_id = active.run_id
         if not _running(conn, run_id):
             return
