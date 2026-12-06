@@ -2446,7 +2446,8 @@ async def test_a_full_backup_written_with_no_run_marks_its_copy_all_the_same(tmp
         db, general = client.state["db"], await general_of(client)
         await asyncio.to_thread(db.write, lambda conn: conn.execute(
             "INSERT INTO runs (id, project_id, kind, workflow, inputs)"
-            " VALUES (?, ?, 'background', 'project_export', ?)", (waiting, general, json.dumps({"destination": str(kept)}))))
+            " VALUES (?, ?, 'background', 'project_export', ?)",
+            (waiting, general, json.dumps({"destination": str(kept)}))))
         result = await asyncio.to_thread(backups_module._full_backup, db, kept, None, client.state["archives"])
         [(live,)] = await rows(client, "SELECT json_extract(inputs, '$.restored') FROM runs WHERE id = ?", waiting)
     assert copied_runs(Path(result["file"]), tmp_path / "copy.sqlite3")[waiting] == ("running", 1) and live is None
