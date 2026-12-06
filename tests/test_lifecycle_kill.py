@@ -47,6 +47,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -164,14 +165,14 @@ def again(name, marker):
 
 
 async def calls_recorded(client, run_id):
-    """The run's dispatches [(step, attempt, body)] and its attempt records [(step, attempt, outcome, charge, body)],
-    each in order."""
+    """The run's dispatches [(step, attempt, body)] and its attempt records [(step, attempt, outcome, charge,
+    dispatched, body)], each in order: the fields recovery and a receipt fix, not the rest of the record."""
     found = [(kind, json.loads(data)) for kind, data in await rows(
         client, "SELECT type, data FROM run_events WHERE run_id = ? AND type IN ('dispatch', 'model_attempt')"
                 " ORDER BY seq", run_id)]
     return ([(d["step"], d["attempt"], d["body"]) for kind, d in found if kind == "dispatch"],
-            [(d["step"], d["attempt"], d["outcome"], d.get("charge"), d.get("body")) for kind, d in found
-             if kind == "model_attempt"])
+            [(d["step"], d["attempt"], d["outcome"], d.get("charge"), d.get("dispatched"), d.get("body"))
+             for kind, d in found if kind == "model_attempt"])
 
 
 async def in_flight(client, run_id, held, retried):
@@ -180,16 +181,23 @@ async def in_flight(client, run_id, held, retried):
     text), answered and recorded so. No other call or attempt is recorded."""
     dispatches, attempts = await calls_recorded(client, run_id)
     [(step, attempt, body), *after] = dispatches
+    # The retry's step and attempt numbers and its body's hash mirror the recovery code (rule 3 calls again in the next
+    # step, from the same inputs) on purpose: a change there is one this case should be made to see.
     assert after == ([(step + 1, 0, body)] if retried else [])
-    assert attempts == [(step, attempt, "interrupted", "unknown", body),
-                        *[(s, a, "ok", "reported", b) for s, a, b in after]]
+    assert attempts == [(step, attempt, "interrupted", "unknown", None, body),
+                        *[(s, a, "ok", "reported", True, b) for s, a, b in after]]
     assert await reservation(client, held) == await estimated(client, held)
 
 
-async def answered(client, run_id):
-    """Each of the run's calls answered and recorded so, once: none was out at the kill."""
+async def answered(client, run_id, kind):
+    """Each of the run's calls answered and recorded so, once, none out at the kill, and no call recorded twice: its
+    dispatches are as many as its settled reservations and, for a background run, its attempts."""
     dispatches, attempts = await calls_recorded(client, run_id)
-    assert dispatches and attempts == [(s, a, "ok", "reported", b) for s, a, b in dispatches]
+    assert dispatches and attempts == [(s, a, "ok", "reported", True, b) for s, a, b in dispatches]
+    [(counter,)] = await rows(client, "SELECT attempts FROM runs WHERE id = ?", run_id)
+    [(settled,)] = await rows(client, "SELECT count(*) FROM budget_reservations WHERE run_id = ?"
+                                      " AND status = 'settled'", run_id)
+    assert len(dispatches) == settled == (counter if kind == "background" else settled)
 
 
 async def twice(client):
@@ -218,8 +226,8 @@ async def nothing_left(client, run_id):
 
 
 def folder(path):
-    """What is in a folder: (name, whether it is a regular file), by name."""
-    return sorted((p.name, p.is_file() and not p.is_symlink()) for p in path.iterdir())
+    """What is in a folder: (name, whether it is a regular file, its inode), by name."""
+    return sorted((p.name, p.is_file() and not p.is_symlink(), p.lstat().st_ino) for p in path.iterdir())
 
 
 async def interrupted(driver, client, watch, name, point, marker):
@@ -241,8 +249,11 @@ async def interrupted(driver, client, watch, name, point, marker):
                               " 'run_finished') FROM turns WHERE run_id = ?", run_id, run_id) == [(1, 1)]
     if point == "hold":
         await in_flight(client, run_id, held, retried=False)
-    else:  # its steps recorded, each counted once, as reported
-        await answered(client, run_id)
+    else:  # its steps recorded, each counted once, as reported: the answer's held reply, then its judge's
+        await answered(client, run_id, "turn")
+        assert await rows(client, "SELECT step_seq, basis, settled_usd FROM budget_reservations WHERE run_id = ?"
+                                  " AND status = 'settled' ORDER BY step_seq", run_id) == [
+            (0, "reported", COST), (1, "reported", driver.provider.cost)]
         assert await reservation(client, held) == [("settled", "reported", COST)]
     continued = await client.post(f"/api/runs/{run_id}/continue", json={})
     assert continued.status_code == 200, continued.text
@@ -267,7 +278,7 @@ async def rules(driver, client, watch, name, point, marker):
         assert sorted(spent) == sorted([*await estimated(client, held), ("settled", "reported", COST)])
     else:
         assert (driver.calls(client), len(client.provider.chats), attempts) == (0, 0, 1)
-        await answered(client, run_id)
+        await answered(client, run_id, "background")
         assert spent == [("settled", "reported", COST)]
 
 
@@ -282,9 +293,18 @@ def let_go(driver, client, run_id):
 
 
 # What the work left at the hold point asks, once, at the launch: a reading's child started again; the lookup's
-# OpenAlex request, whose answer the kill cut off, and Crossref's; the offer's download from its source once answered;
-# the second Zotero item's record and attachments. A merge makes no request: its question, asked once, is in its effect.
-AGAIN = {"extract": 1, "lookup": 2, "model_offer": 1, "merge": None, "zotero_import": 2}
+# OpenAlex request, whose answer the kill cut off, and Crossref's, by service and identifier, in order; the offer's
+# download from its source once answered; the second Zotero item's record and attachments. A merge makes no request:
+# its question, asked once, is in its effect.
+AGAIN = {"extract": 1, "lookup": lifecycle_drivers.Lookup.ASKED, "model_offer": 1, "merge": None, "zotero_import": 2}
+
+
+def asked(driver, client):
+    """What it asked at the launch: a lookup's requests by service and path (which names the identifier), in order;
+    another kind's count (sent)."""
+    if isinstance(driver, lifecycle_drivers.Lookup):
+        return [(host, path) for host, path, _ in client.provider.scholarly.requests]
+    return sent(driver, client)
 
 
 async def inputs(driver, client, watch, name, point, marker):
@@ -292,8 +312,9 @@ async def inputs(driver, client, watch, name, point, marker):
     effect once, and nothing done before the kill is done again: what it asks at the launch is the work left, once, an
     item Zotero's import committed before the kill is not asked for again, a paper resolved before the kill is as it
     was, and the question it answers is the one it was held at, asked once. A lookup killed once its first identifier
-    has committed asks for that one again and records its outcome again, as its entry's L6 difference says (its
-    driver's `relaunched`)."""
+    has committed asks for that one again (its request, and its outbound audit row) and records its outcome again,
+    its paper's details as they were and its resolved_at, updated_at and retraction_checked_at later, as its entry's
+    L6 difference says (its driver's `relaunched`)."""
     run_id = marker["run_id"]
     let_go(driver, client, run_id)
     await ended(client, run_id)
@@ -304,19 +325,29 @@ async def inputs(driver, client, watch, name, point, marker):
                     " ORDER BY seq", run_id)]
         assert found == [("ask", marker["ask"]), ("ask_answered", marker["ask"])]
     again, applied = AGAIN[name], driver.applied
-    if point == "committed" and "L6" in CONTRACT[name].differs:
+    repeated = point == "committed" and "L6" in CONTRACT[name].differs
+    if repeated:
         again, applied = driver.relaunched
     assert await record(client, run_id) == [("succeeded", None)]
     assert plain(await driver.effect(client, run_id)) == plain(applied)
     await through(client, watch, name, run_id)
-    assert plain(await rows(client, "SELECT id, title, source_key, csl FROM materials WHERE id IN"
-                                    " (SELECT value FROM json_each(?)) ORDER BY id",
-                            json.dumps([paper for paper, *_ in marker["papers"]]))) == marker["papers"]
+    papers = await rows(client, "SELECT id, title, source_key, csl, retraction, resolved_at, updated_at,"
+                                " retraction_checked_at FROM materials WHERE id IN (SELECT value FROM json_each(?))"
+                                " ORDER BY id", json.dumps([paper for paper, *_ in marker["papers"]]))
+    assert [(paper, title, key, json.loads(csl), retraction) for paper, title, key, csl, retraction, *_ in papers] == [
+        (paper, title, key, json.loads(csl), retraction) for paper, title, key, csl, retraction, *_ in marker["papers"]]
+    # its times: written again, later, by the declared repeat; else as they were
+    assert all((now > then) if repeated else (now == then) for paper, before in zip(papers, marker["papers"])
+               for now, then in zip(paper[5:], before[5:])), (papers, marker["papers"])
     # the offer's download, a task of its own that may ask its source after the run has ended: ended first
     if (download := getattr(client.state.get("local_helper"), "download", None)) is not None:
         await asyncio.wait({download.task}, timeout=10)
         assert download.task.done()
-    assert sent(driver, client) == again
+    assert asked(driver, client) == again
+    if isinstance(driver, lifecycle_drivers.Lookup):  # each request's outbound audit row, in order
+        assert [destination for (destination,) in await rows(
+            client, "SELECT json_extract(data, '$.destination') FROM audit_log WHERE seq > ? AND event = 'outbound'"
+                    " ORDER BY seq", marker["audit"])] == [f"https://{host}:443" for host, _ in again]
     if isinstance(driver, lifecycle_drivers.ZoteroImport):
         assert [path for _, path, _ in driver.zotero.requests if driver.KEYS[0] in path] == []
     if isinstance(driver, lifecycle_drivers.Offer):  # the model's own file, from the source answered
@@ -325,25 +356,27 @@ async def inputs(driver, client, watch, name, point, marker):
 
 async def fresh(driver, client, watch, name, point, marker):
     """Item 10: the index run left ends interrupted, as its run_finished event says, and one fresh run of its project
-    embeds the passages the left run had not, each once (known by the digest of each text it sent), and every passage
-    is then marked embedded, exactly, with its vector stored."""
+    embeds the passages the left run had not, each once, in requests none of them empty (the texts it sent, by their
+    digests, as a multiset: two passages of the same text are two), and every passage, the one embedded before the
+    kill too, is then marked embedded, exactly, with one vector stored that names it."""
     run_id = marker["run_id"]
     await background_idle(client)
     [first, *after] = await rows(client, "SELECT id, status FROM runs WHERE workflow = 'index' AND project_id = ?"
                                          " ORDER BY rowid", driver.project)
     assert first == (run_id, "interrupted") and [status for _, status in after] == ["succeeded"]
-    assert [json.loads(data) for (data,) in await rows(
-        client, "SELECT data FROM run_events WHERE run_id = ? AND type = 'run_finished'", run_id)] == [
-        {"status": "interrupted"}]
+    assert [json.loads(data)["status"] for (data,) in await rows(
+        client, "SELECT data FROM run_events WHERE run_id = ? AND type = 'run_finished'", run_id)] == ["interrupted"]
     assert plain(await driver.effect(client, run_id)) == plain(driver.applied)
     stored = await asyncio.to_thread(client.state["index"]._read, lambda conn: conn.execute(
-        "SELECT passage_id, embedded, digest, (SELECT count(*) FROM vec_passages v WHERE v.rowid = r.id)"
-        " FROM index_rows r WHERE project_id = ? AND kind != 'reference' ORDER BY id", (driver.project,)).fetchall())
-    assert [(passage, embedded, vectors) for passage, embedded, _, vectors in stored] == [
-        (passage, 1, 1) for passage, *_ in stored]
-    passage_of = {mark: passage for passage, _, mark, _ in stored}
-    assert sorted(passage_of.get(digest(text)) for texts in driver.remote.indexing for text in texts) == sorted(
-        passage for passage, _, kind, embedded in marker["rows"] if kind != "reference" and embedded == 0)
+        "SELECT passage_id, embedded, digest, (SELECT group_concat(v.passage_id) FROM vec_passages v"
+        " WHERE v.rowid = r.id) FROM index_rows r WHERE project_id = ? AND kind != 'reference' ORDER BY id",
+        (driver.project,)).fetchall())
+    assert [(passage, embedded, vector) for passage, embedded, _, vector in stored] == [
+        (passage, 1, passage) for passage, *_ in stored]
+    left = {passage for passage, _, kind, embedded in marker["rows"] if kind != "reference" and embedded == 0}
+    assert driver.remote.indexing and all(driver.remote.indexing)
+    assert Counter(digest(text) for texts in driver.remote.indexing for text in texts) == Counter(
+        mark for passage, _, mark, _ in stored if passage in left)
     await through(client, watch, name, after[0][0])
 
 
@@ -351,8 +384,9 @@ RESTARTS = {"interrupted": interrupted, "rules": rules, "inputs": inputs, "fresh
 
 
 class TemporaryFileLeft(AssertionError):
-    """Item 9's gap: the archive's own temporary file, a regular file and alone, left in its chosen folder once the
-    launch has ended it interrupted, while the app runs or once it has closed."""
+    """Item 9's gap: the archive's own temporary file, the one it was writing at the kill (its name and inode), a
+    regular file and alone, left in its chosen folder once the launch has ended it interrupted, while the app runs or
+    once it has closed."""
 
 
 class SentinelLeft(AssertionError):
@@ -394,9 +428,10 @@ def left(marker, driver, path):
     assert marker["left"] == [], f"left once the child was killed (pid, parent, group, stopped): {marker['left']}"
     if not CONTRACT[driver.workflow].effect_outside:
         return
+    [[name, inode]] = marker["files"]  # the temporary file the archive was writing at the kill, by name and inode
+    assert TEMPORARY.fullmatch(name), name
     seen = [driver.while_open, folder(driver.destination)]
-    assert all(found == [] or len(found) == 1 and found[0][1] and TEMPORARY.fullmatch(found[0][0]) for found in seen), \
-        seen
+    assert all(found in ([], [(name, True, inode)]) for found in seen), (seen, marker["files"])
     if any(seen):
         raise TemporaryFileLeft(seen)
 
@@ -449,14 +484,17 @@ async def test_killed_once_its_stop_is_answered(name, tmp_path):
         assert await rows(client, "SELECT attempts FROM runs WHERE id = ?", run_id) == [(at_kill["attempts"],)]
         assert sorted(r for (r,) in await rows(client, "SELECT id FROM budget_reservations WHERE run_id = ?",
                                                run_id)) == sorted(at_kill["reservations"])
-        written = [(kind, json.loads(data)) for kind, data in await rows(
-            client, "SELECT type, data FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq", run_id,
-            at_kill["seq"])]
+        fixed = {"model_attempt": ("step", "attempt", "body", "outcome", "charge", "dispatched"),
+                 "run_finished": ("status",)}  # the fields recovery and the ending fix
+        written = [(kind, {key: data.get(key) for key in fixed[kind]}) if kind in fixed else (kind, data)
+                   for kind, data in [(kind, json.loads(data)) for kind, data in await rows(
+                       client, "SELECT type, data FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq", run_id,
+                       at_kill["seq"])]]
         out = [json.loads(data) for (data,) in await rows(
             client, "SELECT data FROM run_events WHERE run_id = ? AND type = 'dispatch' ORDER BY seq", run_id)]
-        assert written == [*[("model_attempt", {**call, "outcome": "interrupted", "dispatched": None,
-                                                "charge": "unknown"}) for call in out],
-                           ("run_finished", {"status": "cancelled"})]
+        assert written == [*[("model_attempt", {"step": call["step"], "attempt": call["attempt"], "body": call["body"],
+                                                "outcome": "interrupted", "charge": "unknown", "dispatched": None})
+                             for call in out], ("run_finished", {"status": "cancelled"})]
         assert len(out) == bool(held)
         # the index runs a launch asks for (a memory record's embedding) call the helper on this Mac: not this run
         assert await rows(client, "SELECT event, data FROM audit_log WHERE seq > ? AND (event != 'outbound' OR"

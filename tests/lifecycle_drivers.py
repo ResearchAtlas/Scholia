@@ -439,19 +439,24 @@ class Lookup(Local):
     still to come (MockScholarly's hold), or, with the `last` hold, at Crossref's, whose answer goes to the lookup's
     write. With the `committed` hold (G1d: a lookup commits as it goes), the file names SECOND first, which OpenAlex
     has: its paper resolves and commits, and the run is held at Crossref's request for this one. Its effect is where
-    each of its papers resolved, and the steps that recorded resolving it."""
+    each of its papers resolved and the resolved steps recorded for it, then the run's resolved steps in all."""
     workflow, holds = "lookup", ("last", "committed")
+    FIRST = [("openalex:W0000000001", 1)]  # the committed hold's first paper, its key from openalex_work's id
+    # Its DOI's requests (G1d: what a launch after a kill at the hold point asks again, by service and path)
+    ASKED = [("api.openalex.org", f"/works/doi:{DOI}"), ("api.crossref.org", f"/works/{DOI}")]
     # What a launch after a kill at the committed hold asks and leaves (its entry's L6 difference): the identifier
     # committed before the kill asked for again, its outcome recorded again, with the rest of the work.
-    relaunched = (3, [(f"doi:{DOI}", 1), ("openalex:W0000000001", 2)])
+    relaunched = ([("api.openalex.org", f"/works/doi:{SECOND}"), *ASKED],
+                  [(f"doi:{DOI}", 1), ("openalex:W0000000001", 2), ("resolved", 3)])
 
     @property
     def committed(self):
-        return [("openalex:W0000000001", 1)] if self.hold == "committed" else []  # openalex_work's id
+        return [*self.FIRST, ("resolved", 1)] if self.hold == "committed" else []
 
     @property
     def applied(self):
-        return [(f"doi:{DOI}", 1), *self.committed]
+        first = self.FIRST if self.hold == "committed" else []
+        return [(f"doi:{DOI}", 1), *first, ("resolved", 1 + len(first))]
 
     def provider(self):
         return MockProvider(scholarly=MockScholarly(openalex={SECOND: openalex_work(SECOND, "A First Resolved Title")},
@@ -471,11 +476,14 @@ class Lookup(Local):
         self.scholarly.hold.set()
 
     async def effect(self, client, run_id):
-        return await rows(client, "SELECT source_key, (SELECT count(*) FROM run_events WHERE run_id = ? AND type ="
-                                  " 'step_finished' AND json_extract(data, '$.outcome') = 'resolved'"
-                                  " AND json_extract(data, '$.material_id') = m.id) FROM materials m"
-                                  " WHERE id IN (SELECT value FROM json_each(?)) AND source_key IS NOT NULL"
-                                  " ORDER BY source_key", run_id, json.dumps(self.papers))
+        papers = await rows(client, "SELECT source_key, (SELECT count(*) FROM run_events WHERE run_id = ? AND type ="
+                                    " 'step_finished' AND json_extract(data, '$.outcome') = 'resolved'"
+                                    " AND json_extract(data, '$.material_id') = m.id) FROM materials m"
+                                    " WHERE id IN (SELECT value FROM json_each(?)) AND source_key IS NOT NULL"
+                                    " ORDER BY source_key", run_id, json.dumps(self.papers))
+        [(resolved,)] = await rows(client, "SELECT count(*) FROM run_events WHERE run_id = ? AND type = 'step_finished'"
+                                           " AND json_extract(data, '$.outcome') = 'resolved'", run_id)
+        return papers + ([("resolved", resolved)] if resolved else [])
 
     def owners(self, client):
         return {"project": Owner(client, "project", self.project), "paper": Owner(client, "material", self.paper)}

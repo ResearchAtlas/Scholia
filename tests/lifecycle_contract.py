@@ -129,11 +129,15 @@ CONTRACT = dict(
     lookup=Kind(kind="background", owners=("project",), sends=True, restart="inputs", pays=False, path=_LOCAL,
                 ending=False, details="materials", label="settings.workflowLookup", records=("material_ids",),
                 effect_outside=False,
-                differs={"L6": "a launch after a crash looks its identifiers up from the first again: one whose outcome"
-                               " committed before the crash is asked for again and its outcome recorded again, filling"
-                               " nothing more, though its paper's resolved_at and updated_at are written again, later"
-                               " (backend/materials.py:636-648, backend/materials.py:681-700,"
-                               " backend/materials.py:916-922)"},
+                differs={"L6": "a launch after a crash looks its identifiers up from the first again: one whose"
+                               " outcome committed before the crash is asked for again (its request and its outbound"
+                               " audit row again) and its outcome recorded again, and its paper's resolved_at,"
+                               " updated_at and retraction_checked_at are written again, later, with what the source"
+                               " answers (the test's, unchanged, fills nothing more); a graceful restart at the same"
+                               " point repeats it too, its run left running by the shutdown"
+                               " (backend/materials.py:636-648,"
+                               " backend/materials.py:681-700, backend/materials.py:884-886,"
+                               " backend/materials.py:916-922, backend/outbound_gate.py:1020, backend/runs.py:2820)"},
                 driver="Lookup", kill=("hold", "committed", "stopped")),
     index=Kind(kind="background", owners=("project",), sends=False, restart="fresh", pays=False, path=_LOCAL,
                ending=True, details="materials", label="settings.workflowIndex", records=(), effect_outside=False,
