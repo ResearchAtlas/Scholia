@@ -149,8 +149,10 @@ def settle_left_open(conn, run_id: str | None = None) -> int:
     Called at startup, before any run of this process reserves; and with run_id, for
     that run alone, by every ending of a background run of the kinds that reserve (a title,
     a memory extraction, a citation check: runs.Harness._finish_background), whose earlier
-    ending may have failed with one open. Local work and Retry's retirement end through other
-    writers and hold no reservation."""
+    ending may have failed with one open. Local work holds no reservation, so nothing is
+    settled for it: it ends through _finish_local, or through _finish_background when a Stop or
+    a revocation ends it before its handler began or a cancellation ends its handler; Retry's
+    retirement holds none either."""
     cursor = conn.execute(
         "UPDATE budget_reservations SET status = 'settled', settled_usd = estimate_usd, basis = 'estimated',"
         " settled_at = ? WHERE status = 'open' AND (? IS NULL OR run_id = ?)",
