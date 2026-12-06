@@ -2384,7 +2384,8 @@ async def general_of(client):
 
 
 async def test_a_full_backups_copy_marks_the_archive_runs_waiting_behind_it_and_nothing_else(tmp_path, monkeypatch):
-    folder, kept, finished, other, empty = tmp_path / "chosen", tmp_path / "kept", *(str(uuid.uuid4()) for _ in range(3))
+    folder, kept = tmp_path / "chosen", tmp_path / "kept"
+    finished, other, empty = (str(uuid.uuid4()) for _ in range(3))
     folder.mkdir()
     kept.mkdir()
     reached, release = held_at(monkeypatch, "_staging")  # the first full backup, holding backups_lock before its copy
@@ -2444,8 +2445,8 @@ async def test_a_full_backup_written_with_no_run_marks_its_copy_all_the_same(tmp
     async with started(tmp_path / "data") as client:
         db, general = client.state["db"], await general_of(client)
         await asyncio.to_thread(db.write, lambda conn: conn.execute(
-            "INSERT INTO runs (id, project_id, kind, workflow, inputs) VALUES (?, ?, 'background', 'project_export', ?)",
-            (waiting, general, json.dumps({"destination": str(kept)}))))
+            "INSERT INTO runs (id, project_id, kind, workflow, inputs)"
+            " VALUES (?, ?, 'background', 'project_export', ?)", (waiting, general, json.dumps({"destination": str(kept)}))))
         result = await asyncio.to_thread(backups_module._full_backup, db, kept, None, client.state["archives"])
         [(live,)] = await rows(client, "SELECT json_extract(inputs, '$.restored') FROM runs WHERE id = ?", waiting)
     assert copied_runs(Path(result["file"]), tmp_path / "copy.sqlite3")[waiting] == ("running", 1) and live is None
@@ -2488,7 +2489,8 @@ async def test_a_marked_run_whose_inputs_do_not_decode_ends_saying_nothing_of_a_
     marked, unmarked, calls = str(uuid.uuid4()), str(uuid.uuid4()), []
     monkeypatch.setattr(backups_module, "_start_removal", lambda *args: calls.append(args))
     async with started(tmp_path / "data") as client:
-        db, general, ending = client.state["db"], await general_of(client), client.state["harness"].endings["full_backup"]
+        db, general = client.state["db"], await general_of(client)
+        ending = client.state["harness"].endings["full_backup"]
         await asyncio.to_thread(db.write, lambda conn: conn.executemany(  # valid JSON, its text not UTF-8
             "INSERT INTO runs (id, project_id, kind, workflow, inputs)"
             " VALUES (?, ?, 'background', 'full_backup', CAST(? AS TEXT))",

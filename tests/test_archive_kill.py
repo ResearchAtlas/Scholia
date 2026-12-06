@@ -417,7 +417,8 @@ async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_remov
             with pytest.MonkeyPatch.context() as patch:  # B's launch is limited; a second restore from there fails
                 async with started(second, setup=False) as two:
                     patch.setattr(backups_module, "_commit_journal", failing)
-                    assert (await two.post("/api/backups/restore", json={"file": copy.result["file"]})).status_code == 500
+                    retried = await two.post("/api/backups/restore", json={"file": copy.result["file"]})
+                    assert retried.status_code == 500
             assert not journal.exists()  # put back, the first restore's database in place: nothing left to finish
             async with started(second, setup=False) as two:  # the next launch opens it as its own and starts its runs
                 await run_finished(two, export)
