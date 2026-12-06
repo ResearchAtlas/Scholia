@@ -238,10 +238,11 @@ def calls_to(source, name):
     return found
 
 
-# What a crash left open is settled at its estimate by recovery, for every run, and by a start that ends a run revoked or
-# stopped in its record (Harness._background's end, the recorded Stop), for that run alone: those two calls, no other.
+# What a crash left open is settled at its estimate by recovery, for every run, and by a background run's cancelled ending
+# (Harness._background's end_cancelled: at a start that finds it revoked or stopped in its record, the recorded Stop, or
+# for a Cancel), for that run alone: those two calls, each there, and no other.
 LEFT_OPEN = {(("recover", "record"), "spending.settle_left_open(conn)"),
-             (("_background", "end"), "spending.settle_left_open(conn, active.run_id)")}
+             (("_background", "end_cancelled"), "spending.settle_left_open(conn, active.run_id)")}
 
 
 def recorder_problems(sources):
@@ -254,7 +255,9 @@ def recorder_problems(sources):
                     problems.append(f"{name}:{line} calls {callee} outside {allowed}")
         for chain, line, text in calls_to(source, "settle_left_open"):
             if name != "runs.py" or (chain, text) not in LEFT_OPEN:
-                problems.append(f"{name}:{line} calls settle_left_open, but as recovery or a stopped run's start does")
+                problems.append(f"{name}:{line} calls settle_left_open, but as recovery or a cancelled ending does")
+    found = {(chain, text) for chain, _, text in calls_to(sources["runs.py"], "settle_left_open")}
+    problems += [f"runs.py: no {text} in {'.'.join(chain)}" for chain, text in sorted(LEFT_OPEN - found)]
     runs = ast.parse(sources["runs.py"])
     record = next(n for n in ast.walk(runs) if isinstance(n, ast.FunctionDef) and n.name == "_record_attempts")
     close = next(n for n in ast.walk(runs) if isinstance(n, ast.FunctionDef) and n.name == "_close_call")
@@ -293,13 +296,15 @@ def test_the_recorder_check_finds_a_second_settlement_and_a_sticky_flag():
     assert any("sets a dispatched flag" in p for p in problems)
     planted = {**sources, "app.py": sources["app.py"] + "\nfrom backend.spending import settle_left_open\n"}
     assert any(p.startswith("app.py") for p in recorder_problems(planted))
-    handler = "_close_call(conn, call, self.data_dir)  # a background run's notices are recorded, never streamed"
+    handler = "_close_call(conn, call, self.data_dir)  # first, as its attempts say, never at estimate by end_cancelled"
     assert sources["runs.py"].count(handler) == 1
-    # a call with no run filter in _background's cancel handler, and the start's own call made for every run
+    # a call with no run filter in _background's cancel handler, and the cancelled ending's own call made for every run
     for planted in (sources["runs.py"].replace(handler, handler + "\n                spending.settle_left_open(conn)"),
                     sources["runs.py"].replace("spending.settle_left_open(conn, active.run_id)",
                                                "spending.settle_left_open(conn)")):
         assert any("calls settle_left_open" in p for p in recorder_problems({**sources, "runs.py": planted}))
+    gone = sources["runs.py"].replace("if spending.settle_left_open(conn, active.run_id):", "if False:")  # an allowed
+    assert any(p.startswith("runs.py: no ") for p in recorder_problems({**sources, "runs.py": gone}))  # site taken out
     old = "_record_attempts(conn, call, _running(conn, call.run_id))"
     assert old in sources["runs.py"]
     unrecorded = {**sources, "runs.py": sources["runs.py"].replace(old, "spending.release(conn, call.reservation_id)")}
