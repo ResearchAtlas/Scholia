@@ -38,6 +38,7 @@ import ctypes
 import dataclasses
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -59,7 +60,7 @@ from test_local_helper import Fake
 from test_search import Remote
 
 ROOT = Path(__file__).resolve().parents[1]
-CHILD = Path(__file__).with_name("lifecycle_child.py")
+CHILD = Path(__file__).resolve().with_name("lifecycle_child.py")
 TIMEOUT = 60  # each child's, in seconds (item 3)
 
 
@@ -78,8 +79,11 @@ def in_session(session):
     return found
 
 
-class LeftRunning(AssertionError):
-    """A process the child started, still running 3 s after the child ended."""
+def command_of(pid):
+    """A process's command, as ps shows it."""
+    command = ["/bin/ps", "-o", "command=", "-p", str(pid)]
+    with allow_command(*command):
+        return subprocess.run(command, capture_output=True, text=True).stdout.strip()
 
 
 @contextlib.contextmanager
@@ -88,8 +92,8 @@ def child_of(path, name, point):
     reading's child and its sentinel make a group of their own there; the stand-in helper is its child). However the
     block ends (the child's own end, a timeout, a failure), the child is killed if it still runs, and its session is
     given 3 s to end; what is left of it then is killed, so no process outlives the block, and kept as `left`
-    (pid, parent, process group, stopped) for the test to fail on once its other checks have run. A process is taken
-    for the session's only while it is in it and is not its leader: no other process can join a session."""
+    (pid, parent, stopped, command) for the test to fail on once its other checks have run. A process is taken for the
+    session's only while it is in it and is not its leader: no other process can join a session."""
     command = [sys.executable, str(CHILD), str(path), name, point]
     with allow_command(*command):
         child = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -104,7 +108,7 @@ def child_of(path, name, point):
         deadline = time.monotonic() + 3
         while (left := in_session(child.pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
-        child.left = [(pid, info.ppid, info.pgid, info.status == reading._SSTOP) for pid in left
+        child.left = [(pid, info.ppid, info.status == reading._SSTOP, command_of(pid)) for pid in left
                       if (info := reading._info(pid)) is not None]
         for pid in left:
             with contextlib.suppress(OSError):
@@ -239,9 +243,16 @@ def let_go(driver, client, run_id):
         driver.release()
 
 
+# What the work left at the hold point asks, once, at the launch: a reading's child started again; the lookup's
+# OpenAlex request, whose answer the kill cut off, and Crossref's; the offer's download from its source once answered;
+# the second Zotero item's record and attachments. A merge makes no request: its question, asked once, is in its effect.
+AGAIN = {"extract": 1, "lookup": 2, "model_offer": 1, "merge": None, "zotero_import": 2}
+
+
 async def inputs(driver, client, watch, name, point, marker):
     """Item 8: started again from its inputs, it ends once in this launch (its terminal write is this launch's) with its
-    effect once."""
+    effect once, and nothing done before the kill is done again: what it asks at the launch is the work left, once, and
+    an item Zotero's import committed before the kill is not asked for again."""
     run_id = marker["run_id"]
     let_go(driver, client, run_id)
     await ended(client, run_id)
@@ -250,6 +261,9 @@ async def inputs(driver, client, watch, name, point, marker):
     assert await record(client, run_id) == [("succeeded", None)]
     assert plain(await driver.effect(client, run_id)) == plain(driver.applied)
     await through(client, watch, name, run_id)
+    assert sent(driver, client) == AGAIN[name]
+    if isinstance(driver, lifecycle_drivers.ZoteroImport):
+        assert [path for _, path, _ in driver.zotero.requests if driver.KEYS[0] in path] == []
 
 
 async def fresh(driver, client, watch, name, point, marker):
@@ -269,7 +283,16 @@ RESTARTS = {"interrupted": interrupted, "rules": rules, "inputs": inputs, "fresh
 
 
 class TemporaryFileLeft(AssertionError):
-    """Item 9: a file left in an archive's chosen folder once the launch has ended it interrupted."""
+    """Item 9's gap: the archive's own temporary file, alone, left in its chosen folder once the launch has ended it
+    interrupted."""
+
+
+class SentinelLeft(AssertionError):
+    """The defect GAPS declares: a reading's sentinel, alone, left once the child was killed: stopped, its parent
+    launchd, its command the reading stub's."""
+
+
+TEMPORARY = re.compile(r"\.scholia-[\w-]+\.zip\.[0-9a-f]{8}\.tmp")  # backups._write_zip's name for a file it writes
 
 
 # Gaps, each a strict expected failure until it is closed, raised once the scenario's other checks have passed (left):
@@ -282,7 +305,7 @@ SENTINEL_LEFT = ("a reading's child ends at its stdin's end while the killed app
 GAPS = {**{(name, "hold"): (TemporaryFileLeft, "a killed archive leaves its temporary file in the chosen folder:"
                                                 " PR 75 removes it at the launch")
            for name, entry in CONTRACT.items() if entry.effect_outside},
-        ("extract", "hold"): (LeftRunning, SENTINEL_LEFT)}
+        ("extract", "hold"): (SentinelLeft, SENTINEL_LEFT)}
 
 
 def gap(case, *values):
@@ -292,12 +315,17 @@ def gap(case, *values):
         else pytest.param(*values)
 
 
-def left(marker, driver):
-    """Last in each scenario: nothing the child started outlived it, and nothing is left in an archive's folder."""
-    if marker["left"]:
-        raise LeftRunning(f"left running once the child was killed (pid, parent, group, stopped): {marker['left']}")
-    if CONTRACT[driver.workflow].effect_outside and (found := sorted(p.name for p in driver.destination.iterdir())):
+def left(marker, driver, path):
+    """Last in each scenario: nothing the child started outlived it, and nothing is left in an archive's folder; the
+    gaps GAPS declares, each exactly as it is, raise their own error."""
+    stub = f"{sys.executable} {CHILD.with_name('reading_stub.py')} hold {path / 'held'}"
+    if [(ppid, stopped, command) for _, ppid, stopped, command in marker["left"]] == [(1, True, stub)]:
+        raise SentinelLeft(marker["left"])
+    assert marker["left"] == [], f"left once the child was killed (pid, parent, stopped, command): {marker['left']}"
+    found = sorted(p.name for p in driver.destination.iterdir()) if CONTRACT[driver.workflow].effect_outside else []
+    if len(found) == 1 and TEMPORARY.fullmatch(found[0]):
         raise TemporaryFileLeft(found)
+    assert found == []
 
 
 @pytest.mark.asyncio
@@ -320,7 +348,7 @@ async def test_killed(name, point, tmp_path, monkeypatch):
         await RESTARTS[entry.restart](driver, client, watch, name, point, marker)
         await nothing_left(client, marker["run_id"])
     held_or_finished(watches)
-    left(marker, driver)
+    left(marker, driver, tmp_path)
 
 
 @pytest.mark.asyncio
@@ -329,7 +357,10 @@ async def test_killed_once_its_stop_is_answered(name, tmp_path):
     """Item 15: killed once a Stop on its held run has been answered without an error, its own end not committed (its
     final writes failing, so the answer reads it held by nothing): the launch ends it cancelled, researcher, with no
     call and nothing sent, nothing applied but what had committed before the Stop, and its call out settled at its
-    estimate."""
+    estimate. It ends as the launch's start reads it (Harness._background's read of the Stop in its record), before
+    any step: its attempts and reservations are those of the kill, the launch writes it no event but recovery's record
+    of its call out and its end, and no audit row of a request off this Mac (one refused by its dispatch check would
+    write one)."""
     marker = killed(tmp_path, name, "stopped")
     run_id, held = marker["run_id"], marker["held"]
     assert marker["answer"] == {"run_id": run_id, "status": "interrupted"}
@@ -341,10 +372,20 @@ async def test_killed_once_its_stop_is_answered(name, tmp_path):
         assert plain(await driver.effect(client, run_id)) == plain(marker["committed"])
         if held:
             assert await reservation(client, held) == await estimated(client, held)
+        at_kill = marker["at_kill"]
+        assert await rows(client, "SELECT attempts FROM runs WHERE id = ?", run_id) == [(at_kill["attempts"],)]
+        assert sorted(r for (r,) in await rows(client, "SELECT id FROM budget_reservations WHERE run_id = ?",
+                                               run_id)) == sorted(at_kill["reservations"])
+        written = await rows(client, "SELECT type FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq", run_id,
+                             at_kill["seq"])
+        assert [kind for (kind,) in written] == [*(["model_attempt"] if held else []), "run_finished"]
+        # the index runs a launch asks for (a memory record's embedding) call the helper on this Mac: not this run
+        assert await rows(client, "SELECT event, data FROM audit_log WHERE seq > ? AND (event != 'outbound' OR"
+                                  " json_extract(data, '$.kind') != 'local_helper')", at_kill["audit"]) == []
         await through(client, watch, name, run_id)
         await nothing_left(client, run_id)
     held_or_finished(watches)
-    left(marker, driver)
+    left(marker, driver, tmp_path)
 
 
 @pytest.mark.parametrize("name", [gap(("extract", "hold"), "extract"), "index"])
@@ -363,8 +404,7 @@ def test_a_child_past_its_timeout_is_killed_and_leaves_no_process(name, tmp_path
             waited(child, 0.1)
     assert child.returncode == -signal.SIGKILL
     assert in_session(child.pid) == []
-    if child.left:
-        raise LeftRunning(child.left)
+    left({"left": child.left}, driver_of(name), tmp_path)
 
 
 def kill_problems(contract, unrecorded, unstopped):

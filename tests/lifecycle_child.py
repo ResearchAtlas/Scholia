@@ -9,7 +9,8 @@ doubles only, behind the tests' network block, to POINT (the kill points of test
 - recorded: a run that calls a model, its held reply let go, at its terminal write (the answer's commit,
   Harness._finish_background): its steps recorded, its final record not;
 - stopped: once a Stop on the held run has been answered, its final writes failing as when the process ends inside
-  them (test_lifecycle_contract.ends_with_the_process), so its own end has not committed;
+  them (test_lifecycle_contract.ends_with_the_process), so its own end has not committed; it reports the run's
+  attempts, its last event, its reservations and the last audit row then;
 - never: the hold point, where it says so and stays until it is killed (the timeout's proof).
 There it writes PATH/point.json (written beside it and renamed, so it is read whole) with the run's id, what it had
 committed at the hold point, its step's reservation, the driver's state the parent's launch needs, and every network
@@ -47,7 +48,7 @@ import lifecycle_drivers  # noqa: E402
 from backend import reading  # noqa: E402
 from lifecycle_contract import CONTRACT  # noqa: E402
 from network_guard import allow_command  # noqa: E402
-from test_lifecycle_contract import ends_with_the_process, held_run  # noqa: E402
+from test_lifecycle_contract import ends_with_the_process, held_run, rows  # noqa: E402
 
 PATH, NAME, POINT = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 
@@ -100,7 +101,13 @@ async def main():
             ends_with_the_process(harness, run_id)
             answer = await client.post(f"/api/runs/{run_id}/cancel")
             assert answer.status_code == 200, answer.text  # answered without an error
-            kill({**marker, "answer": answer.json()})
+            [(attempts, seq, audit)] = await rows(
+                client, "SELECT attempts, (SELECT coalesce(max(seq), -1) FROM run_events WHERE run_id = runs.id),"
+                        " (SELECT coalesce(max(seq), 0) FROM audit_log) FROM runs WHERE id = ?", run_id)
+            spent = [reservation for (reservation,) in await rows(
+                client, "SELECT id FROM budget_reservations WHERE run_id = ?", run_id)]
+            kill({**marker, "answer": answer.json(),
+                  "at_kill": {"attempts": attempts, "seq": seq, "audit": audit, "reservations": spent}})
         else:
             assert POINT == "never", POINT
             say(marker)
