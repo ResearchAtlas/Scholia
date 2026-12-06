@@ -14,6 +14,8 @@ A driver gives:
   scenario will delete, for a driver that sets one up only when it is needed (the agent's memory record);
 - start(client) -> run id: starts the run and returns once it is held at its hold point (a model kind: its model
   request has reached the provider);
+- answers(provider), for a kind a launch calls again (its entry's restart is rules): gives provider the reply its call
+  gets, held until released; start sets it on the app's, and G1d on the provider of the launch after a kill;
 - release(): lets the held reply go (a model kind's reporting COST), or answers the held question;
 - effect(client, run_id): what the run applied, and what it recorded applying, [] when nothing; `applied` is what
   a success applies, once, and `committed` what it has applied at its hold point (a kind that commits as it goes);
@@ -210,8 +212,11 @@ class Title(Driver):
         await set_project(client, self.project, {"memory.enabled": False})
         self.conversation = (await client.post("/api/conversations", json={"project_id": self.project})).json()["id"]
 
+    def answers(self, provider):
+        provider.title_replies.append(lambda body: self.held(provider.answer("A generated title", cost=COST)))
+
     async def start(self, client):
-        self.provider.title_replies.append(lambda body: self.held(self.provider.answer("A generated title", cost=COST)))
+        self.answers(self.provider)
         await send(client, self.conversation)
         return await self.reached(client)
 
@@ -242,9 +247,12 @@ class Memory(Cited):
         await self.papered(client, memory_on=True)
         await self.remembered(client)
 
-    async def start(self, client):
-        self.provider.memory_replies.append(lambda body: self.held(self.provider.answer(
+    def answers(self, provider):
+        provider.memory_replies.append(lambda body: self.held(provider.answer(
             json.dumps({"records": [CANDIDATE]}), cost=COST)))
+
+    async def start(self, client):
+        self.answers(self.provider)
         await send(client, self.conversation, QUESTION)
         return await self.reached(client)
 
@@ -275,8 +283,11 @@ class CitationCheck(Cited):
         [(self.citation,)] = await rows(client, "SELECT id FROM citations WHERE owner_id = ?", self.turn)
         self.applied = [(self.citation, "unsupported")]  # the answer's own check found it supported
 
+    def answers(self, provider):
+        provider.verdicts = lambda body: self.held(provider.answer("1: unsupported", cost=COST))
+
     async def start(self, client):
-        self.provider.verdicts = lambda body: self.held(self.provider.answer("1: unsupported", cost=COST))
+        self.answers(self.provider)
         response = await client.post("/api/citations/check", json={"run_id": self.turn})
         assert response.status_code == 202, response.text
         return await self.reached(client)
