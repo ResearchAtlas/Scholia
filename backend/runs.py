@@ -705,24 +705,32 @@ class Harness:
         running with none, of a kind a launch would start again (not STOP_NOT_RECORDED; read first,
         so any other run takes no write), then asks whoever holds the run now (one a kick,
         start_again or a resume took meanwhile; one taken after reads the Stop as it starts,
-        _background), and only then waits and replies; if that write fails the reply is an error,
-        never cancelling. A run held by nothing is asked nothing more: the reply is how it reads,
-        interrupted, and its next start ends it. A turn's Stop is written with its final record
-        only. Repeating it is safe; a finished run is left as it is. S1-33 (PR 52 cycle 5,
+        _background), and only then waits and replies; if that write fails while the Stop is still to
+        record, the reply is an error, never cancelling (once another Cancel or a revocation recorded a
+        reason, or the run ended, meanwhile, it is the ordinary reply). A run held by nothing is asked
+        nothing more: the reply is how it reads, interrupted, and its next start ends it. A turn's Stop is
+        written with its final record only. Repeating it is safe; a finished run is left as it is. S1-33 (PR 52 cycle 5,
         B1): the run is marked stopped before any await, one that had ended too
         (a Stop from another window after its answer committed), so no waiting message starts on its own after it
         meanwhile; the mark goes again for no such run.
 
         What it promises: for a background run of a kind a launch starts again, whose record exists when the Cancel
         arrives, once the Cancel is answered without an error, one of two things holds. Either the run ended as it had
-        itself decided (the reply says succeeded, failed or interrupted): that ending stands, and local work with no
-        effect left to apply ends so even when the Stop reached its record first. Or the Stop is in the run's record, or
-        the run has ended cancelled: that run is never started again, its final record applies no effect, no model
-        request of it is admitted, it begins nothing new once its holder has heard, and whichever record ends it settles
-        what it had left open. The Stop is on that run only. A later event still records a new run for the same paper as
-        after any other ending: a reading that commits later brings the paper's lookup, a launch reads an outdated paper
-        again, an item imported again asks its merge question again. A revocation recorded while the run is still
-        running replaces the Stop's reason; the run still ends cancelled and is not started again."""
+        itself decided (the reply says succeeded or failed, or interrupted for an ending of its own: its attempts used
+        up, a Zotero import the closing app refused, or retired by Retry): that ending stands, and local work with no
+        effect left to apply ends so even when the Stop reached its record first. Or the Stop is in the run's record (a
+        run nothing holds then reads interrupted), or the run has ended cancelled: that run is never started again, its
+        final record applies no effect, no model request of it is admitted, it begins nothing new once its holder has
+        heard, and whichever record ends it settles what it had left open. What was already under way when the Stop
+        landed may still complete, as with a Stop before it was recorded: a request the gate had already admitted, a
+        write already handed to the database (a lookup's outcome write among them), an item already committed, a
+        download already handed to the helper; and a restore puts the record back as its backup had it. The Stop is on
+        that run only. A later event still records a new run for the same paper as after any other ending: a reading
+        that commits later brings the paper's lookup, a launch reads an outdated paper again, an item imported again
+        asks its merge question again. A revocation recorded before the Stop leaves it nothing to write: the run is
+        stopped by its revocation, with the same guarantees (it ends cancelled, is never started again, no request of it
+        is admitted). One recorded while the run is still running after the Stop replaces the Stop's reason; the run
+        still ends cancelled and is not started again."""
         self.stopped.add(run_id)
         active = self.registry.runs.get(run_id)
         stopping = active is not None and active.task is None  # held, its task to come: read now, it may start soon
