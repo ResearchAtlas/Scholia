@@ -339,6 +339,7 @@ async def test_a_run_finishes_from_its_recorded_step_with_no_model_call_after_a_
                                                                  "status": "confirmed", "span": "interviews it is",
                                                                  "replaces": ""}]), run))
         await asyncio.to_thread(client.state["db"].write, uncommitted)
+        client.state["harness"].registry.finished.discard(run)  # a new process has finished nothing
         before = len(provider.extractions)
         await client.state["harness"].start_again(run)
         await background_idle(client)

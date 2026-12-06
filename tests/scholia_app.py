@@ -420,7 +420,7 @@ async def background_idle(client, timeout=5.0):
     deadline = asyncio.get_running_loop().time() + timeout
     while True:
         await asyncio.sleep(0)
-        busy = [a for a in harness.registry.runs.values() if a.kind == "background"]
+        busy = [a for a in list(harness.registry.runs.values()) if a.kind == "background"]  # changed on other threads
         if busy:
             try:  # a test may have made the database refuse reads: then none is taken for waiting
                 asking = await asyncio.to_thread(harness.db.read, lambda conn: {r for (r,) in conn.execute(
@@ -434,6 +434,39 @@ async def background_idle(client, timeout=5.0):
         if asyncio.get_running_loop().time() > deadline:
             raise AssertionError("background work did not finish")
         await asyncio.sleep(0.01)
+
+
+@contextlib.contextmanager
+def answer_runs_wait_for_the_close(start=True):
+    """Hold back the runs an answer's commit records (its title run, its memory extraction) until the app closes, as
+    if it closed right after that commit: each stays held with its task to come, so it reads running and no kick starts
+    it, then starts as the shutdown begins, stopped for it (backend/runs.py Harness._start_answer_runs while closing):
+    it sends nothing, and is left running for the next launch, or ends as a Cancel or revocation that came first
+    asks. With start false none starts at all, as if the process ended there: each is left recorded running, with what
+    a Cancel or revocation wrote in its record, and what one asked of it in memory goes with the process."""
+    from backend.runs import Harness
+    real_start, real_shutdown, closing = Harness._start_answer_runs, Harness.shutdown, {}
+
+    async def start_at_the_close(self, claim):
+        if claim.run_id not in self.registry.finished:  # its commit did not commit: let go at once, as ever
+            return await real_start(self, claim)
+        if not start:
+            return
+
+        async def later():
+            await closing.setdefault(self, asyncio.Event()).wait()
+            await real_start(self, claim)
+        self._detach(later())  # a detached task: the shutdown waits for it
+
+    async def shutdown(self, *args, **kwargs):
+        closing.setdefault(self, asyncio.Event()).set()
+        return await real_shutdown(self, *args, **kwargs)
+
+    Harness._start_answer_runs, Harness.shutdown = start_at_the_close, shutdown
+    try:
+        yield
+    finally:
+        Harness._start_answer_runs, Harness.shutdown = real_start, real_shutdown
 
 
 async def run_finished(client, run_id, timeout=15.0):

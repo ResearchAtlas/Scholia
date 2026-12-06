@@ -14,7 +14,7 @@ import json
 import pytest
 
 from backend.db import new_id
-from scholia_app import MockProvider, background_idle, declare, events, send, started
+from scholia_app import MockProvider, answer_runs_wait_for_the_close, background_idle, declare, events, send, started
 
 pytestmark = pytest.mark.asyncio
 
@@ -149,15 +149,17 @@ async def test_a_title_run_in_a_project_locked_meanwhile_sends_nothing(tmp_path)
     async with started(tmp_path / "data", provider) as client:
         project = (await client.post("/api/projects", json={"name": "Review"})).json()["id"]
         conversation = (await client.post("/api/conversations", json={"project_id": project})).json()["id"]
-        db = client.state["db"]
-        real = client.state["harness"].kick_background
+        db, harness = client.state["db"], client.state["harness"]
+        real = harness._ended
 
-        async def lock_first():  # the lock lands, in the record, before the title run starts
-            await asyncio.to_thread(db.write, lambda conn: conn.execute(
-                "UPDATE projects SET review_lock = 1, sensitivity = 'local_only' WHERE id = ?", (project,)))
-            await real()
+        async def lock_first(active, fn):  # the lock lands, in the record, before the title run starts: once the
+            final = await real(active, fn)  # answer's commit has returned, before the runs it recorded start (G1f)
+            if active.kind == "turn":
+                await asyncio.to_thread(db.write, lambda conn: conn.execute(
+                    "UPDATE projects SET review_lock = 1, sensitivity = 'local_only' WHERE id = ?", (project,)))
+            return final
 
-        client.state["harness"].kick_background = lock_first
+        harness._ended = lock_first
         await send(client, conversation)
         await background_idle(client)
         assert provider.titles == []
@@ -194,20 +196,21 @@ async def router_set(client):
 async def test_a_locked_project_refuses_the_router_and_the_citation_check_before_anything_is_sent(tmp_path):
     from cited import cited, conversation_in, with_papers
     from test_search import WAGES
-    async with cited(tmp_path) as client:
-        await router_set(client)
-        project, _ = await with_papers(client, WAGES)
-        conversation = await conversation_in(client, project)
-        answered = await send(client, conversation, "What does the panel show?")  # routed by the small model
-        assert answered[-1]["status"] == "succeeded"
-        sent = len(client.provider.chats)
-        assert (await lock(client, project, venue="J")).status_code == 200
-        refused = await client.post(f"/api/conversations/{conversation}/message/stream",
-                                    json={"content": "What does the panel show?"})
-        assert (refused.status_code, refused.json()["code"]) == (403, "review_locked")
-        check = await client.post("/api/citations/check", json={"run_id": answered[0]["run_id"]})
-        assert (check.status_code, check.json()["code"]) == (403, "review_locked")
-        assert len(client.provider.chats) == sent  # neither a router, an answer nor a judge call
+    with answer_runs_wait_for_the_close():  # the answer's extraction sends nothing while the requests are counted
+        async with cited(tmp_path) as client:
+            await router_set(client)
+            project, _ = await with_papers(client, WAGES)
+            conversation = await conversation_in(client, project)
+            answered = await send(client, conversation, "What does the panel show?")  # routed by the small model
+            assert answered[-1]["status"] == "succeeded"
+            sent = len(client.provider.chats)
+            assert (await lock(client, project, venue="J")).status_code == 200
+            refused = await client.post(f"/api/conversations/{conversation}/message/stream",
+                                        json={"content": "What does the panel show?"})
+            assert (refused.status_code, refused.json()["code"]) == (403, "review_locked")
+            check = await client.post("/api/citations/check", json={"run_id": answered[0]["run_id"]})
+            assert (check.status_code, check.json()["code"]) == (403, "review_locked")
+            assert len(client.provider.chats) == sent  # neither a router, an answer nor a judge call
 
 
 async def test_a_project_locked_while_its_router_call_runs_sends_nothing_more(tmp_path):

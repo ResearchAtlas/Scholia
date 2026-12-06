@@ -10,15 +10,19 @@ with the PRs that add them; an indexing-style run's dispatch check is covered he
 """
 
 import asyncio
+import contextlib
 import json
+import sqlite3
 import time
 
 import pytest
 
 from backend import governance, openrouter, openrouter_client
 from backend.db import new_id
+from backend.db.database import DB_NAME
 from backend.runs import may_dispatch
-from scholia_app import FakeKeyring, MockProvider, background_idle, confirm_key, declare, events, send, started
+from scholia_app import (FakeKeyring, MockProvider, answer_runs_wait_for_the_close, background_idle, confirm_key,
+                         declare, events, send, started)
 
 pytestmark = pytest.mark.asyncio
 
@@ -208,24 +212,20 @@ async def test_a_title_run_while_its_project_is_tightened_stops_and_writes_no_ti
         assert (await client.get(f"/api/conversations/{conversation}")).json()["title"] is None
 
 
-async def test_a_title_run_revoked_while_it_waited_makes_no_call_even_after_a_restart(tmp_path, monkeypatch):
-    from backend.runs import Harness
+async def test_a_title_run_revoked_while_it_waited_makes_no_call_even_after_a_restart(tmp_path):
     data, keyring = tmp_path / "data", FakeKeyring()
-    real = Harness.kick_background
+    with answer_runs_wait_for_the_close(start=False):  # the title run is queued, and never starts before the app closes
+        async with started(data, keyring=keyring) as client:
+            project = await new_project(client)
+            conversation = await new_conversation(client, project)
+            await send(client, conversation)
+            assert (await set_level(client, project, "local_only")).status_code == 200
+            assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE workflow = 'title'") == [
+                ("running", "revoked")]
+    with contextlib.closing(sqlite3.connect((data / DB_NAME).as_uri() + "?mode=ro", uri=True)) as closed:
+        assert closed.execute("SELECT status, cancel_reason, attempts FROM runs WHERE workflow = 'title'"
+                              ).fetchall() == [("running", "revoked", 0)]  # as the next launch finds it, to recover
 
-    async def not_now(self):  # the title run is queued, but does not start before the app closes
-        return None
-
-    monkeypatch.setattr(Harness, "kick_background", not_now)
-    async with started(data, keyring=keyring) as client:
-        project = await new_project(client)
-        conversation = await new_conversation(client, project)
-        await send(client, conversation)
-        assert (await set_level(client, project, "local_only")).status_code == 200
-        assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE workflow = 'title'") == [
-            ("running", "revoked")]
-
-    monkeypatch.setattr(Harness, "kick_background", real)
     provider = MockProvider()
     async with started(data, provider, keyring=keyring, setup=False) as client:
         await background_idle(client)

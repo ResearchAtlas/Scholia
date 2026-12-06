@@ -10,8 +10,13 @@ kill a launch at each one's points (`kill`, G1d).
 
 The contract checks behaviour at structures M2 built, rather than building them again:
 - backend/runs.py `may_dispatch`: the one dispatch check, guarded by tests/test_dispatch_path.py.
-- backend/runs.py `Harness.record_background`, `Harness.start_local` and `Harness.record_in`: a run is held before its
-  record commits; `Harness._ended` marks it finished in the commit of its final record.
+- backend/runs.py `Harness.record_background`, `Harness.start_local`, `Harness.record_in` and the answer's commit
+  (`Harness._commit_answer`, its title and memory runs, M3 G1f): a run is held before its record commits (but one
+  `record_in` records while the app is closing, which is recorded unheld: a resume's kick starts it if it reads it,
+  and if that transaction commits after the kick has read, a later kick or the next launch does); `Harness._ended`
+  marks it finished in the commit of its final record, but a background run whose stop write in `Harness._background`
+  records it cancelled is marked once that write has returned, while it is still held (one whose stop write left it
+  running for a shutdown, and whose Cancel then came, is recorded through `_ended`, marked in that commit).
 - The four terminal writes, each writing the final status and the settled cost, with any effect, in one transaction:
   backend/runs.py `Harness._commit_answer` and `Harness._finish_turn` (turns), `Harness._finish_background` (runs that
   call a model) and `Harness._finish_local` (local work).
@@ -29,7 +34,7 @@ The fields of an entry:
 - restart: what a launch after a crash does with it unfinished: "interrupted" (it ends interrupted), "rules" (spec 6.1's
   four rules, `Harness._background`), "inputs" (its handler starts again from its inputs) or "fresh" (it ends
   interrupted and a fresh run of its project is recorded). Whichever it is, one revoked in its record ends cancelled
-  instead (backend/runs.py:566 for turns and child runs, backend/runs.py:2682 for background runs).
+  instead (backend/runs.py:566 for turns and child runs, backend/runs.py:2723 for background runs).
 - pays: whether it opens budget reservations.
 - path: the terminal writes a live run of it ends through. Recovery's own writes are not among them.
 - ending: whether its workflow has an ending in `Harness.endings`.
@@ -42,7 +47,8 @@ The fields of an entry:
   that comes after the file is published leaves it succeeded (`Harness._finish_local`).
 - differs: {behaviour: "reason (file:line)"} for any other way it differs; "writer" for a kind no backend module
   writes yet.
-- driver, kill: filled by G1b and G1d.
+- driver: its driver of the shared scenarios (tests/lifecycle_drivers.py; G1b, G1c), on every entry but the child run's;
+  kill: filled by G1d.
 Where a value is None for the child run, nothing in the code says it yet: no backend module writes one.
 """
 
@@ -78,7 +84,8 @@ _DETACHED = ("project", "source_turn")
 CONTRACT = dict(
     agent=Kind(kind="turn", owners=("project", "conversation"), sends=True, restart="interrupted", pays=True,
                path=_TURN, ending=False, details=None, label=None,
-               records=("material_ids", "memory_ids", "summary_memory"), effect_outside=False, differs={}),
+               records=("material_ids", "memory_ids", "summary_memory"), effect_outside=False, differs={},
+               driver="Agent"),
     child=Kind(kind="child", owners=("project", "conversation"), sends=True, restart="interrupted", pays=None,
                path=None, ending=False, details=None, label=None, records=(), effect_outside=False, differs={
                    "writer": "no backend module writes a child run yet (S1-27): recovery ends one with the turns"
@@ -86,38 +93,47 @@ CONTRACT = dict(
                              " (backend/runs.py:388); a tightening revokes it, as a run with no workflow"
                              " (backend/governance.py:327)"}),
     title=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL, ending=False,
-               details=None, label="settings.workflowTitle", records=(), effect_outside=False, differs={}),
+               details=None, label="settings.workflowTitle", records=(), effect_outside=False, differs={},
+               driver="Title"),
     memory=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL,
                 ending=False, details=None, label="settings.workflowMemory", records=("material_ids", "memory_ids"),
-                effect_outside=False, differs={}),
+                effect_outside=False, differs={}, driver="Memory"),
     citation_check=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL,
                         ending=False, details=None, label=None, records=("material_ids",), effect_outside=False,
-                        differs={}),
+                        differs={}, driver="CitationCheck"),
     extract=Kind(kind="background", owners=("project",), sends=False, restart="inputs", pays=False, path=_LOCAL,
                  ending=False, details="materials", label="settings.workflowExtract", records=("material_ids",),
-                 effect_outside=False, differs={}),
+                 effect_outside=False, differs={}, driver="Reading"),
     lookup=Kind(kind="background", owners=("project",), sends=True, restart="inputs", pays=False, path=_LOCAL,
                 ending=False, details="materials", label="settings.workflowLookup", records=("material_ids",),
-                effect_outside=False, differs={}),
+                effect_outside=False, differs={}, driver="Lookup"),
     index=Kind(kind="background", owners=("project",), sends=False, restart="fresh", pays=False, path=_LOCAL,
                ending=True, details="materials", label="settings.workflowIndex", records=(), effect_outside=False,
-               differs={"L3": "deleting one of its project's papers does not revoke it: its inputs name no paper, and"
+               differs={"L1": "a launch, and a restore once its database is in place, record the index runs a project"
+                              " needs held by nothing (backend/search.py:182-205) until the kick that starts background"
+                              " work holds them; nothing reads them meanwhile: a launch serves no request before that"
+                              " kick, and a restore answers every request but health, the backups list and itself 503"
+                              " restoring until its own (backend/backups.py:183-188, backend/backups.py:737-745)",
+                        "L2": "a Stop ends it for now, its rerun dropped: the next launch asks a fresh run of its"
+                              " project for the passages it left without embeddings (backend/search.py:474-478,"
+                              " backend/search.py:196-204)",
+                        "L3": "deleting one of its project's papers does not revoke it: its inputs name no paper, and"
                               " each embedding request's check refuses that paper's passages instead"
                               " (backend/search.py:506-511)",
                         "L6": "when the index cannot be opened at launch, a left-over run is not ended: the launch starts"
                               " it again and it ends failed, index_unavailable (backend/search.py:139-146,"
-                              " backend/search.py:525-527)"}),
+                              " backend/search.py:525-527)"}, driver="Index"),
     model_offer=Kind(kind="background", owners=("project",), sends=True, restart="inputs", pays=False, path=_LOCAL,
                      ending=False, details="materials", label="settings.workflowModelOffer", records=(),
-                     effect_outside=False, differs={}),
+                     effect_outside=False, differs={}, driver="Offer"),
     merge=Kind(kind="background", owners=("project",), sends=False, restart="inputs", pays=False, path=_LOCAL,
                ending=False, details="other", label="settings.workflowMerge", records=("material_ids",),
                effect_outside=False,
                differs={"L4": "it goes on, but its question, asked under the earlier policy, is withdrawn and asked"
-                              " again under the current one (backend/references.py:307-318)"}),
+                              " again under the current one (backend/references.py:307-318)"}, driver="Merge"),
     zotero_import=Kind(kind="background", owners=("project",), sends=False, restart="inputs", pays=False, path=_LOCAL,
                        ending=True, details="other", label="settings.workflowZotero", records=("items", "material_ids"),
-                       effect_outside=False, differs={}),
+                       effect_outside=False, differs={}, driver="ZoteroImport"),
     full_backup=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
                      path=_LOCAL, ending=False, details=None, label="settings.workflowFullBackup", records=(),
                      effect_outside=True, differs={
@@ -125,11 +141,20 @@ CONTRACT = dict(
                                " (backend/db/deletion.py:325-326)",
                          "L4": "it sends nothing, yet a stricter level or the review lock on any project stops one"
                                " written without a passphrase: its file is removed and it ends failed,"
-                               " passphrase_required (backend/backups.py:594, backend/backups.py:1887-1888)"}),
+                               " passphrase_required (backend/backups.py:594, backend/backups.py:1887-1888)"},
+                     driver="FullBackup"),
     project_export=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
                         path=_LOCAL, ending=False, details=None, label="settings.workflowExport", records=(),
                         effect_outside=True, differs={
+                            "L3": "deleting its project as the researcher does by default first takes the backups"
+                                  " lock, for the backup made before a deletion, which it holds while it writes"
+                                  " (backend/app.py:833-838, backend/backups.py:570): the deletion waits until it has"
+                                  " ended, succeeded with its file published, then takes its run with the project,"
+                                  " and the file, outside the data folder, stays. Delete everywhere (purge_backups)"
+                                  " takes that lock only once the deletion has committed (backend/app.py:851-852,"
+                                  " backend/app.py:860-864): it is revoked at once and leaves no file",
                             "L4": "it sends nothing, yet a stricter level or the review lock on its project stops one"
                                   " written without a passphrase: its file is removed and it ends failed,"
-                                  " passphrase_required (backend/backups.py:1509, backend/backups.py:1887-1888)"}),
+                                  " passphrase_required (backend/backups.py:1509, backend/backups.py:1887-1888)"},
+                        driver="ProjectExport"),
 )

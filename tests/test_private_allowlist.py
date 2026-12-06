@@ -13,7 +13,8 @@ import json
 import pytest
 
 from backend import governance, openrouter_client
-from scholia_app import KEY, MockProvider, background_idle, confirm_key, declare, send, started
+from scholia_app import (KEY, MockProvider, answer_runs_wait_for_the_close, background_idle, confirm_key, declare, send,
+                         started)
 
 pytestmark = pytest.mark.asyncio
 
@@ -155,6 +156,7 @@ async def test_auto_in_a_private_project_picks_only_a_model_it_allows(tmp_path):
         _, conversation = await private_conversation(client, offer=[PLAIN_MODEL, ZDR_MODEL])
         assert (await send(client, conversation, model="auto"))[-1]["status"] == "succeeded"
         assert provider.answers[-1]["model"] == ZDR_MODEL
+        await background_idle(client)  # the answer's detached runs call the provider until they end
         await save(client, {"providers.openrouter.models": [PLAIN_MODEL]})
         refused = await client.post(f"/api/conversations/{conversation}/message/stream",
                                     json={"content": "hi", "model": "auto"})
@@ -519,23 +521,24 @@ async def test_a_private_turns_router_answer_and_judge_all_carry_the_private_con
     from cited import Provider, cited, conversation_in, is_judge, is_router, with_papers
     from test_search import WAGES
     provider = Provider(catalog=[ZDR_MODEL, PLAIN_MODEL], zero_retention=[ZDR_MODEL])
-    async with cited(tmp_path, provider) as client:
-        await save(client, {"providers.openrouter.models": "all", "models.router": ZDR_MODEL})
-        project, _ = await with_papers(client, WAGES)
-        response = await client.post(f"/api/projects/{project}/sensitivity", json={"level": "private"})
-        assert response.status_code == 200, response.text
-        assert (await confirm_key(client)).status_code == 200
-        conversation = await conversation_in(client, project)
-        stream = await send(client, conversation, "What does the panel show about earnings?", model=ZDR_MODEL)
-        assert stream[-1]["status"] == "succeeded"
-        roles = [("router" if is_router(b) else "judge" if is_judge(b) else "answer") for b in provider.chats
-                 if not b["messages"][0]["content"].startswith("Write a title")]
-        assert roles == ["router", "answer", "judge"]
-        for body, headers in zip(provider.chats, provider.chat_headers):
-            assert body["provider"]["zdr"] is True and body["provider"]["only"] == ["example"]
-            assert headers.get_list("x-openrouter-cache") == ["false"]
-            assert not {"plugins", "web_search_options"} & body.keys()
-            assert all(tool["type"] == "function" for tool in body.get("tools", ()))  # client function tools only
+    with answer_runs_wait_for_the_close():  # the answer's detached runs send and reserve nothing while it reads
+        async with cited(tmp_path, provider) as client:
+            await save(client, {"providers.openrouter.models": "all", "models.router": ZDR_MODEL})
+            project, _ = await with_papers(client, WAGES)
+            response = await client.post(f"/api/projects/{project}/sensitivity", json={"level": "private"})
+            assert response.status_code == 200, response.text
+            assert (await confirm_key(client)).status_code == 200
+            conversation = await conversation_in(client, project)
+            stream = await send(client, conversation, "What does the panel show about earnings?", model=ZDR_MODEL)
+            assert stream[-1]["status"] == "succeeded"
+            roles = [("router" if is_router(b) else "judge" if is_judge(b) else "answer") for b in provider.chats
+                     if not b["messages"][0]["content"].startswith("Write a title")]
+            assert roles == ["router", "answer", "judge"]
+            for body, headers in zip(provider.chats, provider.chat_headers):
+                assert body["provider"]["zdr"] is True and body["provider"]["only"] == ["example"]
+                assert headers.get_list("x-openrouter-cache") == ["false"]
+                assert not {"plugins", "web_search_options"} & body.keys()
+                assert all(tool["type"] == "function" for tool in body.get("tools", ()))  # client function tools only
 
 
 async def test_a_private_turns_judge_set_to_a_model_the_project_does_not_allow_judges_nothing_and_says_so(tmp_path):
