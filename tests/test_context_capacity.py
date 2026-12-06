@@ -19,7 +19,7 @@ import pytest
 
 from backend import context, openrouter_client, providers
 from backend.settings import _CONTEXT
-from scholia_app import MockProvider, send, started
+from scholia_app import MockProvider, answer_runs_wait_for_the_close, send, started
 
 BUDGETS = {name: default for name, (default, _) in _CONTEXT.items()}
 RULES = "You are Scholia, a research assistant. Answer in the language of the researcher's message."
@@ -300,14 +300,16 @@ async def test_tool_definitions_and_the_skill_catalog_are_counted_on_a_tool_rout
     # S1-19c (K1, section 8): an agent step's request counts its tool definitions and holds the SKILL CATALOG.
     model = "google/gemini-3.1-pro-preview"
     provider = MockProvider(endpoints={model: [{"tag": "a", "context_length": 131072}]})
-    async with started(tmp_path / "data", provider) as client:
-        conversation = (await client.post("/api/conversations", json={})).json()["id"]
-        await send(client, conversation, "hi", model=model)
-        body = provider.answers[-1]
-        assert body["tools"] and "## SKILL CATALOG\n- help: " in body["messages"][0]["content"]
-        [step] = [json.loads(d) for (d,) in await asyncio.to_thread(client.state["db"].read, lambda conn: conn.execute(
-            "SELECT data FROM run_events WHERE type = 'step_started' ORDER BY rowid DESC LIMIT 1").fetchall())]
-        assert step["input_tokens"] == context.serialized_tokens(body["messages"], body["tools"])
+    with answer_runs_wait_for_the_close():  # the answer's detached runs send and reserve nothing while it reads
+        async with started(tmp_path / "data", provider) as client:
+            conversation = (await client.post("/api/conversations", json={})).json()["id"]
+            await send(client, conversation, "hi", model=model)
+            body = provider.answers[-1]
+            assert body["tools"] and "## SKILL CATALOG\n- help: " in body["messages"][0]["content"]
+            [step] = [json.loads(d) for (d,) in await asyncio.to_thread(
+                client.state["db"].read, lambda conn: conn.execute(
+                    "SELECT data FROM run_events WHERE type = 'step_started' ORDER BY rowid DESC LIMIT 1").fetchall())]
+            assert step["input_tokens"] == context.serialized_tokens(body["messages"], body["tools"])
 
 
 @pytest.mark.asyncio

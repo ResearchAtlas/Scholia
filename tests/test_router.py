@@ -9,7 +9,7 @@ import json
 import pytest
 
 from backend import budget_router, router
-from scholia_app import MockProvider, send, started
+from scholia_app import MockProvider, answer_runs_wait_for_the_close, send, started
 
 
 @pytest.mark.parametrize("message, route, rule", [
@@ -62,21 +62,22 @@ async def test_the_route_is_the_runs_first_event_and_is_streamed(tmp_path):
 @pytest.mark.asyncio
 async def test_an_unset_router_model_makes_no_call_and_a_set_one_makes_one(tmp_path):
     provider = MockProvider()
-    async with started(tmp_path / "data", provider) as client:
-        conversation = (await client.post("/api/conversations", json={"title": "t"})).json()["id"]
-        await send(client, conversation, "What does the panel show?")
-        assert len(provider.chats) == 1  # the answer alone: the rules' fallback, no router call
-        current = (await client.get("/api/settings")).json()
-        model = sorted(budget_router.RECOMMENDED)[0]
-        await client.put("/api/settings", json={"hash": current["hash"], "updates": {"models.router": model}})
-        provider.replies.append(lambda body: provider.answer("none"))
-        stream = await send(client, conversation, "What does the panel show?")
-        routed = [b for b in provider.chats if b["messages"][0]["content"].startswith(router.ROUTER_RULES)]
-        assert len(routed) == 1 and routed[0]["model"] == model and "tool_choice" not in routed[0]
-        events = await route_events(client, stream[0]["run_id"])
-        decided = [d["retrieval"] for _, kind, d in events if kind == "route" and d.get("retrieval", {}).get("decided_by")
-                   in ("router", "fallback")]
-        assert decided[-1]["route"] == "none" and decided[-1]["decided_by"] == "router"
+    with answer_runs_wait_for_the_close():  # each answer's extraction sends nothing while the requests are counted
+        async with started(tmp_path / "data", provider) as client:
+            conversation = (await client.post("/api/conversations", json={"title": "t"})).json()["id"]
+            await send(client, conversation, "What does the panel show?")
+            assert len(provider.chats) == 1  # the answer alone: the rules' fallback, no router call
+            current = (await client.get("/api/settings")).json()
+            model = sorted(budget_router.RECOMMENDED)[0]
+            await client.put("/api/settings", json={"hash": current["hash"], "updates": {"models.router": model}})
+            provider.replies.append(lambda body: provider.answer("none"))
+            stream = await send(client, conversation, "What does the panel show?")
+            routed = [b for b in provider.chats if b["messages"][0]["content"].startswith(router.ROUTER_RULES)]
+            assert len(routed) == 1 and routed[0]["model"] == model and "tool_choice" not in routed[0]
+            events = await route_events(client, stream[0]["run_id"])
+            decided = [d["retrieval"] for _, kind, d in events if kind == "route"
+                       and d.get("retrieval", {}).get("decided_by") in ("router", "fallback")]
+            assert decided[-1]["route"] == "none" and decided[-1]["decided_by"] == "router"
 
 
 @pytest.mark.asyncio
