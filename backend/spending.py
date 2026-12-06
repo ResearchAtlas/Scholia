@@ -144,15 +144,9 @@ def run_cost(conn, run_id: str) -> float:
 
 
 def settle_left_open(conn, run_id: str | None = None) -> int:
-    """After a crash: settle every reservation still open at its estimate, marked
-    estimated, since its call may have gone out. Returns how many it settled.
-    Called at startup, before any run of this process reserves; and with run_id, for
-    that run alone, by every ending of a background run of the kinds that reserve (a title,
-    a memory extraction, a citation check: runs.Harness._finish_background), whose earlier
-    ending may have failed with one open. Local work holds no reservation, so nothing is
-    settled for it: it ends through _finish_local, or through _finish_background when a Stop or
-    a revocation ends it before its handler began or a cancellation ends its handler; Retry's
-    retirement holds none either."""
+    """Settle at its estimate, marked estimated, every reservation still open, or with run_id that run's only,
+    since its call may have gone out. Returns how many it settled. Two callers: recovery at startup, before any
+    run of this process reserves, and runs.Harness._finish_background, for the run it ends."""
     cursor = conn.execute(
         "UPDATE budget_reservations SET status = 'settled', settled_usd = estimate_usd, basis = 'estimated',"
         " settled_at = ? WHERE status = 'open' AND (? IS NULL OR run_id = ?)",
