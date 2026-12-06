@@ -708,7 +708,8 @@ class Harness:
         5. If that write raises, reads the predicate again, and raises AdmissionError 500 stop_not_recorded only if
            the row still matches.
         6. Whatever 4 and 5 did, also when one of them raised: looks the run up in the registry again and, if it is
-           held by another holder than the one asked in 1, asks that one to stop too.
+           held by another holder than the one asked in 1, asks that one to stop too. An exception from 4's read or
+           from 5 then goes on to the caller, and 7 to 9 do not happen (a write that raises in 4 is 5's to answer).
         7. Raises CancelledError if this request was cancelled during 4 or 5; after a write that raised, that is
            read from the task's cancellation count, compared with its count at entry.
         8. Waits up to CANCEL_WAIT_SECONDS for the task of the holder asked last, if it has one.
@@ -3243,13 +3244,14 @@ class Harness:
         """A background run's terminal write, in one transaction; returns the status written, or None for a run no
         longer running, for which it does nothing. In order: settles at their estimate the reservations the run still
         has open (spending.settle_left_open), with the budget notices that reaches (_background's cancellation cleanup
-        closes the call it cut off before this, in the same transaction); if a Stop or a revocation is in the record,
-        or a cancel other than a shutdown was requested here, the status becomes cancelled with no output, for the
-        record's reason first, and a recorded Stop drops the summary passed in; applies the output of a run that
-        succeeded (citation verdicts, memory records, the title); for an extraction, records the memory allowance
-        notice, once a project, when the summary passed in gave the allowance as its reason, whatever status is then
-        written (section 13), and sets its turn's memory status; takes out what the run held while it ran (_let_go),
-        writes run_finished and the row; runs the workflow's ending."""
+        closes the call it cut off before it calls this); if a Stop or a revocation is in the record, or a cancel
+        other than a shutdown was requested here, the status becomes cancelled with no output, for the record's
+        reason first, and a recorded Stop drops the summary passed in; applies the output of a run that succeeded
+        (citation verdicts, memory records, the title); for an extraction, records the memory allowance notice, once a
+        project, when the summary passed in gave the allowance as its reason, whatever status is then written
+        (section 13), and sets its turn's memory status, an extraction that succeeded and wrote nothing reading
+        skipped, its summary's reason sources_unavailable; takes out what the run held while it ran (_let_go), writes
+        run_finished and the row; runs the workflow's ending."""
         run_id = active.run_id
         if not _running(conn, run_id):
             return
