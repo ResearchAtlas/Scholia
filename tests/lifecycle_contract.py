@@ -34,7 +34,7 @@ The fields of an entry:
 - restart: what a launch after a crash does with it unfinished: "interrupted" (it ends interrupted), "rules" (spec 6.1's
   four rules, `Harness._background`), "inputs" (its handler starts again from its inputs) or "fresh" (it ends
   interrupted and a fresh run of its project is recorded). Whichever it is, one revoked in its record ends cancelled
-  instead (backend/runs.py:588 for turns and child runs, backend/runs.py:2796 for background runs), and so does a
+  instead (backend/runs.py:588 for turns and child runs, backend/runs.py:2802 for background runs), and so does a
   background run of a kind whose restart is "rules" or "inputs" stopped in its record: its Stop is recorded
   (backend/runs.py `Harness.cancel`), the other kinds' (`STOP_NOT_RECORDED`, tests/test_lifecycle_census.py) is not.
 - pays: whether it opens budget reservations.
@@ -135,9 +135,9 @@ CONTRACT = dict(
                                " updated_at and retraction_checked_at are written again, later, with what the source"
                                " answers (the test's, unchanged, fills nothing more); a graceful restart at the same"
                                " point repeats it too, its run left running by the shutdown"
-                               " (backend/materials.py:636-648,"
-                               " backend/materials.py:681-700, backend/materials.py:882-884,"
-                               " backend/materials.py:914-920, backend/outbound_gate.py:1020, backend/runs.py:2833)"},
+                               " (backend/materials.py:637-649,"
+                               " backend/materials.py:682-701, backend/materials.py:883-885,"
+                               " backend/materials.py:915-921, backend/outbound_gate.py:1020, backend/runs.py:2839)"},
                 driver="Lookup", kill=("hold", "committed", "stopped")),
     index=Kind(kind="background", owners=("project",), sends=False, restart="fresh", pays=False, path=_LOCAL,
                ending=True, details="materials", label="settings.workflowIndex", records=(), effect_outside=False,
