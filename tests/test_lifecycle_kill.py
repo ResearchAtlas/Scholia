@@ -33,6 +33,7 @@ merge's write); a kill during the launch after, or twice in a row (tests/test_du
 twice); the record a kill leaves on another file system than this Mac's local one.
 """
 
+import asyncio
 import contextlib
 import ctypes
 import dataclasses
@@ -261,6 +262,10 @@ async def inputs(driver, client, watch, name, point, marker):
     assert await record(client, run_id) == [("succeeded", None)]
     assert plain(await driver.effect(client, run_id)) == plain(driver.applied)
     await through(client, watch, name, run_id)
+    # the offer's download, a task of its own that may ask its source after the run has ended: ended first
+    if (download := getattr(client.state.get("local_helper"), "download", None)) is not None:
+        await asyncio.wait({download.task}, timeout=10)
+        assert download.task.done()
     assert sent(driver, client) == AGAIN[name]
     if isinstance(driver, lifecycle_drivers.ZoteroImport):
         assert [path for _, path, _ in driver.zotero.requests if driver.KEYS[0] in path] == []
