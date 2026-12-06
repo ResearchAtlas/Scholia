@@ -42,8 +42,8 @@ next message at once. Each model call they start is counted in `attempts`, in it
 own transaction, before the call. On every start, including after a crash, a
 background run is finished from a recorded finished step with no model call, or
 restarted while it has made fewer than 2 attempts, or else marked interrupted;
-but one revoked or stopped in its record (a Stop on a background run a launch would
-start again is recorded, Harness.cancel) ends cancelled, with no call and no effect.
+but a start that finds it revoked or stopped in its record writes its cancelled ending
+instead, with no call and no effect.
 Its effects, terminal status and settled cost are written in one transaction.
 
 Local background work (reading a material, identifier lookups, full backups and project
@@ -690,47 +690,31 @@ class Harness:
         return any(active.provider == name for active in list(self.registry.runs.values()))  # changed on other threads
 
     async def cancel(self, run_id: str, reason: str = "researcher") -> dict | None:
-        """Request cancellation and report how the run reads, or None if no such run.
+        """Ask a run to stop, write the Stop into the record of a background run whose workflow is not in
+        STOP_NOT_RECORDED, and reply how the run then reads. This says what the function does, in order. What a
+        recorded Stop means afterwards is decided where the record is read (such as _background's start read and the
+        two final writers) and is pinned by tests, most of them in tests/test_detached_tail.py and
+        tests/test_lifecycle_contract.py; it is not stated here.
 
-        The reply is the run's status as the Cancel last read it (one running in the record and held by nothing reads
-        interrupted), but "cancelling" for a run asked to stop that still read running: one whose task had not ended
-        within CANCEL_WAIT_SECONDS, or one held here with its task still to come when the request came (any background
-        run held before its task exists: start_local, record_background, record_in and the answer's commit each hold one
-        so while their write records it and until they start it), whether that task has started since or not: the task
-        ends it as it starts (M3 G1f). A run decides at its commit whether the request came first: a result that
-        commits before the run sees the request, and before the Stop is in its record, is kept; after that only local
-        work with no effect left to apply keeps its own ending, also after a reply of cancelling. The recorded Stop
-        (ticket 74): after asking in memory, a Cancel writes the researcher's reason into the record of a background run
-        still running with none, of a kind a launch would start again (not STOP_NOT_RECORDED; read first, so any other
-        run takes no write), then asks whoever holds the run now (one a kick, start_again or a resume took meanwhile;
-        one taken after reads the Stop as it starts, _background), and only then waits and replies; if that write fails
-        while the Stop is still to record, the reply is an error, never cancelling (once another Cancel or a revocation
-        recorded a reason, or the run ended, meanwhile, it is the ordinary reply). A run held by nothing is asked
-        nothing more. A turn's Stop is written with its final record only. Repeating it is safe; a finished run is left
-        as it is. S1-33 (PR 52 cycle 5, B1): the run is marked stopped before any await, one that had ended too (a Stop
-        from another window after its answer committed), so no waiting message starts on its own after it meanwhile;
-        the mark goes again for no such run.
-
-        What it promises, for a background run of a kind a launch starts again whose record exists when the Cancel
-        arrives, once the Cancel is answered without an error and unless the run ends as it had itself decided: before
-        the reply the Stop is in its record (a run nothing holds then reads interrupted), unless a revocation is there
-        or the run has ended; its work is never begun again from its record (a launch, a kick, a resume or start_again
-        ends it without running it; Retry starts a new run instead); no model request of it is admitted; once its
-        holder has heard, it sends no further request of any kind (a model request, a lookup's, a Zotero import's) and
-        hands off no download; and a final record written for it applies none of the work's results (a title, citation
-        verdicts, memory records, a reading's passages, a merge). An import's items are each committed in their own
-        transaction, which refuses one once its holder has heard. Its next start or its own final write ends it
-        cancelled, with the researcher's reason, or revoked if a revocation is in its record: one recorded before the
-        Stop leaves the Stop nothing to write, and one recorded after replaces the Stop's reason. Retry instead retires
-        a reading or a lookup nothing holds as interrupted, with its reason, and starts a new run. Every record that
-        ends a title, memory or citation-check run settles what it left open (_finish_background). What was already
-        under way when the Stop landed may still complete, as with a Stop before it was recorded: a request the gate
-        had already admitted, a write already handed to the database (a lookup's outcome write among them), an item
-        already committed, a download already handed to the helper; and a restore puts the record back as its backup
-        had it. The Stop is on that run only: a later event still records a new run for the same paper as after any
-        other ending (a reading that commits later brings the paper's lookup, an item imported again asks its merge
-        question again), and a stopped reading that was not a launch's own re-read does not keep the next launch from
-        reading its paper again."""
+        1. Marks run_id stopped (Harness.stopped, S1-33) and, if a holder of the run is in the registry, asks it to
+           stop (_request_cancel). No await comes before either.
+        2. Records the turns of released stale claims (_record_dropped).
+        3. If that holder has a closing write (a turn whose response never started, _request_cancel), returns what
+           that write returns, awaited through a shield. Nothing below happens then.
+        4. Reads whether the row matches _STOPPABLE: a background run, still running, with no cancel reason, of a
+           workflow not in STOP_NOT_RECORDED. Only if it does, writes cancel_reason 'researcher' under the same
+           predicate, so the write changes nothing when the row no longer matches. The read and the write are
+           awaited to their end even if this request is cancelled meanwhile (_through).
+        5. If that write raises, reads the predicate again, and raises AdmissionError 500 stop_not_recorded only if
+           the row still matches.
+        6. Whatever 4 and 5 did, also when one of them raised: looks the run up in the registry again and, if it is
+           held by another holder than the one asked in 1, asks that one to stop too.
+        7. Raises CancelledError if this request was cancelled during 4 or 5; after a write that raised, that is
+           read from the task's cancellation count, compared with its count at entry.
+        8. Waits up to CANCEL_WAIT_SECONDS for the task of the holder asked last, if it has one.
+        9. Reads the row's status. With no row, takes the stopped mark off again and returns None. Otherwise returns
+           {"run_id", "status"}: derived_status of what it read, or "cancelling" when that is "running" and the
+           holder asked last has no task yet or its task had not ended within the wait."""
         before = asyncio.current_task().cancelling()  # its caller caught these before: none dropped this request
         self.stopped.add(run_id)
         active = self.registry.runs.get(run_id)
@@ -3256,21 +3240,22 @@ class Harness:
             ending(conn, active, project_id)
 
     def _finish_background(self, conn, active, status, output, inputs, cancel_reason=None, summary=None):
-        """The run's effect, terminal status and settled cost, in one transaction. A cancel
-        requested before this transaction checks for it wins, on every path, and so does a Stop or
-        a revocation already in the record, heard here or not: the run ends cancelled, with no
-        effect, for the reason the record gives, a Stop's with no reason of the work's own (an allowance); a run
-        a Stop or a revocation in its record ends records no allowance notice (a revocation written over a Stop cannot
-        be told from one alone). One that comes later finds the run ended, and the cancel request reports
-        how (Harness.cancel). Every ending settles what the run still has open (an ending that failed earlier left it)
-        at its estimate, as recovery does, with the notices that reaches: no call of it is in flight here, the one a
-        cancellation cut off being closed first, in this transaction (_background). Returns the status it wrote, or
-        None for a run that had ended."""
+        """A background run's terminal write, in one transaction; returns the status written, or None for a run no
+        longer running, for which it does nothing. In order: settles at their estimate the reservations the run still
+        has open (spending.settle_left_open), with the budget notices that reaches (_background's cancellation cleanup
+        closes the call it cut off before this, in the same transaction); if a Stop or a revocation is in the record,
+        or a cancel other than a shutdown was requested here, the status becomes cancelled with no output, for the
+        record's reason first, and a recorded Stop drops the summary passed in; applies the output of a run that
+        succeeded (citation verdicts, memory records, the title); for an extraction, records the memory allowance
+        notice, once a project, when the summary passed in gave the allowance as its reason, whatever status is then
+        written (section 13), and sets its turn's memory status; takes out what the run held while it ran (_let_go),
+        writes run_finished and the row; runs the workflow's ending."""
         run_id = active.run_id
         if not _running(conn, run_id):
             return
         if spending.settle_left_open(conn, run_id):
             _notices(conn, run_id, self.data_dir)
+        allowance = (summary or {}).get("reason") == "allowance"  # its allowance check had raised, whatever ends it
         recorded = _stopped_in_record(conn, run_id)  # the single writer orders it against this transaction
         if recorded or (active.cancel_requested.is_set() and active.cancel_reason != "shutdown"):
             status, output = "cancelled", None
@@ -3292,8 +3277,8 @@ class Harness:
                 if applied is not None:  # ids and counts only: an event holds no text
                     _event(conn, run_id, "memory_proposed", {"counts": applied["counts"], "records": applied["records"]})
                     summary = {"counts": applied["counts"]}
-            if (summary or {}).get("reason") == "allowance" and recorded is None:  # the quiet notice, once per project,
-                memory.record_notice(conn, workflow[1])  # never for a run a Stop or a revocation in its record ends
+            if allowance:  # the quiet notice, once per project (section 13): a fact about the project's allowance,
+                memory.record_notice(conn, workflow[1])  # whatever then ends the run
             done = {"succeeded": "indexed", "failed": "failed", "interrupted": "interrupted"}.get(status, "skipped")
             if status == "succeeded" and "counts" not in (summary or {}):  # nothing written: its turn or a paper it
                 done, summary = "skipped", {"reason": "sources_unavailable"}  # drew on is gone or no longer allowed
