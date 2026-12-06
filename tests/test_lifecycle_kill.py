@@ -1,3 +1,27 @@
+# The rule this file is held to.
+# What a kill case is for: it guards what the launch after a kill does with the run the kill left, by its entry's
+# `restart`. It must fail when: (1) the run is started again where its variant does not start it, not started where it
+# does, or started more than once; (2) a call or request recorded before the kill is made again (but where `differs`
+# declares it), or one left to make is not made; (3) its effect, as its driver reads it, is applied twice or not at all,
+# or is applied by a run its variant ends interrupted or cancelled; (4) the call that was out is not recorded once, as
+# its dispatch says it, with an unknown charge, or its reservation is not settled once at its estimate; (5) a
+# reservation is left open, or a cost is counted twice or lost, in the run's total or its project's; (6) a run is left
+# recorded running and held by nothing once the launch is idle; (7) a Stop in its record is not honoured.
+# Where the wrong behaviour must come from: from what only a launch after a kill does: Harness.recover; the start of
+# Harness._background (its read of a Stop in the record, recovery rules 1 to 4); spending.settle_left_open;
+# search.open_index's ending of left runs and request of fresh ones; a handler's read of its own record of work done
+# (Zotero's `done`, a question asked or answered, a download recorded as started, a lookup's rebuilt list). Or from
+# other code that the state a kill leaves makes behave differently than with no kill, when the finding shows that
+# difference.
+# Not a kill case's to tell: a change in a writer every run of the kind goes through (a call's receipt, the vector
+# writer, a fetch from Zotero or a scholarly service, the gate's audit row, an ending's writes shared with Stop). Its
+# own tests guard it; such a finding is recorded against them, naming the test that fails or is missing. How deeply an
+# effect is read belongs to the shared drivers' follow-up. A kill at a point this module lists as not covered is a
+# stated limit.
+# How a case compares: with what the child recorded at the kill, or with the record's own sibling row, whole, wherever
+# the record supplies the other side. With a literal only for what the contract or the specification fixes (a status,
+# a reason, a count of calls). Never narrowed to chosen fields, never widened to a literal dictionary.
+
 """A launch killed by SIGKILL with a run of each kind unfinished, then the launch after it on the same folders (M3 G1d;
 slice-1 spec 6.1, F11 and section 14: L6, and L2's recorded Stop).
 
@@ -6,34 +30,45 @@ the test doubles only and behind the network block, to one of its entry's kill p
 `kill`), and kills itself there by SIGKILL. The test fails unless it ends by that signal within 60 s, having made no
 Internet socket, connection or name lookup in its own Python process, and with no process of its session left (a
 reading's child and sentinel, the stand-in helper). The app is then launched again on the same folders with the driver
-as the child left it, as the
-shared scenarios' graceful restart is (tests/test_lifecycle_contract.py `launched`, its watch on the writer included),
-and what the launch does with the run is checked against its entry's `restart`:
+as the child left it, as the shared scenarios' graceful restart is (tests/test_lifecycle_contract.py `launched`, its
+watch on the writer included), and what the launch does with the run is checked against its entry's `restart`:
 - interrupted: a turn reads interrupted, with no call at the launch, and its Continue is taken; an archive ends
   interrupted with no file under its name;
 - rules: killed with its call out (hold), the call is made once more with the same body, two attempts, the one out
-  recorded with an unknown charge and its reservation settled at its estimate, its effect applied once; killed at its
-  terminal write with its step recorded (recorded), it finishes from the record with no call of any role;
+  recorded as its dispatch with an unknown charge and its reservation settled at its estimate, its effect applied once;
+  killed at its terminal write with its step recorded (recorded), it finishes from the record with no call of any role;
 - inputs: started again from its inputs, it ends once, in this launch, with its effect once, its question the one
   asked before the kill, its requests the work left (but a lookup killed once its first identifier has committed,
-  which asks for that one again: its entry's L6 difference), and a paper resolved before the kill unchanged;
-- fresh (the index): the run left ends interrupted, and one fresh run of its project embeds the passages it left, each
-  once, each marked embedded with its vector stored.
-In each, once the launch's background work is idle, no reservation is open, the run's settled cost is its
-reservations' with its step's settled once, nothing is applied twice (a paper, a version, a reading, a memory record),
-and no run is recorded running and held by nothing (the watch after each commit, and once more at the end).
+  which asks for that one again: its entry's L6 difference), and a paper that had a source key at the kill as it was in
+  its details, its times written again, later, only by that declared repeat;
+- fresh (the index): the run left ends interrupted, its project's rows are by passage those at the kill, and one fresh
+  run embeds the passages it left, each once, each marked embedded with one vector on its row that names it.
+In each, once the launch's background work is idle, no reservation is open or outside a run, every run's settled cost
+is its own settled reservations', the run's step settled once, nothing is applied twice (a paper, a version, a reading,
+a memory record), and no run is recorded running and held by nothing (the watch after each commit, and once more at the
+end).
 test_killed_once_its_stop_is_answered: a kind whose Stop is recorded, killed once a Stop on its held run has been
 answered without an error (its final writes failing, so its own end had not committed): the launch ends it cancelled,
-researcher, with no call, nothing sent and nothing applied but what had committed before the Stop, its call out settled
-at its estimate. NO_KILL_ONCE_STOPPED says why the other kinds have no such point, and every entry but the unwritten
-child run's has its kill points (the census at the end). Two gaps are strict expected failures (GAPS): an archive's
-temporary file left in its chosen folder, which PR 75 removes, and a defect of backend/reading.py: a reading in progress
-when the app is killed leaves its stopped sentinel for good.
+researcher, with no call, nothing sent and nothing applied but what had committed before the Stop, its call out recorded
+as its dispatch and settled at its estimate. NO_KILL_ONCE_STOPPED says why the other kinds have no such point, and every
+entry but the unwritten child run's has its kill points (the census at the end). Two gaps are strict expected failures
+(GAPS): an archive's temporary file left in its chosen folder, which PR 75 removes, and a defect of
+backend/reading.py: a reading in progress when the app is killed leaves its stopped sentinel for good.
 
 What it does not prove: a kill at any other point (between a commit of a kind that commits as it goes and its next
 request: its hold point follows that commit with the request out; an archive's published file; a lookup's or a
 merge's write); a kill during the launch after, or twice in a row (tests/test_durability_kill.py kills a title run's
-twice); the record a kill leaves on another file system than this Mac's local one.
+twice); the record a kill leaves on another file system than this Mac's local one. No case kills a run that was revoked
+in its record. And these, each a writer every run of its kind goes through, guarded by its own tests:
+- The index case reads that every passage has one vector on its row that names it, not the project the vector is filed
+  under. The vector writer is the one every index run uses (`SearchIndex._store`); its own tests guard it.
+- For a turn killed with its steps recorded, the case reads that each recorded call has one dispatch and one answered
+  attempt that agree, as many as its settled reservations, with the two amounts. It does not read that the second pair
+  is the judge's and not a copy of the answer's: receipts are written before the kill by the writer every call uses.
+- The Zotero case reads how many requests the launch makes and that none names the item committed before the kill, not
+  which of an item's requests they are: its items have no attachment and the fetch is the same for every import.
+- The lookup case reads that each request of the launch wrote one outbound audit row, for its destination, in order,
+  not the row's decision or project: the gate writes every outbound row.
 """
 
 import asyncio
@@ -166,13 +201,28 @@ def again(name, marker):
 
 async def calls_recorded(client, run_id):
     """The run's dispatches [(step, attempt, body)] and its attempt records [(step, attempt, outcome, charge,
-    dispatched, body)], each in order: the fields recovery and a receipt fix, not the rest of the record."""
+    dispatched, body)], each in order: the fields a receipt fixes (recovery's record is read whole, cut_off)."""
     found = [(kind, json.loads(data)) for kind, data in await rows(
         client, "SELECT type, data FROM run_events WHERE run_id = ? AND type IN ('dispatch', 'model_attempt')"
                 " ORDER BY seq", run_id)]
     return ([(d["step"], d["attempt"], d["body"]) for kind, d in found if kind == "dispatch"],
             [(d["step"], d["attempt"], d["outcome"], d.get("charge"), d.get("dispatched"), d.get("body"))
              for kind, d in found if kind == "model_attempt"])
+
+
+def cut_off(dispatch):
+    """Recovery's record of a call that was out at the kill: its dispatch event's own fields, whole, and its outcome,
+    its unknown charge and that nothing says whether it went out; no field more or less."""
+    return {**dispatch, "outcome": "interrupted", "dispatched": None, "charge": "unknown"}
+
+
+async def cut_off_recorded(client, run_id):
+    """(its dispatches, its attempts recorded interrupted), each event whole."""
+    found = [(kind, json.loads(data)) for kind, data in await rows(
+        client, "SELECT type, data FROM run_events WHERE run_id = ? AND type IN ('dispatch', 'model_attempt')"
+                " ORDER BY seq", run_id)]
+    return ([d for kind, d in found if kind == "dispatch"],
+            [d for kind, d in found if kind == "model_attempt" and d["outcome"] == "interrupted"])
 
 
 async def in_flight(client, run_id, held, retried):
@@ -184,14 +234,16 @@ async def in_flight(client, run_id, held, retried):
     # The retry's step and attempt numbers and its body's hash mirror the recovery code (rule 3 calls again in the next
     # step, from the same inputs) on purpose: a change there is one this case should be made to see.
     assert after == ([(step + 1, 0, body)] if retried else [])
-    assert attempts == [(step, attempt, "interrupted", "unknown", None, body),
-                        *[(s, a, "ok", "reported", True, b) for s, a, b in after]]
+    [first, *_], cut = await cut_off_recorded(client, run_id)
+    assert cut == [cut_off(first)]  # recovery's record of the call out, whole
+    assert attempts[1:] == [(s, a, "ok", "reported", True, b) for s, a, b in after]  # then the retry's receipt
     assert await reservation(client, held) == await estimated(client, held)
 
 
 async def answered(client, run_id, kind):
-    """Each of the run's calls answered and recorded so, once, none out at the kill, and no call recorded twice: its
-    dispatches are as many as its settled reservations and, for a background run, its attempts."""
+    """Each of the run's dispatches has one answered attempt, reported, that agrees with it (none was out at the
+    kill), and its dispatches are as many as its settled reservations and, for a background run, its attempts
+    counter. Which call each pair records is not read (the module's limits)."""
     dispatches, attempts = await calls_recorded(client, run_id)
     assert dispatches and attempts == [(s, a, "ok", "reported", True, b) for s, a, b in dispatches]
     [(counter,)] = await rows(client, "SELECT attempts FROM runs WHERE id = ?", run_id)
@@ -219,6 +271,11 @@ async def nothing_left(client, run_id):
     await background_idle(client)
     assert await rows(client, "SELECT id, run_id FROM budget_reservations WHERE status = 'open'") == []
     await costs(client, run_id)
+    assert await rows(client, "SELECT id FROM budget_reservations WHERE run_id IS NULL OR run_id NOT IN"
+                              " (SELECT id FROM runs)") == []  # no charge of a project that is no run's
+    assert await rows(client, "SELECT id FROM runs r WHERE round(coalesce(settled_cost_usd, 0), 9) != round(coalesce(("
+                              "SELECT sum(settled_usd) FROM budget_reservations b WHERE b.run_id = r.id"
+                              " AND b.status = 'settled'), 0), 9)") == []  # every run's, not this one's alone
     assert await twice(client) == []
     registry = client.state["harness"].registry
     assert [run for (run,) in await rows(client, "SELECT id FROM runs WHERE status = 'running'")
@@ -355,10 +412,11 @@ async def inputs(driver, client, watch, name, point, marker):
 
 
 async def fresh(driver, client, watch, name, point, marker):
-    """Item 10: the index run left ends interrupted, as its run_finished event says, and one fresh run of its project
-    embeds the passages the left run had not, each once, in requests none of them empty (the texts it sent, by their
-    digests, as a multiset: two passages of the same text are two), and every passage, the one embedded before the
-    kill too, is then marked embedded, exactly, with one vector stored that names it."""
+    """Item 10: the index run left ends interrupted, as its run_finished event says; its project's rows are then, by
+    passage, those the child saw at the kill; one fresh run sends the texts of the passages the left run had not
+    embedded, each once (by their digests, as a multiset: two passages of the same text are two), in requests none of
+    them empty; and every passage, the one embedded before the kill too, is marked embedded, exactly, with one vector
+    on its row that names it (not the project the vector is filed under: the module's limits)."""
     run_id = marker["run_id"]
     await background_idle(client)
     [first, *after] = await rows(client, "SELECT id, status FROM runs WHERE workflow = 'index' AND project_id = ?"
@@ -373,6 +431,8 @@ async def fresh(driver, client, watch, name, point, marker):
         (driver.project,)).fetchall())
     assert [(passage, embedded, vector) for passage, embedded, _, vector in stored] == [
         (passage, 1, passage) for passage, *_ in stored]
+    assert sorted(passage for passage, *_ in stored) == sorted(  # the kill's rows: none gone, none new
+        passage for passage, _, kind, _ in marker["rows"] if kind != "reference")
     left = {passage for passage, _, kind, embedded in marker["rows"] if kind != "reference" and embedded == 0}
     assert driver.remote.indexing and all(driver.remote.indexing)
     assert Counter(digest(text) for texts in driver.remote.indexing for text in texts) == Counter(
@@ -484,17 +544,15 @@ async def test_killed_once_its_stop_is_answered(name, tmp_path):
         assert await rows(client, "SELECT attempts FROM runs WHERE id = ?", run_id) == [(at_kill["attempts"],)]
         assert sorted(r for (r,) in await rows(client, "SELECT id FROM budget_reservations WHERE run_id = ?",
                                                run_id)) == sorted(at_kill["reservations"])
-        fixed = {"model_attempt": ("step", "attempt", "body", "outcome", "charge", "dispatched"),
-                 "run_finished": ("status",)}  # the fields recovery and the ending fix
-        written = [(kind, {key: data.get(key) for key in fixed[kind]}) if kind in fixed else (kind, data)
+        # recovery's record of its call out is its dispatch, whole (cut_off); the ending fixes its status only
+        written = [(kind, data if kind != "run_finished" else {"status": data["status"]})
                    for kind, data in [(kind, json.loads(data)) for kind, data in await rows(
                        client, "SELECT type, data FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq", run_id,
                        at_kill["seq"])]]
         out = [json.loads(data) for (data,) in await rows(
             client, "SELECT data FROM run_events WHERE run_id = ? AND type = 'dispatch' ORDER BY seq", run_id)]
-        assert written == [*[("model_attempt", {"step": call["step"], "attempt": call["attempt"], "body": call["body"],
-                                                "outcome": "interrupted", "charge": "unknown", "dispatched": None})
-                             for call in out], ("run_finished", {"status": "cancelled"})]
+        assert written == [*[("model_attempt", cut_off(call)) for call in out],
+                           ("run_finished", {"status": "cancelled"})]
         assert len(out) == bool(held)
         # the index runs a launch asks for (a memory record's embedding) call the helper on this Mac: not this run
         assert await rows(client, "SELECT event, data FROM audit_log WHERE seq > ? AND (event != 'outbound' OR"

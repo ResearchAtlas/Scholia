@@ -438,8 +438,9 @@ class Lookup(Local):
     first). OpenAlex, asked first, has no record of it, and Crossref has one: held at OpenAlex's request, Crossref's
     still to come (MockScholarly's hold), or, with the `last` hold, at Crossref's, whose answer goes to the lookup's
     write. With the `committed` hold (G1d: a lookup commits as it goes), the file names SECOND first, which OpenAlex
-    has: its paper resolves and commits, and the run is held at Crossref's request for this one. Its effect is where
-    each of its papers resolved and the resolved steps recorded for it, then the run's resolved steps in all."""
+    has: that first paper resolves and commits, and the run is held at Crossref's request for the second paper, this
+    driver's DOI, once OpenAlex has none of it. Its effect is where each of its papers resolved and the resolved steps
+    recorded for it, then the run's resolved steps in all."""
     workflow, holds = "lookup", ("last", "committed")
     FIRST = [("openalex:W0000000001", 1)]  # the committed hold's first paper, its key from openalex_work's id
     # Its DOI's requests (G1d: what a launch after a kill at the hold point asks again, by service and path)
