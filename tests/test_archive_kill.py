@@ -288,8 +288,9 @@ async def test_a_kill_after_the_removal_and_before_the_runs_final_record_leaves_
     assert status == "interrupted" and found(destination) == {}
 
 
-async def test_a_restore_of_the_backup_the_launch_took_ends_the_run_again_and_starts_no_removal(tmp_path,
-                                                                                                monkeypatch, caplog):
+async def test_a_restore_of_the_backup_the_launch_took_ends_the_run_again_and_tries_its_removal_again(tmp_path,
+                                                                                                      monkeypatch,
+                                                                                                      caplog):
     data, destination = killed(tmp_path, "export_writing")
     caplog.set_level(logging.WARNING, logger="backend.backups")
     shutil.rmtree(data / "backups" / "daily")  # the launch's backup is then due: it holds the run as the kill left it
@@ -311,9 +312,11 @@ async def test_a_restore_of_the_backup_the_launch_took_ends_the_run_again_and_st
         await run_finished(client, run_id)
         [(status, mark)] = await asyncio.to_thread(client.state["db"].read, lambda conn: conn.execute(
             "SELECT status, json_extract(inputs, '$.restored') FROM runs WHERE id = ?", (run_id,)).fetchall())
-    assert (status, mark) == ("interrupted", 1)  # restarted once more, by the restored record, marked
-    assert calls == [run_id] and found(destination) == {}  # only the launch's own recovery removed; nothing else went
-    assert "was left" not in caplog.text
+    # An automatic backup never leaves the data folder, so its runs are this installation's, unmarked: restarted once
+    # more by the restored record, the removal is tried again (no writer can be alive: a restore waits for every task)
+    assert (status, mark) == ("interrupted", None)
+    assert calls == [run_id, run_id] and found(destination) == {}  # nothing else went
+    assert "was left" not in caplog.text  # the second time, nothing there: nothing to say
 
 
 async def test_a_removal_that_never_returns_holds_neither_the_run_nor_the_process(tmp_path):
@@ -374,7 +377,99 @@ async def test_a_restore_finished_at_the_launch_after_a_kill_never_removes_a_liv
         go.set()
 
 
+async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_removes_a_live_writers_file(tmp_path,
+                                                                                                       monkeypatch):
+    from test_backups import archived_run, held_at, new_project
+    first, second, shared, kept = (tmp_path / name for name in ("first", "second", "shared", "kept"))
+    shared.mkdir()
+    kept.mkdir()
+    entered, go, released, real = threading.Event(), threading.Event(), [], backups_module._write_zip
+
+    def writing(destination, prefix, *args, progress=None, **kwargs):
+        def progressed(done, total):
+            if prefix.startswith("scholia-project") and done == 0:  # the export's file made, nothing in it yet
+                entered.set()
+                released.append(go.wait(60))
+            progress(done, total)
+        return real(destination, prefix, *args, progress=progressed, **kwargs)
+
+    def failing(*args):  # the second restore fails once its journal is written
+        raise OSError("I/O error")
+
+    monkeypatch.setattr(backups_module, "_write_zip", writing)
+    reached, release = held_at(monkeypatch, "_staging")
+    async with started(second) as two:
+        await new_project(two, "B's own")
+    try:
+        async with started(first) as one:  # installation A: an export waits behind a full backup, then writes
+            project = await new_project(one)
+            backup = asyncio.create_task(archived_run(one, "/api/backups/full", {"destination": str(kept)}))
+            assert await asyncio.to_thread(reached.wait, 10)
+            export = (await one.post(f"/api/projects/{project}/export",
+                                     json={"destination": str(shared)})).json()["run_id"]
+            release.set()
+            copy = await backup
+            assert copy.status == "succeeded" and await asyncio.to_thread(entered.wait, 10)
+            # B restores that copy and is killed with it in place; its journal then cannot be read
+            await asyncio.to_thread(run_child, second, copy.result["file"], "restore_killed")
+            journal = second / "backups" / backups_module.JOURNAL
+            journal.write_text("{ not json")
+            with pytest.MonkeyPatch.context() as patch:  # B's launch is limited; a second restore from there fails
+                async with started(second, setup=False) as two:
+                    patch.setattr(backups_module, "_commit_journal", failing)
+                    assert (await two.post("/api/backups/restore", json={"file": copy.result["file"]})).status_code == 500
+            assert not journal.exists()  # put back, the first restore's database in place: nothing left to finish
+            async with started(second, setup=False) as two:  # the next launch opens it as its own and starts its runs
+                await run_finished(two, export)
+                [(status, mark)] = await asyncio.to_thread(two.state["db"].read, lambda conn: conn.execute(
+                    "SELECT status, json_extract(inputs, '$.restored') FROM runs WHERE id = ?", (export,)).fetchall())
+            removals_ended()
+            assert (status, mark) == ("interrupted", 1)  # marked in the copy it came in
+            assert (shared / f".scholia-{export}.zip.tmp").exists() and not go.is_set()  # A still writing it
+            go.set()
+            run = await run_finished(one, export)
+        assert released == [True] and run["status"] == "succeeded", run
+        assert [path.name for path in shared.iterdir()] == [Path(run["result"]["file"]).name]
+    finally:
+        release.set()
+        go.set()
+
+
 # Known limits, as they are: what one launch cannot reach stays.
+
+
+async def test_a_data_folder_copied_by_other_means_while_an_export_writes_removes_its_file_where_launched(
+        tmp_path, monkeypatch):
+    from test_backups import new_project
+    first, copied, shared = tmp_path / "first", tmp_path / "copied", tmp_path / "shared"
+    shared.mkdir()
+    entered, go, real = threading.Event(), threading.Event(), backups_module._write_zip
+
+    def writing(destination, prefix, *args, progress=None, **kwargs):
+        def progressed(done, total):
+            if done == 0:
+                entered.set()
+                go.wait(60)
+            progress(done, total)
+        return real(destination, prefix, *args, progress=progressed, **kwargs)
+
+    monkeypatch.setattr(backups_module, "_write_zip", writing)
+    try:
+        async with started(first) as one:
+            project = await new_project(one)
+            export = (await one.post(f"/api/projects/{project}/export",
+                                     json={"destination": str(shared)})).json()["run_id"]
+            assert await asyncio.to_thread(entered.wait, 10)
+            shutil.copytree(first, copied)  # as a Time Machine restore or a clone would, while it writes
+            async with started(copied, setup=False) as elsewhere:
+                await run_finished(elsewhere, export)
+            removals_ended()
+            # The limit: the mark travels only in full backup files, so the copy takes the run for its own
+            assert not (shared / f".scholia-{export}.zip.tmp").exists()
+            go.set()
+            assert (await run_finished(one, export))["status"] == "failed"
+    finally:
+        go.set()
 
 
 async def test_a_folder_not_there_at_the_launch_keeps_the_file_after_later_launches(tmp_path, caplog):

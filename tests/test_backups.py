@@ -2125,19 +2125,19 @@ async def test_a_removed_file_is_synced_gone_through_its_folders_handle_and_neve
             opened.append(fd)
         return fd
 
-    def sync(fd):  # either way it syncs: what it was given, and whether the name was gone then
+    def sync(how, fd):  # how it synced, what it was given, and whether the name was gone then
         if remover():
-            synced.append((fd, not at.exists()))
+            synced.append((how, fd, not at.exists()))
             if fails == "the sync":
                 raise OSError(errno.EIO, "I/O error")
 
     def fcntl(fd, command, *args):
         if command == backups_module.fcntl.F_FULLFSYNC:
-            sync(fd)
+            sync("full", fd)
         return real_fcntl(fd, command, *args)
 
     def fsync(fd):
-        sync(fd)
+        sync("plain", fd)
         return real_fsync(fd)
 
     def close(fd):
@@ -2154,7 +2154,8 @@ async def test_a_removed_file_is_synced_gone_through_its_folders_handle_and_neve
         monkeypatch.setattr(backups_module.fcntl, "fcntl", fcntl)
     with caplog.at_level(logging.WARNING, logger="backend.backups"):
         remove(folder, run_id)
-    assert not at.exists() and len(opened) == 1 and synced == [(opened[0], True)]  # its folder, once the name was gone
+    how = "plain" if fails == "no full sync" else "full"  # the drive's cache too, where the system can
+    assert not at.exists() and len(opened) == 1 and synced == [(how, opened[0], True)]  # its folder, the name gone
     assert "was left" not in caplog.text
 
 
@@ -2370,39 +2371,134 @@ async def test_an_ending_that_meets_any_other_error_lets_its_run_end_as_without_
     assert "temporary file was left (RuntimeError)" in caplog.text
 
 
-async def test_a_restore_marks_its_running_archive_runs_and_only_them_before_its_kick(tmp_path, monkeypatch, caplog):
-    data, folder, seen, kick = tmp_path / "data", tmp_path / "chosen", [], runs_module.Harness.kick_background
+def copied_runs(backup, at):
+    """The runs the database inside a full backup file holds, id: (status, its mark), read from a copy at at."""
+    at.write_bytes(read(backup, DB_NAME))
+    with contextlib.closing(sqlite3.connect(at)) as conn:
+        return {run_id: (status, mark) for run_id, status, mark in conn.execute(
+            "SELECT id, status, json_extract(inputs, '$.restored') FROM runs")}
+
+
+async def general_of(client):
+    return [p["id"] for p in (await client.get("/api/projects")).json()["projects"] if p["kind"] == "general"][0]
+
+
+async def test_a_full_backups_copy_marks_the_archive_runs_waiting_behind_it_and_nothing_else(tmp_path, monkeypatch):
+    folder, kept, finished, other, empty = tmp_path / "chosen", tmp_path / "kept", *(str(uuid.uuid4()) for _ in range(3))
     folder.mkdir()
-
-    async def kicking(self):  # what each start of background runs finds in the record
-        seen.append(dict(await asyncio.to_thread(self.db.read, lambda conn: conn.execute(
-            "SELECT id, json_extract(inputs, '$.restored') FROM runs").fetchall())))
-        await kick(self)
-
-    monkeypatch.setattr(runs_module.Harness, "kick_background", kicking)
-    archive, odd, bad, empty, finished, other = (str(uuid.uuid4()) for _ in range(6))
-    async with started(data) as client:
-        [general] = [p["id"] for p in (await client.get("/api/projects")).json()["projects"] if p["kind"] == "general"]
+    kept.mkdir()
+    reached, release = held_at(monkeypatch, "_staging")  # the first full backup, holding backups_lock before its copy
+    async with started(tmp_path / "data") as client:
+        project, general = await new_project(client), await general_of(client)
         await asyncio.to_thread(client.state["db"].write, lambda conn: conn.executemany(
             "INSERT INTO runs (id, project_id, kind, workflow, inputs, status, finished_at)"
             " VALUES (?, ?, 'background', ?, ?, ?, ?)",
-            [(archive, general, "full_backup", json.dumps({"destination": str(folder)}), "running", None),
-             (odd, general, "full_backup", json.dumps({"destination": "/tmp/ab\udcffcd"}), "running", None),
-             (bad, general, "full_backup", json.dumps({"destination": 7}), "running", None),
-             (empty, general, "full_backup", None, "running", None),
-             (finished, general, "project_export", json.dumps({"destination": str(folder)}), "interrupted",
+            [(finished, general, "project_export", json.dumps({"destination": str(folder)}), "interrupted",
               "2026-12-01T00:00:00.000Z"),
-             (other, general, "title", "{}", "running", None)]))
-        backup = (await client.post("/api/backups")).json()["id"]  # it holds them as they are
+             (other, general, "title", "{}", "running", None),
+             (empty, general, "full_backup", None, "running", None)]))
+        first = asyncio.create_task(archived_run(client, "/api/backups/full", {"destination": str(kept)}))
+        assert await asyncio.to_thread(reached.wait, 10)
+        export = (await client.post(f"/api/projects/{project}/export", json={"destination": str(folder)})).json()
+        second = (await client.post("/api/backups/full", json={"destination": str(folder)})).json()
+        release.set()
+        backup = await first
+        for waiting in (export, second):  # their turn came after it
+            assert (await run_finished(client, waiting["run_id"]))["status"] == "succeeded"
+        live = dict(await rows(client, "SELECT id, json_extract(inputs, '$.restored') FROM runs"))
+    copied = copied_runs(Path(backup.result["file"]), tmp_path / "copy.sqlite3")
+    assert copied[export["run_id"]] == copied[second["run_id"]] == ("running", 1)  # waiting behind it: marked
+    assert copied[backup.row["run_id"]] == ("succeeded", None)  # its own, ended in the copy
+    assert (copied[finished], copied[other], copied[empty]) == (("interrupted", None), ("running", None),
+                                                                ("running", None))  # ended; another workflow; no inputs
+    assert set(live.values()) == {None}  # the live database is never marked
+
+
+async def test_a_full_backup_restored_where_it_was_made_ends_its_marked_waiting_export_with_no_removal(
+        tmp_path, monkeypatch, caplog):
+    folder, kept, calls = tmp_path / "chosen", tmp_path / "kept", []
+    folder.mkdir()
+    kept.mkdir()
+    monkeypatch.setattr(backups_module, "_start_removal", lambda *args: calls.append(args))
+    reached, release = held_at(monkeypatch, "_staging")
+    async with started(tmp_path / "data") as client:
+        project = await new_project(client)
+        first = asyncio.create_task(archived_run(client, "/api/backups/full", {"destination": str(kept)}))
+        assert await asyncio.to_thread(reached.wait, 10)
+        export = (await client.post(f"/api/projects/{project}/export",
+                                    json={"destination": str(folder)})).json()["run_id"]
+        release.set()
+        backup = await first
+        published = (await run_finished(client, export))["result"]["file"]  # it ran and published here
         with caplog.at_level(logging.WARNING, logger="backend.backups"):
-            assert (await client.post("/api/backups/restore", json={"generation": backup})).status_code == 200
-            statuses = [await ended(client, run_id) for run_id in (archive, odd, bad, empty)]
-            removals_ended()
-    assert statuses == ["interrupted"] * 4
-    assert (seen[-1][archive], seen[-1][odd], seen[-1][bad]) == (1, 1, 1)  # marked before the restore's kick
-    assert seen[-1][empty] is None  # no inputs: json_set leaves it NULL, and its ending's removal stops at no folder
-    assert (seen[-1][finished], seen[-1][other]) == (None, None)  # an ended archive run, a run of another workflow
-    assert caplog.text.count("was left") == 1  # the unmarked one's; a marked run's folder is never read
+            assert (await client.post("/api/backups/restore", json={"file": backup.result["file"]})).status_code == 200
+            status = await ended(client, export)  # in the copy it was waiting: it comes back running, marked
+            [(mark,)] = await rows(client, "SELECT json_extract(inputs, '$.restored') FROM runs WHERE id = ?", export)
+    assert (status, mark, calls) == ("interrupted", 1, []) and "was left" not in caplog.text
+    assert [path.name for path in folder.iterdir()] == [Path(published).name]  # what it published stays
+
+
+async def test_a_full_backup_written_with_no_run_marks_its_copy_all_the_same(tmp_path):
+    kept, waiting = tmp_path / "kept", str(uuid.uuid4())
+    kept.mkdir()
+    async with started(tmp_path / "data") as client:
+        db, general = client.state["db"], await general_of(client)
+        await asyncio.to_thread(db.write, lambda conn: conn.execute(
+            "INSERT INTO runs (id, project_id, kind, workflow, inputs) VALUES (?, ?, 'background', 'project_export', ?)",
+            (waiting, general, json.dumps({"destination": str(kept)}))))
+        result = await asyncio.to_thread(backups_module._full_backup, db, kept, None, client.state["archives"])
+        [(live,)] = await rows(client, "SELECT json_extract(inputs, '$.restored') FROM runs WHERE id = ?", waiting)
+    assert copied_runs(Path(result["file"]), tmp_path / "copy.sqlite3")[waiting] == ("running", 1) and live is None
+
+
+async def test_a_full_backup_whose_copy_cannot_be_marked_fails_and_leaves_nothing_in_the_folder(tmp_path, monkeypatch):
+    import errno
+    kept = tmp_path / "kept"
+    kept.mkdir()
+
+    def unmarkable(path):
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(backups_module, "_marked_in_copy", unmarkable)
+    async with started(tmp_path / "data") as client:
+        run = await archived_run(client, "/api/backups/full", {"destination": str(kept)})
+    assert (run.status, run.code) == ("failed", "write_failed") and list(kept.iterdir()) == []
+
+
+async def test_full_backup_files_are_the_one_copy_of_the_database_the_app_sends_out():
+    """Every call of a method named snapshot in the backend, by module and enclosing function: Database.snapshot has one
+    caller, _write_full_backup, which marks the copy (_marked_in_copy). A second caller fails this until it marks its
+    copies too, or is shown to keep them inside the data folder. It does not see a copy made another way: VACUUM INTO,
+    Database._copy (the automatic backups, which stay in backups/), a file copy of the database, or a daily generation
+    sent out as it is."""
+    import ast
+    root, found = Path(backups_module.__file__).resolve().parents[1], []
+    for path in sorted((root / "backend").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        functions = [f for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "snapshot":
+                inside = [f for f in functions if f.lineno <= node.lineno <= f.end_lineno]
+                found.append((path.relative_to(root).as_posix(),
+                              min(inside, key=lambda f: f.end_lineno - f.lineno).name if inside else None))
+    assert found == [("backend/backups.py", "_write_full_backup")]
+
+
+async def test_a_marked_run_whose_inputs_do_not_decode_ends_saying_nothing_of_a_file(tmp_path, monkeypatch, caplog):
+    marked, unmarked, calls = str(uuid.uuid4()), str(uuid.uuid4()), []
+    monkeypatch.setattr(backups_module, "_start_removal", lambda *args: calls.append(args))
+    async with started(tmp_path / "data") as client:
+        db, general, ending = client.state["db"], await general_of(client), client.state["harness"].endings["full_backup"]
+        await asyncio.to_thread(db.write, lambda conn: conn.executemany(  # valid JSON, its text not UTF-8
+            "INSERT INTO runs (id, project_id, kind, workflow, inputs)"
+            " VALUES (?, ?, 'background', 'full_backup', CAST(? AS TEXT))",
+            [(marked, general, b'{"restored": 1, "destination": "/tmp/ab\xffcd"}'),
+             (unmarked, general, b'{"destination": "/tmp/ab\xffcd"}')]))
+        with caplog.at_level(logging.WARNING, logger="backend.backups"):
+            for run_id in (marked, unmarked):  # each one's ending, as a restarted run's final transaction runs it
+                await asyncio.to_thread(db.write, lambda conn, run_id=run_id: ending(
+                    conn, runs_module.ActiveRun(run_id, "background", None), general))
+    assert calls == [] and caplog.text.count("temporary file was left (OperationalError)") == 1  # the unmarked one
 
 
 async def test_an_archive_written_in_this_launch_starts_no_removal_however_it_ends(tmp_path, monkeypatch):

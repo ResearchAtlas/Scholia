@@ -595,16 +595,19 @@ def register(harness, state):
         """In the final transaction of a run a restart found unfinished, however it ends (interrupted by archive, or
         cancelled or revoked before that): the removal of the temporary file this process left when it died starts,
         and is not waited for (_start_removal). No live writer of it can be left here by then. One written in this
-        launch has its context and removed what it made itself; one a restore brought in running (inputs.restored)
-        may have a live writer elsewhere: neither starts one. Nothing raises out of it: what it cannot read or decide
-        starts no removal, and the final record commits as it would without it."""
+        launch has its context and removed what it made itself; one a full backup's copy marked (inputs.restored,
+        _marked_in_copy) may have a live writer elsewhere: neither starts one. Nothing raises out of it: what it cannot
+        read or decide starts no removal, and the final record commits as it would without it."""
         if active.context is not None:
             return
         try:
+            [(restored,)] = conn.execute("SELECT json_extract(inputs, '$.restored') FROM runs WHERE id = ?",
+                                         (active.run_id,)).fetchall()
+            if restored:  # the mark alone first: a marked run's inputs are never decoded
+                return
             [(text,)] = conn.execute("SELECT inputs FROM runs WHERE id = ?", (active.run_id,)).fetchall()
-            inputs = json.loads(text or "{}")  # as the harness decoded them for the writer: both name one folder
-            if not inputs.get("restored"):  # the mark first: a marked run's folder is never read
-                _start_removal(inputs.get("destination"), active.run_id)
+            # as the harness decoded them for the writer: both name one folder
+            _start_removal(json.loads(text or "{}").get("destination"), active.run_id)
         except Exception as error:  # a record it cannot read (text that does not decode, say): no removal
             log.warning("an interrupted archive's temporary file was left (%s)", type(error).__name__)
 
@@ -663,6 +666,7 @@ def _write_full_backup(db, destination, passphrase, archive, stop=None, progress
                   "missing_files": missing, "settings_left_out": left_out, "schema_version": info["schema_version"]}
         if run_id is not None:
             _ended_in_copy(staging / "copy" / DB_NAME, run_id, record)
+        _marked_in_copy(staging / "copy" / DB_NAME)
         path = _write_zip(destination, "scholia-backup", entries, passphrase, stop=stop or (lambda: db.closed),
                           archive=archive, progress=progress, run_id=run_id,
                           audit=lambda file: db.write(lambda conn: conn.execute(  # its destination, never content
@@ -711,6 +715,17 @@ def _ended_in_copy(path, run_id, summary):
             copy.execute("UPDATE runs SET status = 'succeeded', waiting = NULL, finished_at = ?, summary = ?,"
                          " settled_cost_usd = 0 WHERE id = ?", (utc_now(), json.dumps(summary), run_id))
         copy.execute("COMMIT")
+
+
+def _marked_in_copy(path):
+    """The archive runs the full backup's copy of the database holds running (those waiting behind it for
+    backups_lock; its own ended in _ended_in_copy) marked (inputs.restored), before the copy leaves the data folder:
+    restored on another installation, their writer may be alive here, so their ending removes nothing (register). The
+    one way the app sends its database elsewhere is this file (db.snapshot's one caller), so the mark travels with every
+    such copy. The live database is never marked."""
+    with closing_connection(sqlite3.connect(path, autocommit=True)) as copy:
+        copy.execute("UPDATE runs SET inputs = json_set(inputs, '$.restored', 1) WHERE status = 'running'"
+                     " AND workflow IN ('full_backup', 'project_export')")
 
 
 # Restore
@@ -838,7 +853,6 @@ async def _replace(state, body, staging, purges):
             # as a launch opens it: a backup before its first migration, which rotates nothing under a week old (R3)
             restored = await asyncio.to_thread(Database, data_dir)  # its checks and migrations
             await state["start"](restored, kick=False)  # recovered; nothing is served or runs on its own yet
-            await asyncio.to_thread(_mark_restored, restored)  # before its commit
             missing = await recorded("missing_files", _missing_files, restored)
             record = {
                 "id": journal["id"],
@@ -1140,16 +1154,6 @@ def _put_in_place(data_dir, staged, aside, restore_id, audits=(), listed=None, g
     return journal
 
 
-def _mark_restored(db):
-    """Mark the archive runs a restored database holds running (inputs.restored), before anything can start them: a
-    writer of theirs may be alive elsewhere (a copy taken while one waited for backups_lock, restored on another Mac),
-    so their ending removes nothing (register). Every way a restored database comes into use calls it before its
-    journal commits: the restore (_replace) and the launch that finishes one forward (open_at_launch)."""
-    db.write(lambda conn: conn.execute(
-        "UPDATE runs SET inputs = json_set(inputs, '$.restored', 1) WHERE status = 'running'"
-        " AND workflow IN ('full_backup', 'project_export')"))
-
-
 def _commit_journal(data_dir, journal, audits):
     """The restore is committed (direction "done"), synced, before its app serves anything: a launch
     never replays or undoes it any more, and its staging goes; the launch only writes audits (the
@@ -1388,7 +1392,6 @@ async def open_at_launch(state, maintenance):
             db = await _open(state, maintenance, kick=False)  # nothing runs on its own until it commits
             if db is None:
                 raise DatabaseDamagedError("the restored database failed its check")
-            await asyncio.to_thread(_mark_restored, db)  # as the restore it finishes does, before its commit
             audits = [*journal.get("audits", []), {"id": journal.get("id"), "interrupted": True, "finished": "forward"}]
             await asyncio.to_thread(_commit_journal, data_dir, journal, audits)  # before anything is served
         except Exception as error:

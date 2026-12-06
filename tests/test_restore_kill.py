@@ -578,7 +578,7 @@ async def test_a_replayed_restore_whose_audit_row_cannot_be_written_keeps_its_jo
     real_write, failed = Database.write, []
 
     def write(self, fn):
-        if fn.__qualname__.startswith("_finish_journal") and not failed:  # the replay's audit row, once
+        if fn.__module__ == "backend.backups" and not failed:  # the replay's audit row, once
             failed.append(True)
             raise OSError("I/O error")
         return real_write(self, fn)
@@ -592,56 +592,6 @@ async def test_a_replayed_restore_whose_audit_row_cannot_be_written_keeps_its_jo
         [record] = await restore_audits(client)
         assert (record["interrupted"], record["finished"]) == (True, "forward")
     assert not (data / "backups" / backups_module.JOURNAL).exists()
-
-
-async def test_a_replay_whose_archive_runs_cannot_be_marked_puts_the_previous_state_back_and_starts_none(
-        tmp_path, monkeypatch):
-    import json
-    import uuid
-    from backend.runs import Harness
-    data, folder, left = tmp_path / "data", tmp_path / "chosen", str(uuid.uuid4())
-    folder.mkdir()
-    async with started(data) as client:  # a backup holding an archive run left running, and project Kept
-        await client.post("/api/projects", json={"name": "Kept"})
-        [general] = [p["id"] for p in (await client.get("/api/projects")).json()["projects"] if p["kind"] == "general"]
-        db = client.state["db"]
-        await asyncio.to_thread(db.write, lambda conn: conn.execute(
-            "INSERT INTO runs (id, project_id, kind, workflow, inputs) VALUES (?, ?, 'background', 'full_backup', ?)",
-            (left, general, json.dumps({"destination": str(folder)}))))
-        backup = (await client.post("/api/backups")).json()["id"]
-        await client.post("/api/projects", json={"name": "Later"})  # after it: project Later, and that run ended
-        await asyncio.to_thread(db.write, lambda conn: conn.execute(
-            "UPDATE runs SET status = 'interrupted', finished_at = '2026-12-01T00:00:00.000Z' WHERE id = ?", (left,)))
-    (folder / f".scholia-{left}.zip.tmp").write_bytes(b"partial")
-    await asyncio.to_thread(run_child, data, "forward", backup)  # killed with the backup's database in place
-    kicked, kick, marking = [], Harness.kick_background, []
-
-    async def kicking(self):  # the runs each start of background runs finds running
-        kicked.append(await asyncio.to_thread(self.db.read, lambda conn: {run_id for (run_id,) in conn.execute(
-            "SELECT id FROM runs WHERE status = 'running'")}))
-        await kick(self)
-
-    def unmarkable(db):  # the mark's write fails, as a full disk would make it
-        marking.append(db)
-        raise OSError("I/O error")
-
-    monkeypatch.setattr(Harness, "kick_background", kicking)
-    monkeypatch.setattr(backups_module, "_mark_restored", unmarkable)
-    async with started(data, setup=False) as client:  # the launch: its replay cannot mark; the previous state is back
-        names = {p["name"] for p in (await client.get("/api/projects")).json()["projects"]}
-        [record] = await restore_audits(client)
-        assert (await client.post("/api/projects", json={"name": "Afterwards"})).status_code == 201  # not limited
-        [(status,)] = await asyncio.to_thread(client.state["db"].read, lambda conn: conn.execute(
-            "SELECT status FROM runs WHERE id = ?", (left,)).fetchall())
-    assert len(marking) == 1 and names == {"General", "Kept", "Later"}  # tried once; the previous state, all of it
-    assert (record["interrupted"], record["finished"]) == (True, "back")
-    assert kicked and all(left not in running for running in kicked) and status == "interrupted"
-    assert (folder / f".scholia-{left}.zip.tmp").exists()  # the restored copy's run never started: nothing removed
-    assert not (data / "backups" / backups_module.JOURNAL).exists()
-    monkeypatch.undo()
-    async with started(data, setup=False) as client:  # the next launch: nothing to replay, the previous state runs on
-        names = {p["name"] for p in (await client.get("/api/projects")).json()["projects"]}
-    assert names == {"General", "Kept", "Later", "Afterwards"} and (folder / f".scholia-{left}.zip.tmp").exists()
 
 
 async def test_a_replay_committed_at_launch_is_never_put_back_over_later_work(tmp_path, monkeypatch):
