@@ -1074,8 +1074,10 @@ async def test_a_holder_taken_during_the_stops_write_is_asked_to_stop_too(tmp_pa
             await (harness.kick_background() if holder == "kick" else harness.start_again(run_id) if holder ==
                    "start_again" else harness.resume())
             await wait_for(lambda: getattr(harness.registry.runs.get(run_id), "provider", None))  # past its start read
+            held = harness.registry.runs[run_id]
             go.set()
             assert (await cancel).json() == {"run_id": run_id, "status": "cancelled"}
+        assert held.cancel_requested.is_set() and held.cancel_reason == "researcher"  # asked, not stopped another way
         await background_idle(client)
         assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", run_id) == [
             ("cancelled", "researcher")]
@@ -1131,6 +1133,31 @@ async def test_a_holder_taken_during_the_stops_write_that_finishes_from_a_record
         assert provider.titles == [] and (await conversation(client, conversation_id))["title"] is None
 
 
+async def test_a_holder_taken_during_the_stops_write_whose_task_is_still_to_come_is_answered_cancelling(
+        tmp_path, monkeypatch):
+    """A kick takes the run during the Stop's write and its task cannot be made, so it stays held with none: the
+    Cancel's second look asks it, and the reply is cancelling, as for any run held with its task still to come, never
+    running, as its record reads."""
+    provider = MockProvider()
+    async with started(tmp_path / "data", provider) as client:
+        harness = client.state["harness"]
+        _, run_id = await unheld_title_run(client, attempts=0)
+        async with writer_busy(client) as go:
+            cancel = asyncio.create_task(harness.cancel(run_id))
+            await wait_for(lambda: run_id in harness.stopped)
+            failing_starts(monkeypatch, 1)
+            with pytest.raises(RuntimeError):
+                await harness.kick_background()
+            held = harness.registry.runs[run_id]
+            assert held.task is None
+            go.set()
+            assert await cancel == {"run_id": run_id, "status": "cancelling"}
+        assert held.cancel_requested.is_set()
+        assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", run_id) == [
+            ("running", "researcher")]
+        assert provider.titles == []
+
+
 @pytest.mark.parametrize("during", ["its read", "its write"])
 async def test_a_cancel_dropped_during_its_read_or_write_still_records_the_stop_and_asks_a_holder_taken_meanwhile(
         tmp_path, during):
@@ -1142,6 +1169,7 @@ async def test_a_cancel_dropped_during_its_read_or_write_still_records_the_stop_
         harness = client.state["harness"]
         _, run_id = await unheld_title_run(client, attempts=0)
         reading, read, real_read = asyncio.Event(), asyncio.Event(), harness._read
+        writing, real_write = threading.Event(), client.state["db"].write
 
         async def held_read(fn):  # the Cancel's read before its write waits until `read`
             if during == "its read" and any(isinstance(c, str) and c.startswith("SELECT 1 FROM runs WHERE")
@@ -1149,11 +1177,18 @@ async def test_a_cancel_dropped_during_its_read_or_write_still_records_the_stop_
                 reading.set()
                 await read.wait()
             return await real_read(fn)
-        harness._read = held_read
+
+        def write(fn, committed=None):  # the Cancel's write, as it is queued (behind the long write)
+            if "Harness.cancel" in fn.__qualname__:
+                writing.set()
+            return real_write(fn, committed)
+        harness._read, client.state["db"].write = held_read, write
         async with writer_busy(client) as go:
             cancel = asyncio.create_task(harness.cancel(run_id))
-            await (asyncio.wait_for(reading.wait(), 10) if during == "its read"
-                   else wait_for(lambda: run_id in harness.stopped))
+            if during == "its read":
+                await asyncio.wait_for(reading.wait(), 10)
+            else:
+                assert await asyncio.to_thread(writing.wait, 10)
             await harness.kick_background()
             await wait_for(lambda: getattr(harness.registry.runs.get(run_id), "provider", None))
             cancel.cancel()  # the request is dropped
@@ -1187,7 +1222,8 @@ def stop_write_fails(db):
 @pytest.mark.parametrize("held", ["at its call", "taken during the write"])
 async def test_a_stop_whose_write_fails_is_answered_with_an_error_and_the_run_asked_still_ends_cancelled(tmp_path, held):
     """The Stop's write fails: the reply is an error, never cancelling (nothing holds the Stop past a restart), though
-    the run was asked to stop: a title run at its call, or a holder a kick took during that write, which the Cancel's
+    the run was asked to stop: a title run at its call (its own cancelled write held on the event loop until the reply,
+    so the Stop is still to record when its write fails), or a holder a kick took during that write, which the Cancel's
     second look still asks. Each ends cancelled, researcher, by its own write, with nothing more sent."""
     provider = MockProvider()
     async with started(tmp_path / "data", provider) as client:
@@ -1199,7 +1235,15 @@ async def test_a_stop_whose_write_fails_is_answered_with_an_error_and_the_run_as
             await wait_for(lambda: provider.titles)
             run_id = (await answer_runs(client, conversation_id))["title"]
             stop_write_fails(client.state["db"])
+            replied, write = asyncio.Event(), harness._write
+
+            async def held_write(fn):  # its cancelled record (_background's stop) waits for the reply
+                if fn.__qualname__.endswith("_background.<locals>.stop"):
+                    await replied.wait()
+                return await write(fn)
+            harness._write = held_write
             reply = await client.post(f"/api/runs/{run_id}/cancel")
+            replied.set()
         else:
             _, run_id = await unheld_title_run(client, attempts=0)
             stop_write_fails(client.state["db"])
@@ -1219,6 +1263,34 @@ async def test_a_stop_whose_write_fails_is_answered_with_an_error_and_the_run_as
         assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", run_id) == [
             ("cancelled", "researcher")]
         assert len(provider.titles) == (1 if held == "at its call" else 0)
+
+
+@pytest.mark.parametrize("meanwhile", ["another Cancel recorded the Stop", "the run ended"])
+async def test_a_stop_whose_write_fails_once_it_needs_none_is_answered_as_the_run_reads(tmp_path, meanwhile):
+    """Between a Cancel's read (the Stop still to record) and its write, which fails, another Cancel records the Stop
+    or the run ends: the Stop needs no write of this Cancel's by then, so the reply is how the run reads, never
+    stop_not_recorded."""
+    provider = MockProvider()
+    async with started(tmp_path / "data", provider) as client:
+        db = client.state["db"]
+        _, run_id = await unheld_title_run(client, attempts=0)
+        real = db.write
+
+        def write(fn, committed=None):  # this Cancel's write: what came meanwhile commits first, then it fails
+            if "Harness.cancel" in fn.__qualname__:
+                real(lambda conn: conn.execute(
+                    "UPDATE runs SET cancel_reason = 'researcher' WHERE id = ?" if meanwhile.startswith("another") else
+                    "UPDATE runs SET status = 'failed', finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                    (run_id,)))
+
+                def failing(conn):
+                    raise sqlite3.OperationalError("disk I/O error")
+                return real(failing, committed)
+            return real(fn, committed)
+        db.write = write
+        reply = await client.post(f"/api/runs/{run_id}/cancel")
+        assert (reply.status_code, reply.json()) == (200, {"run_id": run_id, "status": "interrupted" if meanwhile.startswith(
+            "another") else "failed"})
 
 
 @pytest.mark.parametrize("case", ["a turn held by nothing", "a child run held by nothing", "a run that has ended",

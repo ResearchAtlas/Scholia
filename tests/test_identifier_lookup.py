@@ -87,7 +87,7 @@ async def test_a_lookup_refused_for_a_stop_it_has_not_heard_ends_stopped_never_a
     async with started(tmp_path / "data", scholarly(openalex={DOI: openalex_work(DOI, TITLE)})) as client:
         project = await project_of(client, level="local_only" if refused_by == "its ask" else "normal")
         result = await added(client, project, ("paper.pdf", synthetic.paper_pdf()))
-        await asyncio.to_thread(reached.wait, 10)
+        assert await asyncio.to_thread(reached.wait, 10), "its paper's reading never held"
         lookup_run = result["lookup_run_id"]
         held = client.state["harness"].registry.runs[lookup_run]
         await asyncio.to_thread(client.state["db"].write, lambda conn: conn.execute(
@@ -442,6 +442,44 @@ async def test_a_reading_past_the_lookups_wait_brings_the_lookup_once_it_commits
         [paper] = await settled(client, project)
         assert (paper["title"], paper["lookup"]["outcome"]) == (TITLE, "resolved")
         assert paper["lookup"]["run_id"] != result["lookup_run_id"]  # recorded with the reading's commit
+
+
+async def test_a_reading_that_commits_after_its_lookup_was_stopped_brings_no_lookup(tmp_path, monkeypatch):
+    # The recorded Stop (ticket 74): a batch's lookup records the first paper not read (its reading runs past the
+    # lookup's wait) and goes on to the second paper's identifier; the researcher stops it there. When the first paper's
+    # reading commits, the lookup it would continue is the stopped one: no lookup is recorded for it, and nothing is sent.
+    monkeypatch.setattr(materials_module, "LOOKUP_WAIT_SECONDS", 0.3)
+    slow, release, real = synthetic.paper_pdf(), threading.Event(), extraction.extract
+
+    def overrunning(data, kind, stop=lambda: None, progress=lambda d, t: None):  # only the first paper's reading
+        if data == slow:
+            assert release.wait(20)
+        return real(data, kind, lambda: None, progress)
+
+    read_in_process(monkeypatch)  # the readings this test holds, by their files, here
+    monkeypatch.setattr(extraction, "extract", overrunning)
+    second = "10.5555/second.paper"
+    records = {DOI: openalex_work(DOI, TITLE), second: openalex_work(second, "Second")}
+    async with started(tmp_path / "data", scholarly(openalex=records)) as client:
+        mock = client.provider.scholarly
+        mock.hold = asyncio.Event()
+        project = await project_of(client)
+        result = await added(client, project, ("paper.pdf", slow), ("second.md", f"# Second\n\ndoi:{second}\n".encode()))
+        try:
+            await asyncio.wait_for(mock.started.wait(), 10)  # the second paper's identifier is asked for
+            batch = result["lookup_run_id"]
+            assert await rows(client, "SELECT json_extract(data, '$.outcome') FROM run_events WHERE run_id = ?"
+                                      " AND type = 'step_finished'", batch) == [("not_read",)]
+            assert (await client.post(f"/api/runs/{batch}/cancel")).json() == {"run_id": batch, "status": "cancelled"}
+        finally:
+            release.set()
+            mock.hold.set()
+        first = result["materials"][0]
+        assert (await run_finished(client, first["run_id"]))["status"] == "succeeded"  # its reading committed
+        await background_idle(client)
+        assert await rows(client, "SELECT id, status, cancel_reason FROM runs WHERE workflow = 'lookup'") == [
+            (batch, "cancelled", "researcher")]
+        assert [path for _, path, _ in mock.requests] == [f"/works/doi:{second}"]
 
 
 async def test_the_lookup_a_late_reading_brings_asks_in_the_conversation_its_file_was_attached_in(tmp_path, monkeypatch):

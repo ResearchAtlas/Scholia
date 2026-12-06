@@ -1301,19 +1301,26 @@ async def test_a_settlement_on_stop_or_recovery_records_the_notices_it_reaches(t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["as it starts", "stopped before its task runs", "stopped once its start read it",
+                                    "stopped as its ending begins", "closed as its ending begins"])
 @pytest.mark.parametrize("reason", ["researcher", "revoked"])
-async def test_a_start_that_ends_a_run_stopped_or_revoked_in_its_record_settles_what_it_left_open(tmp_path, reason):
+async def test_a_start_that_ends_a_run_stopped_or_revoked_in_its_record_settles_what_it_left_open(tmp_path, reason,
+                                                                                                   ending):
     # The recorded Stop (ticket 74): a title run stopped, or revoked, in its record and held by nothing, its call's $0.05
     # reservation left open by an ending that failed in this launch. A kick's start ends it as its record says and
     # settles that reservation as recovery does at a launch: at its estimate, marked estimated, recording the budget
-    # notices that settlement reaches, as any settlement does.
-    from scholia_app import send
+    # notices that settlement reaches, as any settlement does. So it ends however it is cut short: a repeated Stop before
+    # its task runs or once its start has read the Stop (its cancelled ending settles it too), or a Stop or the app
+    # closing as its ending begins (that ending's write, once asked for, is written to its end).
+    from scholia_app import background_idle, send
     from test_detached_tail import seed_title_run
     async with await _app(tmp_path) as client:
+        harness = client.state["harness"]
         conversation, project = await _conversation(client)
         await _project_budget(client, project, 1.0)
         await _spent(client, project, 0.49)
         turn = (await send(client, conversation))[0]["run_id"]  # its turn, at $0.002
+        await background_idle(client)  # its end's kick has run: nothing starts the title run before its record is set
         run_id = await seed_title_run(client, conversation, attempts=1)
         other = new_id()  # another run's call still open, which this start leaves to that run
 
@@ -1324,8 +1331,37 @@ async def test_a_start_that_ends_a_run_stopped_or_revoked_in_its_record_settles_
             conn.execute("INSERT INTO budget_reservations (id, run_id, step_seq, project_id, estimate_usd)"
                          " VALUES (?, ?, 9, ?, 0.01)", (other, turn, project))
         await asyncio.to_thread(client.state["db"].write, stopped_with_a_call_open)
-        await client.state["harness"].kick_background()
-        while client.state["harness"].registry.is_active(run_id):
+        if ending.endswith("as its ending begins"):
+            real, hit = harness._ended, []
+
+            async def ending_begins(active, fn):  # a Stop, or the app closing, comes as its ending is asked for
+                if active.run_id == run_id and not hit:
+                    hit.append(True)
+                    if ending.startswith("closed"):
+                        harness.registry.closed = True  # as Harness.shutdown does, then asks it to stop
+                    harness._request_cancel(active, "shutdown" if ending.startswith("closed") else "researcher")
+                return await real(active, fn)
+            harness._ended = ending_begins
+        if ending == "stopped once its start read it":
+            real_read, read = harness._read, asyncio.Event()
+
+            async def start_read(fn):  # its start's read has run; the task waits there until a Stop comes
+                found = await real_read(fn)
+                if any(isinstance(c, str) and "t.user_message" in c for c in fn.__code__.co_consts):
+                    read.set()
+                    await asyncio.Event().wait()
+                return found
+            harness._read = start_read
+        await harness.kick_background()
+        if ending == "stopped once its start read it":
+            await asyncio.wait_for(read.wait(), 10)
+            harness._read = real_read
+            await harness.cancel(run_id)
+        if ending == "stopped before its task runs":
+            await harness.cancel(run_id)  # it finds the kick's holder, whose task has not run yet
+        deadline = asyncio.get_running_loop().time() + 10
+        while harness.registry.is_active(run_id):
+            assert asyncio.get_running_loop().time() < deadline, "the run never ended"
             await asyncio.sleep(0.01)
         assert await _rows(client, "SELECT status, cancel_reason, settled_cost_usd FROM runs WHERE id = ?", run_id) == [
             ("cancelled", reason, 0.05)]

@@ -128,6 +128,35 @@ async def test_an_extraction_whose_bound_does_not_fit_its_allowance_is_skipped_w
         assert [t["memory_status"] for t in turns] == ["skipped", "skipped"]
 
 
+async def test_an_extraction_skipped_for_its_allowance_once_stopped_in_its_record_ends_as_the_stop_with_no_notice(
+        tmp_path, monkeypatch):
+    # The recorded Stop (ticket 74): the Stop is in the extraction's record, not heard yet, when its allowance check skips
+    # it: its final write ends it as the Stop, cancelled with the researcher's reason, with no reason of the allowance's
+    # and no allowance notice, which is left for an extraction its allowance did skip.
+    provider = MockProvider()
+    monkeypatch.setattr(memory, "ALLOWANCE_USD", 0.0001)  # below any request's bound
+    async with started(tmp_path / "data", provider) as client:
+        harness = client.state["harness"]
+        finish = harness._finish_background
+
+        def stopped_first(conn, active, *args, **kwargs):  # the Stop committed just before its final write
+            conn.execute("UPDATE runs SET cancel_reason = 'researcher' WHERE id = ? AND workflow = 'memory'"
+                         " AND status = 'running' AND cancel_reason IS NULL", (active.run_id,))
+            return finish(conn, active, *args, **kwargs)
+        harness._finish_background = stopped_first
+        project = await project_of(client)
+        conversation = await conversation_in(client, project)
+        await send(client, conversation, "We study wages")
+        await background_idle(client)
+        assert provider.extractions == []
+        assert await rows(client, "SELECT status, cancel_reason, summary FROM runs WHERE workflow = 'memory'") == [
+            ("cancelled", "researcher", None)]
+        assert await rows(client, "SELECT count(*) FROM audit_log WHERE event = 'memory_allowance_notice'") == [(0,)]
+        assert (await client.get(f"/api/memory/review?project_id={project}")).json()["notice"] is False
+        turns = (await client.get(f"/api/conversations/{conversation}")).json()["turns"]
+        assert [t["memory_status"] for t in turns] == ["skipped"]
+
+
 async def queue_extraction(client, project, attempts=0, spent=None):
     """An extraction run queued for the project's first turn, as a primary commit writes one (attempts: as after a
     crash; spent: a settled first attempt's cost), started at once."""
