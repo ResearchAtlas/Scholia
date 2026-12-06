@@ -131,7 +131,9 @@ CONTRACT = dict(
                 effect_outside=False,
                 differs={"L6": "a launch after a crash looks its identifiers up from the first again: one whose outcome"
                                " committed before the crash is asked for again and its outcome recorded again, filling"
-                               " nothing more (backend/materials.py:636-648, backend/materials.py:681-700)"},
+                               " nothing more, though its paper's resolved_at and updated_at are written again, later"
+                               " (backend/materials.py:636-648, backend/materials.py:681-700,"
+                               " backend/materials.py:916-922)"},
                 driver="Lookup", kill=("hold", "committed", "stopped")),
     index=Kind(kind="background", owners=("project",), sends=False, restart="fresh", pays=False, path=_LOCAL,
                ending=True, details="materials", label="settings.workflowIndex", records=(), effect_outside=False,
