@@ -93,18 +93,18 @@ def child_of(path, name, point):
     block ends (the child's own end, a timeout, a failure), the child is killed if it still runs, and its session is
     given 3 s to end; what is left of it then is killed, so no process outlives the block, and kept as `left`
     (pid, parent, stopped, command) for the test to fail on once its other checks have run. A process is taken for the
-    session's only while it is in it and is not its leader: no other process can join a session."""
+    session's only while it is in it and is not its leader: no other process can join a session. Its stderr goes to
+    PATH/child.stderr, not a pipe, which a process it started and left would keep open past the child's end."""
     command = [sys.executable, str(CHILD), str(path), name, point]
-    with allow_command(*command):
+    with allow_command(*command), open(path / "child.stderr", "wb") as stderr:
         child = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.PIPE, start_new_session=True)
+                                 stderr=stderr, start_new_session=True)
     try:
         yield child
     finally:
         if child.poll() is None:
             child.kill()
-        with child:  # its pipe closed, and reaped
-            pass
+        child.wait()
         deadline = time.monotonic() + 3
         while (left := in_session(child.pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -120,9 +120,9 @@ def child_of(path, name, point):
 
 
 def waited(child, timeout):
-    """Its stderr, once it has ended; it is given timeout seconds."""
+    """Once it has ended; it is given timeout seconds."""
     try:
-        return child.communicate(timeout=timeout)[1]
+        child.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         raise AssertionError(f"the child did not end within {timeout} s") from None
 
@@ -131,8 +131,8 @@ def killed(path, name, point):
     """Items 1 to 3: the child's report of its point, once it has ended by SIGKILL within TIMEOUT seconds with no
     network socket, connection or lookup made, and what of its session was left (child_of)."""
     with child_of(path, name, point) as child:
-        stderr = waited(child, TIMEOUT)
-    assert child.returncode == -signal.SIGKILL, stderr.decode()[-3000:]
+        waited(child, TIMEOUT)
+    assert child.returncode == -signal.SIGKILL, (path / "child.stderr").read_text()[-3000:]
     marker = json.loads((path / "point.json").read_text())
     assert marker["sockets"] == []
     return {**marker, "left": child.left}
