@@ -711,7 +711,18 @@ class Harness:
         only. Repeating it is safe; a finished run is left as it is. S1-33 (PR 52 cycle 5,
         B1): the run is marked stopped before any await, one that had ended too
         (a Stop from another window after its answer committed), so no waiting message starts on its own after it
-        meanwhile; the mark goes again for no such run."""
+        meanwhile; the mark goes again for no such run.
+
+        What it promises: for a background run of a kind a launch starts again, whose record exists when the Cancel
+        arrives, once the Cancel is answered without an error, one of two things holds. Either the run ended as it had
+        itself decided (the reply says succeeded, failed or interrupted): that ending stands, and local work with no
+        effect left to apply ends so even when the Stop reached its record first. Or the Stop is in the run's record, or
+        the run has ended cancelled: that run is never started again, its final record applies no effect, no model
+        request of it is admitted, it begins nothing new once its holder has heard, and whichever record ends it settles
+        what it had left open. The Stop is on that run only. A later event still records a new run for the same paper as
+        after any other ending: a reading that commits later brings the paper's lookup, a launch reads an outdated paper
+        again, an item imported again asks its merge question again. A revocation recorded while the run is still
+        running replaces the Stop's reason; the run still ends cancelled and is not started again."""
         self.stopped.add(run_id)
         active = self.registry.runs.get(run_id)
         stopping = active is not None and active.task is None  # held, its task to come: read now, it may start soon
@@ -735,7 +746,10 @@ class Harness:
                         f"UPDATE runs SET cancel_reason = 'researcher' WHERE {_STOPPABLE}", (run_id, *STOP_NOT_RECORDED)))
                     dropped = dropped or cancelled
                 except Exception as error:  # an error only while the Stop is still to record (no other Cancel did
-                    if await self._read(stoppable):  # and the run goes on): it may go on, or start again
+                    # and the run goes on): it may go on, or start again. A request dropped meanwhile stays dropped
+                    # (_through kept its cancellation, never uncancelled)
+                    dropped = dropped or bool(asyncio.current_task().cancelling())
+                    if await self._read(stoppable):
                         log.warning("a Stop could not be recorded (%s)", type(error).__name__)
                         raise AdmissionError(500, "stop_not_recorded", "The Stop could not be recorded") from None
         finally:  # whatever it found, a holder taken meanwhile (a kick, start_again, a resume; while a stale claim was
@@ -2762,11 +2776,7 @@ class Harness:
         active.started = True
         index_run = False  # S1-17's index run: started again once if it is left running (see finally)
 
-        def end_cancelled(conn):  # its ending as cancelled, at its start or for a Cancel (the record's reason first):
-            # what it left open (an ending that failed earlier) settled at its estimate as recovery settles it, with the
-            # notices that reaches
-            if spending.settle_left_open(conn, active.run_id):
-                _notices(conn, active.run_id, self.data_dir)
+        def end_cancelled(conn):  # its ending as cancelled, at its start or for a Cancel (the record's reason first)
             reason = "revoked" if active.cancel_reason == "revoked" else "researcher"
             self._finish_background(conn, active, "cancelled", None, None, cancel_reason=reason)
         try:
@@ -3242,10 +3252,15 @@ class Harness:
         a revocation already in the record, heard here or not: the run ends cancelled, with no
         effect, for the reason the record gives, a Stop's with no reason of the work's own (an allowance)
         and no notice of it. One that comes later finds the run ended, and the cancel request reports
-        how (Harness.cancel). Returns the status it wrote, or None for a run that had ended."""
+        how (Harness.cancel). Every ending settles what the run still has open (an ending that failed earlier left it)
+        at its estimate, as recovery does, with the notices that reaches: no call of it is in flight here, the one a
+        cancellation cut off being closed first, in this transaction (_background). Returns the status it wrote, or
+        None for a run that had ended."""
         run_id = active.run_id
         if not _running(conn, run_id):
             return
+        if spending.settle_left_open(conn, run_id):
+            _notices(conn, run_id, self.data_dir)
         recorded = _stopped_in_record(conn, run_id)  # the single writer orders it against this transaction
         if recorded or (active.cancel_requested.is_set() and active.cancel_reason != "shutdown"):
             status, output = "cancelled", None

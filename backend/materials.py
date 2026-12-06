@@ -526,12 +526,10 @@ def _serve(conn, sha256, extractor, extraction_id, record, gives=False, harness=
             search.removed(conn, harness, project, record)
         if locked:
             continue
-        latest = conn.execute("SELECT r.id, json_extract(r.inputs, '$.origin'), r.cancel_reason,"
-                              " json_extract(r.summary, '$.reason') FROM runs r, json_each(r.inputs, '$.versions') j"
+        latest = conn.execute("SELECT r.id, json_extract(r.inputs, '$.origin') FROM runs r, json_each(r.inputs, '$.versions') j"
                               " WHERE r.workflow = 'lookup' AND j.key = ? AND j.value = ? ORDER BY r.rowid DESC LIMIT 1",
                               (material, version)).fetchone()
-        if latest is not None and latest[2:] != ("researcher", None) and conn.execute(  # a lookup the researcher
-                # stopped ends there (no reason of its own; a declined one's is "declined", and is continued)
+        if latest is not None and conn.execute(
                 "SELECT 1 FROM run_events WHERE run_id = ? AND type = 'step_finished'"
                 " AND json_extract(data, '$.material_id') = ? AND json_extract(data, '$.outcome') IN (?, ?)",
                 (latest[0], material, "not_read", "no_identifier" if gives else "not_read")).fetchone():
