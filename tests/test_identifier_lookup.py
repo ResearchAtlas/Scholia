@@ -444,10 +444,11 @@ async def test_a_reading_past_the_lookups_wait_brings_the_lookup_once_it_commits
         assert paper["lookup"]["run_id"] != result["lookup_run_id"]  # recorded with the reading's commit
 
 
-async def test_a_reading_that_commits_after_its_lookup_was_stopped_brings_no_lookup(tmp_path, monkeypatch):
-    # The recorded Stop (ticket 74): a batch's lookup records the first paper not read (its reading runs past the
-    # lookup's wait) and goes on to the second paper's identifier; the researcher stops it there. When the first paper's
-    # reading commits, the lookup it would continue is the stopped one: no lookup is recorded for it, and nothing is sent.
+async def test_a_reading_that_commits_after_its_lookup_was_stopped_still_brings_that_papers_lookup(tmp_path, monkeypatch):
+    # The recorded Stop's limit (ticket 74): the Stop is on that run only. A batch's lookup records the first paper not
+    # read (its reading runs past the lookup's wait) and goes on to the second paper's identifier; the researcher stops it
+    # there, answered cancelled. When the first paper's reading commits, it brings that paper's lookup as after any other
+    # ending: one new run, which in a Normal project sends that paper's identifier once. The stopped run stays as it ended.
     monkeypatch.setattr(materials_module, "LOOKUP_WAIT_SECONDS", 0.3)
     slow, release, real = synthetic.paper_pdf(), threading.Event(), extraction.extract
 
@@ -477,9 +478,11 @@ async def test_a_reading_that_commits_after_its_lookup_was_stopped_brings_no_loo
         first = result["materials"][0]
         assert (await run_finished(client, first["run_id"]))["status"] == "succeeded"  # its reading committed
         await background_idle(client)
-        assert await rows(client, "SELECT id, status, cancel_reason FROM runs WHERE workflow = 'lookup'") == [
-            (batch, "cancelled", "researcher")]
-        assert [path for _, path, _ in mock.requests] == [f"/works/doi:{second}"]
+        [stopped, later] = await rows(client, "SELECT id, status, cancel_reason, json_extract(inputs, '$.material_ids')"
+                                              " FROM runs WHERE workflow = 'lookup' ORDER BY rowid")
+        assert stopped[:3] == (batch, "cancelled", "researcher")
+        assert later[0] != batch and later[1:] == ("succeeded", None, json.dumps([first["id"]], separators=(",", ":")))
+        assert [path for _, path, _ in mock.requests] == [f"/works/doi:{second}", f"/works/doi:{DOI}"]
 
 
 async def test_a_reading_that_commits_after_its_lookup_was_declined_brings_a_lookup_that_asks_again(tmp_path, monkeypatch):
