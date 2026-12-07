@@ -169,7 +169,7 @@ CONTRACT = dict(
                        ending=True, details="other", label="settings.workflowZotero", records=("items", "material_ids"),
                        effect_outside=False, differs={}, driver="ZoteroImport", kill=_INPUTS_KILLS),
     full_backup=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
-                     path=_LOCAL, ending=False, details=None, label="settings.workflowFullBackup", records=(),
+                     path=_LOCAL, ending=True, details=None, label="settings.workflowFullBackup", records=(),
                      effect_outside=True, differs={
                          "L3": "its project is the General project, which deletion refuses"
                                " (backend/db/deletion.py:325-326)",
@@ -178,7 +178,7 @@ CONTRACT = dict(
                                " passphrase_required (backend/backups.py:594, backend/backups.py:1887-1888)"},
                      driver="FullBackup", kill=("hold",)),
     project_export=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
-                        path=_LOCAL, ending=False, details=None, label="settings.workflowExport", records=(),
+                        path=_LOCAL, ending=True, details=None, label="settings.workflowExport", records=(),
                         effect_outside=True, differs={
                             "L3": "deleting its project as the researcher does by default first takes the backups"
                                   " lock, for the backup made before a deletion, which it holds while it writes"
