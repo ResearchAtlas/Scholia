@@ -54,8 +54,9 @@ test_killed_once_its_stop_is_answered: a kind whose Stop is recorded, killed onc
 answered without an error (its final writes failing, so its own end had not committed): the launch ends it cancelled,
 researcher, with no call, nothing sent and nothing applied but what had committed before the Stop, its call out recorded
 as its dispatch and settled at its estimate. NO_KILL_ONCE_STOPPED says why the other kinds have no such point, and every
-entry but the unwritten child run's has its kill points (the census at the end). One gap is a strict expected failure
-(GAPS): an archive's temporary file left in its chosen folder, which PR 75 removes.
+entry but the unwritten child run's has its kill points (the census at the end). No gap is declared today (GAPS): an
+archive's temporary file, which a kill leaves in its chosen folder, is removed by the launch that ends its run
+interrupted (backups._remove_temporary), in a thread the app does not wait for and the case does.
 
 What it does not prove: a kill at any other point (between a commit of a kind that commits as it goes and its next
 request: its hold point follows that commit with the request out; an archive's published file; a lookup's or a
@@ -107,6 +108,7 @@ from lifecycle_contract import CONTRACT, NO_KILL_ONCE_STOPPED
 from lifecycle_drivers import COST
 from network_guard import allow_command
 from scholia_app import background_idle, events
+from test_archive_kill import removals_ended
 from test_lifecycle_contract import (costs, driver_of, ended, estimated, held_or_finished, launched, read_status,
                                      record, reservation, rows, sent, through)
 from test_local_helper import PIN, Fake
@@ -326,8 +328,8 @@ def folder(path):
 async def interrupted(driver, client, watch, name, point, marker):
     """Item 5: a turn reads interrupted, with no call of any role at the launch, and its Continue is taken. Item 9: an
     archive ends interrupted, through its handler at the launch's kick, with no file under its name; what its folder
-    holds is kept for left() while the app still runs too, so a removal at its shutdown is not taken for one at its
-    launch."""
+    holds once the removal that ending started is over (the app does not wait for it) is kept for left() while the app
+    still runs too, so a removal at its shutdown is not taken for one at its launch."""
     run_id, held = marker["run_id"], marker["held"]
     await ended(client, run_id)
     assert await record(client, run_id) == [("interrupted", None)]
@@ -335,6 +337,7 @@ async def interrupted(driver, client, watch, name, point, marker):
     if CONTRACT[name].kind != "turn":
         await through(client, watch, name, run_id)
         assert ".zip" not in await driver.effect(client, run_id)
+        await asyncio.to_thread(removals_ended)
         driver.while_open = folder(driver.destination)
         return
     assert (driver.calls(client), len(client.provider.chats)) == (0, 0)
@@ -480,20 +483,15 @@ RESTARTS = {"interrupted": interrupted, "rules": rules, "inputs": inputs, "fresh
 
 
 class TemporaryFileLeft(AssertionError):
-    """Item 9's gap: the archive's own temporary file, the one it was writing at the kill (its name and inode), a
-    regular file and alone, left in its chosen folder once the launch has ended it interrupted, while the app runs or
-    once it has closed."""
+    """Item 9: the archive's own temporary file, the one it was writing at the kill (its name and inode), a regular
+    file and alone, left in its chosen folder once the launch has ended it interrupted and its removal is over, while
+    the app runs or once it has closed."""
 
 
-TEMPORARY = re.compile(r"\.scholia-[\w-]+\.zip\.[0-9a-f]{8}\.tmp")  # backups._write_zip's name for a file it writes
-
-
-# Gaps, each a strict expected failure until it is closed, raised once the scenario's other checks have passed (left):
-# an archive: the launch ends it interrupted and leaves its temporary file in the chosen folder. Nothing races here: the
-# file is there at the kill, and no launch removes it.
-GAPS = {(name, "hold"): (TemporaryFileLeft, "a killed archive leaves its temporary file in the chosen folder: PR 75"
-                                            " removes it at the launch")
-        for name, entry in CONTRACT.items() if entry.effect_outside}
+# Gaps, by (kind, kill point): each (the error it raises, why), a strict expected failure until it is closed, raised
+# once the scenario's other checks have passed (left). None today: an archive's temporary file was one until the launch
+# removed it.
+GAPS = {}
 
 
 def gap(case, *values):
@@ -515,7 +513,7 @@ def the_sentinel(marker, path):
 
 def left(marker, driver, path):
     """Last in each scenario: nothing the child started outlived it, and nothing is left in an archive's folder, while
-    the app ran or once it had closed; the gap GAPS declares, exactly as it is, raises its own error."""
+    the app ran or once it had closed; the archive's own temporary file left there raises its own error."""
     # A reading killed with the app can leave its stopped sentinel (backend/reading.py `_orphaned`, `_sentinel`; the
     # module's limits): whether it does depends on timing, so that one process is accepted as well as none, and child_of
     # has ended it. A fix of that defect needs its own test: this one does not signal it.
@@ -524,7 +522,7 @@ def left(marker, driver, path):
     if not CONTRACT[driver.workflow].effect_outside:
         return
     [[name, inode]] = marker["files"]  # the temporary file the archive was writing at the kill, by name and inode
-    assert TEMPORARY.fullmatch(name), name
+    assert name == f".scholia-{marker['run_id']}.zip.tmp", name  # backups._temporary_name: named after its run
     seen = [driver.while_open, folder(driver.destination)]
     assert all(found in ([], [(name, True, inode)]) for found in seen), (seen, marker["files"])
     if any(seen):
