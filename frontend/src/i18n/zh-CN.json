@@ -91,6 +91,7 @@
   "settings.workflowLookup": "查询文献信息",
   "settings.workflowFullBackup": "完整备份",
   "settings.workflowExport": "项目导出",
+  "settings.workflowCitationCheck": "引用核对",
   "settings.dataFolder": "数据文件夹",
   "settings.dataFolderHint": "Scholia 在这里保存数据库、文件和设置，只有你的账户可以读取。",
   "folder.label": "文件夹",
