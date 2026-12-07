@@ -264,7 +264,8 @@ REQUESTED_CANCEL = dict(
 LEFT_OUT = dict(
     runs=dict(AdmissionError="an exception, alive for one raise", _Cancelled="an exception, alive for one raise",
               RunOutcome="an exception, alive for one raise", _LimitReached="an exception, alive for one raise",
-              log="the module's logger", _ENDED="constant text, by limit", _REFUSED="constant text, by refusal"),
+              log="the module's logger", _ENDED="constant text, by limit", _REFUSED="constant text, by refusal",
+              _STOPPABLE="constant text, the condition of a Stop's write"),
     Registry=dict(closed="whether this harness admits work (Harness.shutdown, resume): every launch admits",
                   lock="a lock"),
     Harness=dict(data_dir="the app's wiring, set once at its start", db="the app's wiring",
