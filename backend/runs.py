@@ -229,8 +229,12 @@ class Registry:
         return claim
 
     def add_background(self, run_id: str, closed_too=False) -> ActiveRun | None:
-        with self.lock:  # closed_too: held while closed as well (the answer's commit, Harness._hold)
-            if (self.closed and not closed_too) or run_id in self.runs or run_id in self.retired:
+        """Hold a background run, or None: while closed (but closed_too: the answer's commit, Harness._hold), one held
+        or retired, or one this process has finished, which is never run again (for every caller: a kick or start_again
+        whose read is older than its end, the re-add after a shutdown that timed out)."""
+        with self.lock:
+            if (self.closed and not closed_too) or run_id in self.runs or run_id in self.retired \
+                    or run_id in self.finished:
                 return None
             active = ActiveRun(run_id, "background", None)
             self.runs[run_id] = active
@@ -2669,8 +2673,6 @@ class Harness:
             "SELECT id FROM runs WHERE kind = 'background' AND status = 'running'"
             " AND json_extract(inputs, '$.retried_by') IS NULL ORDER BY started_at").fetchall())
         for (run_id,) in rows:
-            if run_id in self.registry.finished:  # ended here since it was read
-                continue
             active = self.registry.add_background(run_id)
             if active is not None:
                 active.task = asyncio.create_task(self._background(active))

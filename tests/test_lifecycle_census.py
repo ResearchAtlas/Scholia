@@ -8,8 +8,10 @@ says no backend module writes one yet. The lists checked against the entries: go
 entries that send nothing), deletion.SCOPE_LINKS (the input keys that name records), Harness.endings,
 materials._WORKFLOWS and materials._other (the background-run list's details), and the background-run list's labels
 (Settings.jsx WORKFLOWS) with both catalogs. The turn and every run that calls a model must name a driver of the
-shared lifecycle scenarios (tests/lifecycle_drivers.py, G1b). Planted cases show the census, the dispatch's reading
-and the unsent, scope-link, details, label and driver checks fail on what they are there to find.
+shared lifecycle scenarios (tests/lifecycle_drivers.py, G1b); an entry whose effect is published outside has a driver
+that can hold its run once it is published, and a driver that counts no request is of an entry that sends nothing
+(G1c). Planted cases show the census, the dispatch's reading and the unsent, scope-link, details, label, driver and
+declared-hold checks fail on what they are there to find.
 
 What it cannot see: a handler registered only under a condition the started test app does not meet; a workflow name
 that reaches a run only through a `?` placeholder (Harness.start_local, Harness.record_in, the `recorded` callbacks of
@@ -31,6 +33,7 @@ run kind; the merge run's ask kind only shares its workflow's name.
 
 import ast
 import asyncio
+import concurrent.futures
 import json
 import re
 
@@ -56,7 +59,10 @@ def registered(tmp_path_factory):
         async with started(tmp_path_factory.mktemp("census") / "data") as client:
             harness = client.state["harness"]
             return set(harness.workflows), set(harness.endings)
-    return asyncio.run(read())
+    # On a thread of its own: asyncio.run here would unset the event loop pytest-asyncio leaves set after an async test,
+    # which is then collected unclosed and fails whichever test is running under -W error
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, read()).result()
 
 
 def _listed(text, at):
@@ -288,6 +294,24 @@ def test_the_turn_and_every_run_that_calls_a_model_has_a_driver():
     assert driver_problems(CONTRACT, lifecycle_drivers) == []
 
 
+def declared_problems(contract, drivers):
+    """G1c: an entry whose effect is published outside (effect_outside) is exactly one whose driver offers the
+    `published` hold, so the scenarios stop it once its file is published too; and a driver that counts no request (its
+    calls None) is of an entry that sends nothing."""
+    driven = {name: getattr(drivers, entry.driver) for name, entry in contract.items() if entry.driver}
+    return [f"{name}: its effect is outside, but its driver offers no published hold" for name, driver in driven.items()
+            if contract[name].effect_outside and "published" not in driver.holds] + \
+        [f"{name}: its driver offers a published hold, but its entry's effect is not outside"
+         for name, driver in driven.items() if not contract[name].effect_outside and "published" in driver.holds] + \
+        [f"{name}: its driver counts no request, but its entry sends" for name, driver in driven.items()
+         if driver.calls is None and contract[name].sends]
+
+
+def test_an_effect_outside_is_stopped_once_published_and_a_kind_counted_as_making_no_request_sends_nothing():
+    import lifecycle_drivers
+    assert declared_problems(CONTRACT, lifecycle_drivers) == []
+
+
 # Planted cases: the checks the real census uses, given a planted source or list.
 
 
@@ -380,6 +404,19 @@ def test_planted_a_model_run_without_a_driver_or_a_driver_not_written_fails():
         "title: no driver for the lifecycle scenarios", "summary: no driver for the lifecycle scenarios",
         *(f"{name}: its driver {named} is not a driver of tests/lifecycle_drivers.py"
           for name, named in (("extract", "Extract"), ("lookup", "Owner"), ("index", "Driver"), ("merge", "Cited")))]
+
+
+def test_planted_an_effect_outside_dropped_or_a_sending_kind_counted_as_making_no_request_fails():
+    import dataclasses
+
+    import lifecycle_drivers
+    planted = {**CONTRACT, "project_export": dataclasses.replace(CONTRACT["project_export"], effect_outside=False),
+               "extract": dataclasses.replace(CONTRACT["extract"], effect_outside=True),
+               "merge": dataclasses.replace(CONTRACT["merge"], sends=True)}
+    assert declared_problems(planted, lifecycle_drivers) == [
+        "extract: its effect is outside, but its driver offers no published hold",
+        "project_export: its driver offers a published hold, but its entry's effect is not outside",
+        "merge: its driver counts no request, but its entry sends"]
 
 
 def test_planted_a_workflow_the_details_name_in_a_tuple_fails():
