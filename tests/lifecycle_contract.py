@@ -126,7 +126,7 @@ CONTRACT = dict(
                        ending=True, details="other", label="settings.workflowZotero", records=("items", "material_ids"),
                        effect_outside=False, differs={}),
     full_backup=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
-                     path=_LOCAL, ending=False, details=None, label="settings.workflowFullBackup", records=(),
+                     path=_LOCAL, ending=True, details=None, label="settings.workflowFullBackup", records=(),
                      effect_outside=True, differs={
                          "L3": "its project is the General project, which deletion refuses"
                                " (backend/db/deletion.py:325-326)",
@@ -134,7 +134,7 @@ CONTRACT = dict(
                                " written without a passphrase: its file is removed and it ends failed,"
                                " passphrase_required (backend/backups.py:594, backend/backups.py:1887-1888)"}),
     project_export=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
-                        path=_LOCAL, ending=False, details=None, label="settings.workflowExport", records=(),
+                        path=_LOCAL, ending=True, details=None, label="settings.workflowExport", records=(),
                         effect_outside=True, differs={
                             "L4": "it sends nothing, yet a stricter level or the review lock on its project stops one"
                                   " written without a passphrase: its file is removed and it ends failed,"
