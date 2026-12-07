@@ -3,7 +3,7 @@
 // whether it is up to date or being rebuilt, how search runs now (by keywords and meaning, or by
 // keywords only and why), its passages indexed and embedded, and Rebuild. "Rebuilt" is said only once
 // the rebuild's run has succeeded, its keyword rows and its embeddings committed.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { useT } from '../i18n/index.js';
 import { useAction } from '../action.js';
@@ -27,17 +27,24 @@ export function IndexSection({ project }) {
     const timer = setTimeout(load, indexPoll(index));
     return () => clearTimeout(timer);
   }, [index, load]);
+  const drawn = useRef(true); // a rebuild is followed only while this is drawn; the background-run list shows it otherwise
+  useEffect(() => { // set again on every setup: StrictMode runs setup, cleanup and setup
+    drawn.current = true;
+    return () => { drawn.current = false; };
+  }, []);
 
   async function rebuild() {
     setOutcome(null);
     const started = await run(() => rebuildIndex(project.id));
-    if (!started) return;
+    if (!started || !drawn.current) return; // no longer drawn: nothing more is asked or set
     load();
-    let ended = await followRun(started.run_id, () => load());
+    let ended = await followRun(started.run_id, () => load(), undefined, () => drawn.current);
+    if (!ended) return;
     if (started.rebuild_pending) { // asked while another run ran: the rebuild is the run that one's end records
       const next = rebuildAfter(started, ended, await indexStatus(project.id, started.run_id).catch(() => null));
-      ended = next ? await followRun(next, () => load()) : { status: 'cancelled' };
+      ended = next ? await followRun(next, () => load(), undefined, () => drawn.current) : { status: 'cancelled' };
     }
+    if (!drawn.current) return; // gone while that end was looked up or that rebuild followed (followRun's null)
     setOutcome(ended.status === 'succeeded' ? 'rebuilt' : 'stopped');
     load();
   }

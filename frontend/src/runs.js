@@ -1,5 +1,5 @@
 // Background runs as the interface follows them (backend/app.py /api/activity): a run started
-// elsewhere, such as a full backup or an export, read until it ends.
+// elsewhere, such as a full backup or an export, read until it ends or what follows it goes.
 import { get, post } from './api.js';
 
 const POLL_MS = 700;
@@ -7,11 +7,13 @@ const POLL_MS = 700;
 // The run's row in the background-run list once it has ended; onProgress(row) is called with each
 // row read while it runs. A failed read is tried again at the next turn. A run the list no longer has
 // (its project deleted since, which deletes its runs) has ended: it reads as stopped because its
-// project changed. alive() false (what follows it went away) stops following: null.
+// project changed. alive() is required, true while what follows the run is drawn: once it is false,
+// nothing more is asked and a read under way is dropped: null.
 export const GONE = { status: 'cancelled', cancel_reason: 'revoked', result: null };
 
 export async function followRun(runId, onProgress = () => {}, wait = (ms) => new Promise((r) => setTimeout(r, ms)),
-  alive = () => true) {
+  alive) {
+  if (typeof alive !== 'function') throw new TypeError('followRun needs alive(): true while what follows the run is drawn');
   while (alive()) {
     let read = null;
     try {
@@ -19,6 +21,7 @@ export async function followRun(runId, onProgress = () => {}, wait = (ms) => new
     } catch {
       read = null;
     }
+    if (!alive()) break; // gone while it was read: its answer goes nowhere
     const row = read?.[0];
     if (read && !row) return { ...GONE, run_id: runId };
     if (row && row.status !== 'running') return row;
