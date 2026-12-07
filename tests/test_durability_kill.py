@@ -1,4 +1,5 @@
-"""A process killed at each commit boundary of a turn, of its title run and of its memory extraction (S1-21a).
+"""A process killed at each commit boundary of a turn, of its title run and of its memory extraction (S1-21a), and once
+a Stop on its title run is answered (the recorded Stop, ticket 74).
 
 A child process runs the app on a data folder, with model calls answered by an
 in-process mock (it opens no socket), and kills itself with SIGKILL at the point
@@ -115,6 +116,17 @@ elif scenario == "answer_committed":  # M3 G1f: the answer's commit has committe
             crash()
         return final
     runs.Harness._ended = ended_then_crash
+elif scenario == "answer_committed_stopped":  # the recorded Stop: the title run the answer's commit holds, its task to
+    ended = runs.Harness._ended  # come, is stopped, and the process ends once the Stop is answered
+    async def ended_stopped_then_crash(self, active, fn):
+        final = await ended(self, active, fn)
+        if active.kind == "turn":
+            title = await self._read(lambda conn: conn.execute("SELECT id FROM runs WHERE workflow = 'title'").fetchone()[0])
+            if await self.cancel(title) != {"run_id": title, "status": "cancelling"}:
+                os._exit(4)  # not the answer under test
+            crash()
+        return final
+    runs.Harness._ended = ended_stopped_then_crash
 elif scenario == "cited_after_commit":  # after the turn's primary commit, before anything else
     release = runs.Registry.release
     def release_then_crash(self, active):
@@ -157,7 +169,7 @@ async def main():
                 conversation = (await client.post("/api/conversations", json={"project_id": project})).json()["id"]
                 await client.post(f"/api/conversations/{conversation}/message/stream",
                                   json={"content": "What do minimum wages do to earnings?"})
-            elif scenario == "answer_committed":  # G1f: an untitled conversation, memory on: a title and an extraction
+            elif scenario.startswith("answer_committed"):  # G1f: an untitled conversation, memory on: a title and an extraction
                 await client.post("/api/setup", json={"openrouter_key": "sk-or-test-not-a-real-key"})
                 conversation = (await client.post("/api/conversations", json={})).json()["id"]
                 await client.post(f"/api/conversations/{conversation}/message/stream",
@@ -396,6 +408,25 @@ async def test_killed_at_the_answers_commit_before_its_runs_start_each_runs_once
         found, _, _, status = await memory_state(client)
         assert found == [("We use interviews.", "confirmed")] and status == [("indexed",)]
         assert await rows(client, "SELECT title, title_rev FROM conversations") == [("Recovered title", 1)]
+
+
+async def test_killed_once_a_stop_is_answered_the_stopped_run_never_runs_and_the_other_runs_once(tmp_path):
+    # The recorded Stop (ticket 74): a Cancel of the title run the answer's commit recorded, before its task exists, is
+    # answered cancelling, and the process is killed before that task starts. The next launch ends the title run
+    # cancelled, researcher, with no request and no attempt; the extraction runs once.
+    data = tmp_path / "data"
+    run_child(data, "answer_committed_stopped")
+    provider, app = await restart(data)
+    restarted_extraction(provider)
+    async with app as client:
+        await background_idle(client)
+        assert sorted(await rows(client, "SELECT workflow, status, cancel_reason, attempts FROM runs"
+                                         " WHERE kind = 'background'")) == [
+            ("memory", "succeeded", None, 1), ("title", "cancelled", "researcher", 0)]
+        assert (len(provider.titles), len(provider.extractions), provider.answers) == (0, 1, [])
+        assert await rows(client, "SELECT title, title_rev FROM conversations") == [(None, 0)]
+        assert await rows(client, "SELECT count(*) FROM budget_reservations WHERE run_id ="
+                                  " (SELECT id FROM runs WHERE workflow = 'title')") == [(0,)]
 
 
 async def test_killed_during_the_extraction_call_restarts_it_once_and_writes_its_records_once(tmp_path):

@@ -6,8 +6,9 @@ run written under backend/, nested packages included, with a literal kind and wo
 must have exactly one entry in tests/lifecycle_contract.py, and each entry must be found, but the child run's, which
 says no backend module writes one yet. The lists checked against the entries: governance.UNSENT_WORKFLOWS (the
 entries that send nothing), deletion.SCOPE_LINKS (the input keys that name records), Harness.endings,
-materials._WORKFLOWS and materials._other (the background-run list's details), and the background-run list's labels
-(Settings.jsx WORKFLOWS) with both catalogs. The turn and every run that calls a model must name a driver of the
+materials._WORKFLOWS and materials._other (the background-run list's details), the background-run list's labels
+(Settings.jsx WORKFLOWS) with both catalogs, and runs.STOP_NOT_RECORDED (the background kinds no launch starts again,
+whose restart is fresh or interrupted: a Stop on any other is recorded). The turn and every run that calls a model must name a driver of the
 shared lifecycle scenarios (tests/lifecycle_drivers.py, G1b); an entry whose effect is published outside has a driver
 that can hold its run once it is published, and a driver that counts no request is of an entry that sends nothing
 (G1c). Planted cases show the census, the dispatch's reading and the unsent, scope-link, details, label, driver and
@@ -275,6 +276,32 @@ def test_every_background_run_has_a_label_in_the_list_and_both_catalogs(name):
     assert label_problems(name, CONTRACT, labels(SETTINGS), CATALOGS) == []
 
 
+def unrecorded_problems(unrecorded, contract):
+    """The recorded Stop (backend/runs.py Harness.cancel): the background workflows whose Stop is not recorded are those
+    no launch starts again, the entries whose restart is fresh or interrupted; every other workflow's is, a new one's
+    too."""
+    never = {name for name, entry in contract.items() if entry.kind == "background"
+             and entry.restart in ("fresh", "interrupted")}
+    return [f"{name}: its Stop is not recorded, but a launch starts it again" for name in sorted(set(unrecorded) - never)] \
+        + [f"{name}: no launch starts it again, but its Stop would be recorded" for name in sorted(never - set(unrecorded))]
+
+
+def test_the_stops_not_recorded_are_of_the_kinds_no_launch_starts_again():
+    from backend.runs import STOP_NOT_RECORDED
+    assert unrecorded_problems(STOP_NOT_RECORDED, CONTRACT) == []
+
+
+def test_planted_a_kind_left_out_of_the_stops_not_recorded_or_one_a_launch_starts_again_in_them_fails():
+    import dataclasses
+
+    from backend.runs import STOP_NOT_RECORDED
+    planted = {**CONTRACT, "digest": dataclasses.replace(CONTRACT["index"], driver=None)}  # a new kind no launch resumes
+    assert unrecorded_problems(STOP_NOT_RECORDED, planted) == [
+        "digest: no launch starts it again, but its Stop would be recorded"]
+    assert unrecorded_problems((*STOP_NOT_RECORDED, "lookup"), CONTRACT) == [
+        "lookup: its Stop is not recorded, but a launch starts it again"]
+
+
 def driver_problems(contract, drivers):
     """G1b: the turn and every run that calls a model (an entry of kind turn, or ending through _finish_background
     alone) names a driver, and each driver an entry names is one of tests/lifecycle_drivers.py: a subclass of its
@@ -371,7 +398,7 @@ def test_planted_a_child_writer_a_new_literal_kind_and_a_stale_or_missing_entry_
         "ghost: stale, its entry names a run no backend module writes or runs"]
     assert census_problems({name: e for name, e in CONTRACT.items() if name != "merge"}, found) == [
         "merge: found at Harness.workflows, but it has no entry in tests/lifecycle_contract.py",
-        "merge: found at references.py:170, but it has no entry in tests/lifecycle_contract.py"]
+        "merge: found at references.py:171, but it has no entry in tests/lifecycle_contract.py"]
 
 
 def test_planted_a_new_name_in_the_unsent_list_or_a_scope_link_removed_fails():

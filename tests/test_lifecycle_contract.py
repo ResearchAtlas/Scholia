@@ -31,6 +31,17 @@ declaration (calls None, its entry sending nothing), and is not counted (`sent`)
 - test_stop_as_its_write_begins: a Stop that lands once local work's answer is in and before the write that applies it
   (a reading's or a merge's terminal write, a Zotero item's commit, a lookup's outcome): nothing of that write is
   applied (L2); the lookup's case is a strict expected failure, a defect of older code (WRITE_GAPS);
+- test_stop_then_the_process_ends (the recorded Stop, ticket 74): Stop at its hold point, then the process ends before
+  the run's own final record commits (its final writes fail and the app closes): a background kind a launch would start
+  again reads running with the researcher's reason in its record, and the next launch ends it cancelled, researcher,
+  sending nothing and applying nothing more; a kind no launch starts again (backend/runs.py STOP_NOT_RECORDED) keeps
+  the Stop in memory only, as before, and the launch ends it interrupted (L2, L6).
+  test_a_stop_in_its_record_that_it_has_not_heard_leaves_its_final_write_no_effect: a kind whose final write applies its
+  effect, its final write finding a Stop in its record the run never heard, applies nothing (L2).
+  test_a_stop_on_a_turn_writes_nothing_while_it_runs: a turn's Stop is written with its final record only, and
+  test_a_stop_on_a_kind_no_launch_starts_again_takes_no_write: a Stop on such a kind writes nothing either.
+  test_a_stop_and_a_tightening_on_a_run_nothing_holds_in_either_order: revoked wins where a tightening revokes the kind,
+  the researcher's reason where it does not (L2, L4);
 - test_delete_owner: each declared owner, and each record in its scope, deleted through the API while it is held: no
   request after, no effect, nothing deleted recreated; it ends cancelled, revoked, or went with its owner; its spending
   stays in the project with the deleted links cleared, its call settled once, or goes with the project (L3, L7).
@@ -58,8 +69,10 @@ declaration (calls None, its entry sending nothing), and is not counted (`sent`)
   an index run, Zotero and an offer check it at each request, a merge's record and an archive's passphrase go with its
   end), while a reading starts its child first;
 - test_cancel_before_the_kick: a Cancel of a title or memory run once the answer's commit has recorded it and before its
-  task exists (G1f): it reads running, the reply is cancelling, and it ends cancelled, researcher, with nothing sent,
-  whether it then starts or the app closes first (shutdown waits for its cancelled record), never starting later;
+  task exists (G1f): it reads running, the reply is cancelling once the Stop is in its record, and it ends cancelled,
+  researcher, with nothing sent, whether it then starts or the app closes first (shutdown waits for its cancelled
+  record), never starting later; test_cancel_before_the_kick_while_a_long_write_holds_the_writer: the run hears the
+  Stop at once and the reply waits for the Stop's write;
 - test_between_the_commit_and_the_start: the same moment, the turn waiting on the event loop so another write can
   commit: its conversation deleted, a tightening, the review lock, or its project's budget lowered (G1f);
 - test_a_restore_refuses_its_index_runs_list_and_cancel_until_its_kick_holds_them: the index entry's L1 difference;
@@ -67,7 +80,9 @@ declaration (calls None, its entry sending nothing), and is not counted (`sent`)
   timed out; and every entry but the child run has a driver (G1c item 17).
 
 What they do not prove:
-- a crash: only a graceful restart, once the records are final (G1d kills a launch); nor L9 (S1-25);
+- a crash: only a graceful restart, once the records are final (G1d kills a launch), or, for the recorded Stop, a run's
+  final writes failing before the app closes (a real kill once a Stop is answered: a title run's, in
+  tests/test_durability_kill.py); nor L9 (S1-25);
 - a Stop, deletion or tightening at any point but the hold point (and, for Stop, the reserved step before it, an
   archive's published file, local work's write and the final commit; for title and memory runs, a Cancel, a deletion,
   a tightening, the review lock or a lowered budget between the answer's commit and the run's start too), or a project
@@ -122,7 +137,7 @@ from backend.db.deletion import KINDS
 from lifecycle_contract import CONTRACT
 from lifecycle_drivers import COST
 from scholia_app import background_idle, started
-from test_detached_tail import paused_after_the_answers_commit, wait_for as until
+from test_detached_tail import paused_after_the_answers_commit, wait_for as until, writer_busy
 from test_memory import set_project
 
 pytestmark = pytest.mark.asyncio
@@ -493,6 +508,322 @@ async def test_stop_as_its_write_begins(name, tmp_path):
     held_or_finished(watches)
 
 
+# The recorded Stop (ticket 74): a Stop on a background run a launch would start again (its entry's restart is rules or
+# inputs) is written into its record (backend/runs.py Harness.cancel); on the others (STOP_NOT_RECORDED) it stays in
+# memory, as before.
+BACKGROUND = [name for name in DRIVEN if CONTRACT[name].kind == "background"]
+
+
+def recorded_stop(name):
+    return CONTRACT[name].restart in ("rules", "inputs")
+
+
+class ProcessEnded(Exception):
+    """The process ended inside the run's final write: nothing of that write commits."""
+
+
+def ends_with_the_process(harness, run_id):
+    """The run's final writes (Harness._finish_background, Harness._finish_local) fail for it, as when the process ends
+    inside them: from here on nothing of its end commits in this launch."""
+    for name in ("_finish_background", "_finish_local"):
+        def ending(conn, active, *args, _real=getattr(harness, name), **kwargs):
+            if active.run_id == run_id:
+                raise ProcessEnded()
+            return _real(conn, active, *args, **kwargs)
+        setattr(harness, name, ending)
+
+
+@pytest.mark.parametrize("name", BACKGROUND)
+async def test_stop_then_the_process_ends(name, tmp_path):
+    """L2, L6: Stop at its hold point, then the process ends before the run's own final record commits (its final
+    writes fail, as when the process ends inside them, and the app closes). A kind a launch would start again reads
+    running with the researcher's reason in its record, and the next launch ends it cancelled, researcher, with no
+    request and nothing applied but what had committed when the Stop was seen, its open reservation settled once at its
+    estimate. A kind no launch starts again keeps the Stop in memory only, as before: no reason in its record, and the
+    launch ends it interrupted, as its entry's restart says."""
+    driver, watches = driver_of(name), []
+    recorded = recorded_stop(name)
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        harness = client.state["harness"]
+        await driver.setup(client)
+        run_id, held = await held_run(driver, client)
+        committed = await driver.effect(client, run_id)
+        task = harness.registry.runs[run_id].task
+        ends_with_the_process(harness, run_id)
+        before = sent(driver, client)
+        # its task ends with its final write failed, so it reads interrupted: held by nothing, still running
+        assert (await client.post(f"/api/runs/{run_id}/cancel")).json() == {"run_id": run_id, "status": "interrupted"}
+        with contextlib.suppress(ProcessEnded):
+            await task
+        await ended(client, run_id)
+        assert await record(client, run_id) == [("running", "researcher" if recorded else None)]
+        assert sent(driver, client) == before
+        assert await driver.effect(client, run_id) == committed
+    watch.unheld.pop(run_id, None)  # left running and held by nothing, as its reply says
+    async with launched(driver, tmp_path, watches, again=True) as (client, watch):
+        await ended(client, run_id)  # one waiting on its question is not idle work (background_idle)
+        if recorded:
+            assert await record(client, run_id) == [("cancelled", "researcher")]
+            assert sent(driver, client) in (0, None)  # nothing sent for it at the launch
+            assert await driver.effect(client, run_id) == committed
+            if held:
+                assert await reservation(client, held) == await estimated(client, held)
+            await costs(client, run_id)
+            await through(client, watch, name, run_id)
+        else:
+            assert await record(client, run_id) == [("interrupted", None)]
+    held_or_finished(watches)
+
+
+async def test_a_stop_on_a_turn_writes_nothing_while_it_runs(tmp_path, monkeypatch):
+    """A turn's Stop is written with its final record, as before, never while it runs: Stop on a turn at its answer's
+    call while a long write holds the writer (its final write queued behind it) is answered at once (cancelling, past a
+    shortened wait), which a write of the Stop's own, queued behind it too, would not let it be, and its record still
+    runs with no reason; once the writer is free it ends cancelled, researcher."""
+    from backend import runs as runs_module
+    driver, watches = driver_of("agent"), []
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        await driver.setup(client)
+        run_id, _ = await held_run(driver, client)
+        monkeypatch.setattr(runs_module, "CANCEL_WAIT_SECONDS", 0.2)
+        async with writer_busy(client):
+            stop = client.post(f"/api/runs/{run_id}/cancel")
+            assert (await asyncio.wait_for(stop, 5)).json() == {"run_id": run_id, "status": "cancelling"}
+            assert await record(client, run_id) == [("running", None)]
+        await ended(client, run_id)
+        assert await record(client, run_id) == [("cancelled", "researcher")]
+        await through(client, watch, "agent", run_id)
+    held_or_finished(watches)
+
+
+@pytest.mark.parametrize("name", [name for name in BACKGROUND if not recorded_stop(name)])
+async def test_a_stop_on_a_kind_no_launch_starts_again_takes_no_write(name, tmp_path, monkeypatch):
+    """A Stop on a kind no launch starts again (STOP_NOT_RECORDED) stays in memory, as before: held at its hold point
+    while a long write holds the writer, it is answered at once (cancelling, past a shortened wait, its own final write
+    queued behind that long write), which a write of the Stop's own would not let it be, and its record keeps no reason;
+    once the writer is free it ends cancelled, researcher, as a Stop always ended it."""
+    from backend import runs as runs_module
+    driver, watches = driver_of(name), []
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        await driver.setup(client)
+        run_id, _ = await held_run(driver, client)
+        monkeypatch.setattr(runs_module, "CANCEL_WAIT_SECONDS", 0.2)
+        async with writer_busy(client):
+            stop = client.post(f"/api/runs/{run_id}/cancel")
+            assert (await asyncio.wait_for(stop, 5)).json() == {"run_id": run_id, "status": "cancelling"}
+            assert await record(client, run_id) == [("running", None)]
+        await ended(client, run_id)
+        assert await record(client, run_id) == [("cancelled", "researcher")]
+        await through(client, watch, name, run_id)
+    held_or_finished(watches)
+
+
+def stoppable_read(fn):
+    """Whether a read is Harness.cancel's read of whether the Stop is still to record (_STOPPABLE)."""
+    return any(isinstance(c, str) and c.startswith("SELECT 1 FROM runs WHERE") for c in fn.__code__.co_consts)
+
+
+async def let_go_unheld(client, run_id):
+    """The app closes at the run's hold point, letting it go still running, then admits again before its kick (half of
+    a resume): the run reads running in its record and nothing here holds it. Returns the runs so let go (this one, and
+    the app's others still running), which read interrupted until a kick holds them."""
+    harness = client.state["harness"]
+    assert await harness.shutdown() == 0
+    harness.registry.closed = False
+    assert not harness.registry.is_active(run_id) and await record(client, run_id) == [("running", None)]
+    return {run for (run,) in await rows(client, "SELECT id FROM runs WHERE status = 'running'")}
+
+
+@pytest.mark.parametrize("b", ["answered", "dropped"])
+@pytest.mark.parametrize("name", ["lookup", "model_offer"])
+async def test_two_cancels_with_a_holder_taken_between_them_both_reach_it(name, b, tmp_path):
+    """Cancels A and B on a run nothing holds both look at the registry first; A reads that the Stop is still to record
+    and writes it; meanwhile a kick takes the run and its start reads the record before the Stop is in it (a lookup's
+    last request goes out, an offer's holder reads the researcher's answer to it); B then reads the Stop A recorded.
+    Whatever its read found, B looks at the registry again and asks that holder before it answers, or ends if its
+    request was dropped: the holder has heard by then, so nothing is applied or handed off after (no paper changed, no
+    download begun), and the run ends cancelled, researcher."""
+    driver, watches = driver_of(name), []
+    driver.hold = "last" if name == "lookup" else None
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        harness, db = client.state["harness"], client.state["db"]
+        await driver.setup(client)
+        run_id, _ = await held_run(driver, client)
+        committed = await driver.effect(client, run_id)
+        let_go = await let_go_unheld(client, run_id)
+        if name == "model_offer":  # the researcher's answer, in the record (asks.answer, as its route writes it)
+            from backend import asks
+            [ask] = [a for a in await rows(client, "SELECT json_extract(data, '$.ask_id') FROM run_events"
+                                                   " WHERE run_id = ? AND type = 'ask'", run_id)]
+            await asyncio.to_thread(db.write, lambda conn: asks.answer(conn, run_id, ask[0], option=driver.option))
+        reached = {step: asyncio.Event() for step in ("a write", "a written", "b read")}
+        go = {step: asyncio.Event() for step in reached}
+        real_read, real_through, reads = harness._read, harness._write_through, []
+
+        async def held_read(fn):  # B's read of whether the Stop is still to record waits until "b read"
+            if stoppable_read(fn):
+                reads.append(fn)
+                if len(reads) == 2:
+                    reached["b read"].set()
+                    await go["b read"].wait()
+            return await real_read(fn)
+
+        async def held_through(fn):  # A's write of the Stop waits, before it and once it has committed
+            if "Harness.cancel" not in fn.__qualname__:
+                return await real_through(fn)
+            reached["a write"].set()
+            await go["a write"].wait()
+            found = await real_through(fn)
+            reached["a written"].set()
+            await go["a written"].wait()
+            return found
+        harness._read, harness._write_through = held_read, held_through
+        a = asyncio.create_task(harness.cancel(run_id))
+        await asyncio.wait_for(reached["a write"].wait(), 10)
+        b_task = asyncio.create_task(harness.cancel(run_id))
+        await asyncio.wait_for(reached["b read"].wait(), 10)  # both looked and found nothing holding it
+        before = sent(driver, client)
+        if name == "model_offer":
+            answer_reached, answer_go = driver.answer_read(client, run_id)
+        await harness.kick_background()
+        holder = harness.registry.runs[run_id]
+        if name == "lookup":  # its last request is out again, its answer still to come
+            await until(lambda: sent(driver, client) > before
+                        and client.provider.scholarly.hosts[-1] == "api.crossref.org")
+        else:
+            assert await asyncio.to_thread(answer_reached.wait, 10), "its holder never read the answer"
+        go["a write"].set()
+        await asyncio.wait_for(reached["a written"].wait(), 10)  # the Stop committed; A is not back yet
+        assert await record(client, run_id) == [("running", "researcher")]
+        if b == "dropped":
+            b_task.cancel()
+        go["b read"].set()
+        if b == "answered":
+            assert (await b_task)["run_id"] == run_id
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await b_task
+        assert holder.cancel_requested.is_set()  # before B's answer, or B's end
+        handed = sent(driver, client)
+        if name == "model_offer":
+            answer_go.set()
+        driver.release()
+        go["a written"].set()
+        await a
+        await ended(client, run_id)
+        assert await record(client, run_id) == [("cancelled", "researcher")]
+        assert await driver.effect(client, run_id) == committed  # no paper changed, no download begun
+        assert sent(driver, client) == handed
+        await through(client, watch, name, run_id)
+    for run in let_go:  # held by nothing while they were let go
+        watches[0].unheld.pop(run, None)
+    held_or_finished(watches)
+
+
+async def test_a_stop_on_a_kind_no_launch_starts_again_reaches_a_holder_taken_while_a_stale_claim_is_recorded(tmp_path):
+    """A Cancel on an index run nothing holds looks at the registry, then records a released stale claim's turn first
+    (Harness._record_dropped), its write behind a long write; meanwhile a kick takes the run. It looks at the registry
+    again and asks that holder before it answers, as it would have found it had it looked after that record."""
+    driver, watches = driver_of("index"), []
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        harness = client.state["harness"]
+        await driver.setup(client)
+        run_id, _ = await held_run(driver, client)
+        let_go = await let_go_unheld(client, run_id)
+        [(reading,)] = await rows(client, "SELECT id FROM runs WHERE workflow = 'extract'")
+        harness.registry.dropped.append(reading)  # a claim's record still to write: it finds that run ended
+        async with writer_busy(client):
+            cancel = asyncio.create_task(harness.cancel(run_id))
+            await until(lambda: not harness.registry.dropped)  # it looked, and records the claim behind the long write
+            await harness.kick_background()
+            holder = harness.registry.runs[run_id]
+        reply = await cancel
+        assert holder.cancel_requested.is_set() and reply["run_id"] == run_id
+        driver.release()
+        await ended(client, run_id)
+        assert await record(client, run_id) == [("cancelled", "researcher")]
+    for run in let_go:
+        watches[0].unheld.pop(run, None)
+    held_or_finished(watches)
+
+
+@pytest.mark.parametrize("order", ["stop_first", "tighten_first"])
+@pytest.mark.parametrize("name", ["title", "extract"])  # a kind a tightening revokes, and one it lets go on
+async def test_a_stop_and_a_tightening_on_a_run_nothing_holds_in_either_order(name, order, tmp_path):
+    """Both recorded on a run still running and held by nothing (the app closed at its hold point, letting it go, then
+    the two came, then a resume): a tightening overwrites a recorded Stop and a Stop leaves a revocation as it is, so a
+    kind the tightening revokes ends cancelled, revoked, in either order, and one it lets go on (a reading) ends
+    cancelled, researcher. Nothing more is sent, nothing applied."""
+    driver, watches = driver_of(name), []
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        harness = client.state["harness"]
+        await driver.setup(client)
+        run_id, _ = await held_run(driver, client)
+        committed = await driver.effect(client, run_id)
+        assert await harness.shutdown() == 0  # stopped for it and let go, still running for a resume
+        assert await record(client, run_id) == [("running", None)]
+        before = sent(driver, client)
+
+        async def stop():
+            assert (await client.post(f"/api/runs/{run_id}/cancel")).json() == {"run_id": run_id,
+                                                                                 "status": "interrupted"}
+
+        async def tighten():
+            response = await client.post(f"/api/projects/{driver.project}/sensitivity", json={"level": "local_only"})
+            assert response.status_code == 200, response.text
+        for step in (stop, tighten) if order == "stop_first" else (tighten, stop):
+            await step()
+        reason = "revoked" if CONTRACT[name].sends else "researcher"
+        assert await record(client, run_id) == [("running", reason)]
+        await harness.resume()
+        await ended(client, run_id)
+        assert await record(client, run_id) == [("cancelled", reason)]
+        assert sent(driver, client) == before
+        assert await driver.effect(client, run_id) == committed
+        await costs(client, run_id)
+        await through(client, watch, name, run_id)
+    held_or_finished(watches)
+
+
+# Kinds a launch would start again whose final write applies their effect: those that call a model, and local work whose
+# driver holds that write (Local.finished_locally: a reading, a merge).
+FINAL_EFFECTS = [name for name in BACKGROUND if recorded_stop(name) and (
+    CONTRACT[name].path == ("_finish_background",)
+    or getattr(lifecycle_drivers, CONTRACT[name].driver).before_its_write is lifecycle_drivers.Local.finished_locally)]
+
+
+@pytest.mark.parametrize("name", FINAL_EFFECTS)
+async def test_a_stop_in_its_record_that_it_has_not_heard_leaves_its_final_write_no_effect(name, tmp_path):
+    """L2: released, the run's final write finds a Stop in its record that the run has not heard (Harness.cancel's
+    write, which the single writer committed first, its in-memory request still to reach a holder taken during that
+    write): it ends cancelled, researcher, with nothing of its effect applied."""
+    driver, watches = driver_of(name), []
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        harness = client.state["harness"]
+        await driver.setup(client)
+        run_id, _ = await held_run(driver, client)
+        committed = await driver.effect(client, run_id)
+        active = harness.registry.runs[run_id]
+        for path in ("_finish_background", "_finish_local"):
+            def stopped_first(conn, run, *args, _real=getattr(harness, path), **kwargs):
+                if run.run_id == run_id:  # in its transaction, before it reads anything: as if committed just before
+                    conn.execute("UPDATE runs SET cancel_reason = 'researcher' WHERE id = ? AND status = 'running'"
+                                 " AND cancel_reason IS NULL", (run_id,))
+                return _real(conn, run, *args, **kwargs)
+            setattr(harness, path, stopped_first)
+        index_runs = await rows(client, "SELECT id FROM runs WHERE workflow = 'index'")
+        driver.release()
+        await ended(client, run_id)
+        assert not active.cancel_requested.is_set()  # it never heard the Stop
+        assert await record(client, run_id) == [("cancelled", "researcher")]
+        assert await driver.effect(client, run_id) == committed
+        # nothing asked for after it, as for what it would have applied (a memory run's index run)
+        assert await rows(client, "SELECT id FROM runs WHERE workflow = 'index'") == index_runs
+        await costs(client, run_id)
+        await through(client, watch, name, run_id)
+    held_or_finished(watches)
+
+
 async def gone(client, owner):
     table, _ = KINDS[owner.kind]
     return await rows(client, f"SELECT count(*) FROM {table} WHERE id = ?", owner.object_id) == [(0,)]
@@ -811,21 +1142,24 @@ async def test_a_restore_refuses_its_index_runs_list_and_cancel_until_its_kick_h
 @pytest.mark.parametrize("name", ["title", "memory"])
 async def test_cancel_before_the_kick(name, then, tmp_path):
     """A Cancel in the background-run list once the answer's commit has recorded the run and before its task exists (the
-    writer waits after that commit): L1, it reads running; the reply is cancelling, its task still to come
-    (Harness.cancel); L2, it ends cancelled, researcher, with no request, attempt, reservation or effect, and an
-    extraction's turn shows skipped; it never starts at a later kick, resume or launch. Either its task then starts, or
-    the app closes first: its task, started while the app closes, writes its cancelled record, and shutdown waits for
-    that write before it returns."""
+    turn waits on the event loop after that commit, the writer free): L1, it reads running; the reply is cancelling, its
+    task still to come (Harness.cancel), and comes once the Stop is in its record, still running (the recorded Stop);
+    L2, it ends cancelled, researcher, with no request, attempt, reservation or effect, and an extraction's turn shows
+    skipped; it never starts at a later kick, resume or launch. Either its task then starts, or the app closes first:
+    its task, started while the app closes, writes its cancelled record, and shutdown waits for that write before it
+    returns."""
     driver, watches = driver_of(name), []
     async with launched(driver, tmp_path, watches) as (client, watch):
         harness = client.state["harness"]
         await driver.setup(client)
         before = driver.calls(client)
-        watch.pause = f"SELECT id FROM runs WHERE workflow = '{name}' AND status = 'running'"
+        reached, go = paused_after_the_answers_commit(harness)
         starting = asyncio.create_task(driver.start(client))
-        run_id = await watch.paused_at()  # recorded by the answer's commit; its task is still to come
+        await asyncio.wait_for(reached.wait(), 10)  # recorded by the answer's commit; its task is still to come
+        [(run_id,)] = await rows(client, "SELECT id FROM runs WHERE workflow = ?", name)
         assert await read_status(client, run_id) == "running"
         assert (await client.post(f"/api/runs/{run_id}/cancel")).json() == {"run_id": run_id, "status": "cancelling"}
+        assert await record(client, run_id) == [("running", "researcher")]
         if then == "close":
             reached, written, finish = threading.Event(), threading.Event(), harness._finish_background
 
@@ -837,7 +1171,7 @@ async def test_cancel_before_the_kick(name, then, tmp_path):
             harness._finish_background = paused
             closing = asyncio.create_task(harness.shutdown())
             await until(lambda: harness.registry.closed)
-        watch.go.set()
+        go.set()
         if then == "close":
             assert await asyncio.to_thread(reached.wait, 10), "its cancelled record was not written as the app closed"
             assert not closing.done()  # shutdown waits for that write
@@ -864,6 +1198,39 @@ async def test_cancel_before_the_kick(name, then, tmp_path):
         await background_idle(client)
         assert driver.calls(client) == 0
         assert await record(client, run_id) == [("cancelled", "researcher")]
+    held_or_finished(watches)
+
+
+async def test_cancel_before_the_kick_while_a_long_write_holds_the_writer(tmp_path):
+    """The same Cancel while a long write holds the writer: the run has heard the Stop before any reply (it is asked at
+    once, in memory, before any write, a stale claim's record included), and the reply waits for the Stop's write
+    behind that long write; once it is let go, the reply is cancelling, the Stop in the record, and the run ends
+    cancelled, researcher, with nothing sent."""
+    driver, watches = driver_of("title"), []
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        harness = client.state["harness"]
+        await driver.setup(client)
+        reached, go = paused_after_the_answers_commit(harness)
+        starting = asyncio.create_task(driver.start(client))
+        await asyncio.wait_for(reached.wait(), 10)
+        [(run_id, turn)] = await rows(client, "SELECT id, source_turn_id FROM runs WHERE workflow = 'title'")
+        harness.registry.dropped.append(turn)  # a stale claim's record still to write: it finds that turn ended
+        async with writer_busy(client) as free:
+            cancel = asyncio.create_task(client.post(f"/api/runs/{run_id}/cancel"))
+            await until(lambda: harness.registry.runs[run_id].cancel_requested.is_set())  # heard at once
+            await asyncio.sleep(0.2)
+            assert not cancel.done()  # its reply waits for the Stop's write
+            free.set()
+            assert (await cancel).json() == {"run_id": run_id, "status": "cancelling"}
+        assert await record(client, run_id) == [("running", "researcher")]
+        go.set()
+        await until(lambda: not any(active.kind == "turn" for active in list(harness.registry.runs.values())))
+        await ended(client, run_id)
+        starting.cancel()  # its request never comes once the run is stopped
+        await asyncio.gather(starting, return_exceptions=True)
+        assert await record(client, run_id) == [("cancelled", "researcher")]
+        assert driver.calls(client) == 0
+        await through(client, watch, "title", run_id)
     held_or_finished(watches)
 
 

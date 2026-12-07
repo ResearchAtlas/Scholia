@@ -221,32 +221,44 @@ def test_the_checks_catch_another_caller():
 
 
 def calls_to(source, name):
-    """(the chain of functions it is in, line) for each call of `name`, as a plain name or an attribute, and each import
-    of it by name."""
+    """(the chain of functions it is in, line, its text) for each call of `name`, as a plain name or an attribute, and
+    each import of it by name."""
     found = []
 
     def visit(node, chain):
         for child in ast.iter_child_nodes(node):
             inner = [*chain, child.name] if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else chain
             if isinstance(child, ast.Call) and name in (getattr(child.func, "attr", None), getattr(child.func, "id", None)):
-                found.append((tuple(chain), child.lineno))
+                found.append((tuple(chain), child.lineno, ast.unparse(child)))
             elif isinstance(child, ast.ImportFrom) and any(a.name == name for a in child.names):
-                found.append((tuple(chain), child.lineno))
+                found.append((tuple(chain), child.lineno, ast.unparse(child)))
             visit(child, inner)
 
     visit(ast.parse(source), [])
     return found
 
 
+# settle_left_open has two calls, each there once, and no other: recovery's, for every run, and _finish_background's,
+# for the run it ends.
+LEFT_OPEN = {(("recover", "record"), "spending.settle_left_open(conn)"),
+             (("_finish_background",), "spending.settle_left_open(conn, run_id)")}
+
+
 def recorder_problems(sources):
     """What breaks the one-recorder rule, for {module file name: source}."""
     problems = []
     for name, source in sources.items():
-        for callee, allowed in (("settle", "_settle_attempts"), ("_settle_attempts", "_record_attempts"),
-                                ("settle_left_open", "recover")):
-            for chain, line in calls_to(source, callee):
+        for callee, allowed in (("settle", "_settle_attempts"), ("_settle_attempts", "_record_attempts")):
+            for chain, line, _ in calls_to(source, callee):
                 if name != "runs.py" or allowed not in chain:
                     problems.append(f"{name}:{line} calls {callee} outside {allowed}")
+        for chain, line, text in calls_to(source, "settle_left_open"):
+            if name != "runs.py" or (chain, text) not in LEFT_OPEN:
+                problems.append(f"{name}:{line} calls settle_left_open, but as recovery or a cancelled ending does")
+    found = [(chain, text) for chain, _, text in calls_to(sources["runs.py"], "settle_left_open")]
+    problems += [f"runs.py: no {text} in {'.'.join(chain)}" for chain, text in sorted(LEFT_OPEN - set(found))]
+    problems += [f"runs.py: {text} more than once in {'.'.join(chain)}" for chain, text in sorted(set(found))
+                 if found.count((chain, text)) > 1]
     runs = ast.parse(sources["runs.py"])
     record = next(n for n in ast.walk(runs) if isinstance(n, ast.FunctionDef) and n.name == "_record_attempts")
     close = next(n for n in ast.walk(runs) if isinstance(n, ast.FunctionDef) and n.name == "_close_call")
@@ -285,6 +297,18 @@ def test_the_recorder_check_finds_a_second_settlement_and_a_sticky_flag():
     assert any("sets a dispatched flag" in p for p in problems)
     planted = {**sources, "app.py": sources["app.py"] + "\nfrom backend.spending import settle_left_open\n"}
     assert any(p.startswith("app.py") for p in recorder_problems(planted))
+    handler = "_close_call(conn, call, self.data_dir)  # first, as its attempts say, never at estimate by end_cancelled"
+    assert sources["runs.py"].count(handler) == 1
+    # a call with no run filter in _background's cancel handler, and the ending's own call made for every run
+    allowed = "if spending.settle_left_open(conn, run_id):"
+    assert sources["runs.py"].count(allowed) == 1
+    for planted in (sources["runs.py"].replace(handler, handler + "\n                spending.settle_left_open(conn)"),
+                    sources["runs.py"].replace("spending.settle_left_open(conn, run_id)", "spending.settle_left_open(conn)")):
+        assert any("calls settle_left_open" in p for p in recorder_problems({**sources, "runs.py": planted}))
+    gone = sources["runs.py"].replace(allowed, "if False:")  # an allowed site taken out
+    assert any(p.startswith("runs.py: no ") for p in recorder_problems({**sources, "runs.py": gone}))
+    twice = sources["runs.py"].replace(allowed, f"{allowed}\n            pass\n        {allowed}")  # and made twice there
+    assert any("more than once" in p for p in recorder_problems({**sources, "runs.py": twice}))
     old = "_record_attempts(conn, call, _running(conn, call.run_id))"
     assert old in sources["runs.py"]
     unrecorded = {**sources, "runs.py": sources["runs.py"].replace(old, "spending.release(conn, call.reservation_id)")}

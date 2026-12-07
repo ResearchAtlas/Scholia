@@ -875,6 +875,7 @@ def _new(conn, harness, project_id, inputs, key, source_key, csl, sha256, step, 
                 return None
             step["outcome"] = "waiting"
             if conn.execute("SELECT 1 FROM runs WHERE project_id = ? AND workflow = 'merge' AND status = 'running'"
+                            " AND cancel_reason IS NULL"  # not one stopped or revoked, which asks nothing more
                             " AND json_extract(inputs, '$.held.zotero.library') = ?"
                             " AND json_extract(inputs, '$.held.zotero.items[0]') = ?",
                             (project_id, inputs["library"], key)).fetchone() is None:  # asked once

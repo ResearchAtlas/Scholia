@@ -897,9 +897,11 @@ async def test_a_stop_still_reading_its_finished_turn_starts_nothing_waiting_aft
 
 
 async def test_a_stop_held_behind_a_stale_claims_record_starts_nothing_waiting_after_its_turn(tmp_path, monkeypatch):
-    # PR 52 cycle 5 (design review B3, a second way into B1): Stop pressed for a running turn waits behind the record of a
-    # released stale claim (Harness._record_dropped); the turn succeeds meanwhile. A start of the waiting message after
-    # it is refused all the same; Send still starts it.
+    # PR 52 cycle 5 (design review B3, a second way into B1): Stop pressed for a turn, from a window that still showed it
+    # running, waits behind the record of a released stale claim (Harness._record_dropped); the turn had succeeded just
+    # before. A start of the waiting message after it is refused all the same; Send still starts it. (The recorded Stop,
+    # ticket 74: a Stop now asks a turn it finds held before that record, which marks it stopped too; one that has
+    # already ended has only the Stop's own mark, made before any await, which this case keeps checking.)
     from backend import runs
     real, reached, release = runs.Harness._record_dropped, asyncio.Event(), asyncio.Event()
 
@@ -917,11 +919,11 @@ async def test_a_stop_held_behind_a_stale_claims_record_starts_nothing_waiting_a
         await gate.reached.wait()
         run_id = await running_run(client, conversation)
         queued = (await client.post(f"/api/conversations/{conversation}/queue", json={"content": "Next?"})).json()
+        gate.open.set()
+        assert (await sending)[-1]["status"] == "succeeded"  # its answer committed before the Stop reached it
         monkeypatch.setattr(runs.Harness, "_record_dropped", record_dropped)
         stopping = asyncio.create_task(client.post(f"/api/runs/{run_id}/cancel"))
         await asyncio.wait_for(reached.wait(), 5)
-        gate.open.set()
-        assert (await sending)[-1]["status"] == "succeeded"  # its answer committed before the Stop reached it
         path = f"/api/conversations/{conversation}/queue/{queued['id']}/send"
         after = await client.post(path, json={"after": run_id})
         release.set()

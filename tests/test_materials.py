@@ -1161,6 +1161,34 @@ async def test_a_text_paper_read_by_its_readers_earlier_version_is_read_once_aga
         assert await rows(client, outdated) == [("/".join(extraction.extractor_of(kind)),)]
 
 
+async def test_a_reading_stopped_while_nothing_held_it_does_not_keep_the_launch_from_reading_its_paper_again(tmp_path):
+    """The recorded Stop (ticket 74): a reading of a paper read only by its reader's earlier version, stopped while
+    nothing held it, reads running in its record with the researcher's reason until its next start ends it. It is no
+    reading under way: the launch's re-read reads the paper again all the same, and the stopped run ends cancelled."""
+    from backend.db import new_id
+    data, kind = tmp_path / "data", extraction.MARKDOWN
+    current = extraction.EXTRACTORS[kind]
+    earlier, name, make = EARLIER[kind]
+    with pytest.MonkeyPatch.context() as before:  # an earlier Scholia, as this process sees it: read here
+        read_in_process(before)
+        before.setitem(extraction.EXTRACTORS, kind, (current[0], earlier))
+        async with started(data) as client:
+            project = await project_of(client)
+            [paper] = (await added(client, project, (name, make())))["materials"]
+            await settled(client, project)
+            stopped = new_id()
+            await asyncio.to_thread(client.state["db"].write, lambda conn: conn.execute(
+                "INSERT INTO runs (id, project_id, kind, workflow, inputs, cancel_reason)"
+                " VALUES (?, ?, 'background', 'extract', ?, 'researcher')",
+                (stopped, project, json.dumps({"material_ids": [paper["id"]], "version_id": paper["version_id"]}))))
+    async with started(data, setup=False) as client:
+        await asyncio.sleep(0.5)
+        await background_idle(client, timeout=10)
+        assert await rows(client, "SELECT extractor_version FROM extractions") == [(extraction.extractor_of(kind)[1],)]
+        assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", stopped) == [
+            ("cancelled", "researcher")]
+
+
 async def test_a_paper_stored_with_half_a_surrogate_pair_is_listed_with_the_replacement_character(tmp_path):
     # Design review AA: a paper whose stored CSL holds half a pair (the escape, as an earlier build's lookup stored it)
     # failed the Library's listing; read through backend/whole_json.py and answered by the answer class, it is listed

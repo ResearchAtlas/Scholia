@@ -149,7 +149,8 @@ async def import_references(project_id: str, body: ReferenceFile, request: Reque
         papers = Duplicates(conn, project_id)
         asking = {}  # the merges waiting already, by their paper and record: the same record is asked about once
         for run, inputs in conn.execute("SELECT id, inputs FROM runs WHERE project_id = ? AND workflow = 'merge'"
-                                        " AND status = 'running'", (project_id,)).fetchall():
+                                        " AND status = 'running' AND cancel_reason IS NULL",  # not one stopped or revoked
+                                        (project_id,)).fetchall():
             inputs = json.loads(inputs or "{}")
             if (held := (inputs.get("held") or {}).get("record")) is not None:
                 asking[inputs["material_ids"][0], json.dumps(held, sort_keys=True)] = run
@@ -324,7 +325,10 @@ async def _merge_run(harness, active, project_id, inputs):
         active.answered.clear()
         option = await asyncio.to_thread(db.read, look)
         if option == "ask":
-            option = await asyncio.to_thread(db.write, ask)
+            try:
+                option = await asyncio.to_thread(db.write, ask)
+            except asks.AskRefused:  # revoked, stopped or ended meanwhile
+                raise RunOutcome("cancelled", "project_changed", "revoked") from None
         if option in OPTIONS:
             break
         with contextlib.suppress(TimeoutError):
