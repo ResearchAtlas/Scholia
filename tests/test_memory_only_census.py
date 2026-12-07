@@ -225,11 +225,12 @@ MEMORY = dict(
     ),
 )
 
-# The researcher's requested Cancel, kept only on the ActiveRun that holds a run, and in Harness.stopped: lost when the
-# process ends, and when nothing holds the run. A background run's half is planned (STOP_RECORDED): the PR that
-# records a Stop in the run's record changes that half here. A turn's half is decided (TURN_STOP). Nothing covers
-# Harness.stopped.
-STOP_RECORDED = "planned: a Stop recorded in the run's record, for a background run"
+# The researcher's requested Cancel, kept on the ActiveRun that holds a run, and in Harness.stopped. For a background
+# run of a workflow outside runs.STOP_NOT_RECORDED, Harness.cancel also writes it into the run's record
+# (STOP_RECORDED). For a turn, an index run and an archive it is in memory only: lost when the process ends, and when
+# nothing holds the run. A turn's half is decided (TURN_STOP). Nothing covers Harness.stopped.
+STOP_RECORDED = ("decided: Harness.cancel writes a Stop into a background run's record before it answers, but for the"
+                 " workflows in runs.STOP_NOT_RECORDED, which no launch starts again (ticket 74)")
 TURN_STOP = ("decided: a turn's Stop is not recorded, since a turn is never started from its record (ticket 74): it"
              " reads interrupted after a restart, with Continue")
 REQUESTED_CANCEL = dict(
@@ -237,14 +238,17 @@ REQUESTED_CANCEL = dict(
         cancel_requested=Fact(
             "that the run was asked to stop: by Stop, a revocation, the app's shutdown, or a refusal that revokes it",
             "Harness._request_cancel (from cancel, revoke, stream_closed, shutdown); Harness._call", LOST_SEEN,
-            "a background run the researcher stopped whose cancelled record was not written runs again at the next"
-            " launch: its work, its model call, or the effect of a call already recorded; a turn so stopped reads"
-            " interrupted, with Continue. A revocation is not lost: it is written to the record at once",
+            "a turn the researcher stopped whose stopped record was not written reads interrupted, with Continue. A"
+            " background run's Stop is in its record too (Harness.cancel), but for an index run and an archive: no"
+            " launch starts those again, an index run's project gets a fresh run and an archive ends interrupted."
+            " When that write fails while the Stop is still to record, the Cancel is answered with an error and the"
+            " Stop is in memory only. A revocation is not lost: it is written to the record at once",
             covered=f"{STOP_RECORDED}; {TURN_STOP}"),
         cancel_reason=Fact(
             'why: "researcher", "revoked" or "shutdown"', "Harness._request_cancel, Harness._call", LOST_SEEN,
-            '"researcher" is lost, as cancel_requested; "revoked" is in the record too, and a run stopped for'
-            ' "shutdown" starts again at the next launch, as it would have', covered=f"{STOP_RECORDED}; {TURN_STOP}"),
+            '"researcher" is as cancel_requested: in the record too for a background run of a workflow outside'
+            ' STOP_NOT_RECORDED, lost otherwise; "revoked" is in the record too, and a run stopped for "shutdown"'
+            ' starts again at the next launch, as it would have', covered=f"{STOP_RECORDED}; {TURN_STOP}"),
     ),
     Harness=dict(
         stopped=Fact(
