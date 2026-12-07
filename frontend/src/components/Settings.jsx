@@ -38,6 +38,7 @@ const LIMITS = ['agent_steps', 'tool_calls', 'turn_minutes'];
 WORKFLOWS.merge = 'settings.workflowMerge'; // S1-14: a reference file's record merged into a paper
 WORKFLOWS.zotero_import = 'settings.workflowZotero'; // S1-15: importing from Zotero
 WORKFLOWS.memory = 'settings.workflowMemory'; // S1-21a: a memory extraction after an answer
+WORKFLOWS.citation_check = 'settings.workflowCitationCheck'; // S1-19: the support judge again on an answer's citations
 const ROLES = ['council', 'chairman', 'router', 'judge', 'extractor'];
 const MAX_SUBAGENT_MODELS = 5;
 
