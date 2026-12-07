@@ -504,10 +504,12 @@ def the_sentinel(marker, path):
     """Whether what the child's session left is exactly the one process backend/reading.py's defect leaves: a reading's
     sentinel, alone, stopped, its parent launchd, its command the reading stub's, in the process group of a reading
     child that held, and not that child."""
-    stub = f"{sys.executable} {CHILD.with_name('reading_stub.py')} hold {path / 'held'}"
+    # The command by what follows its interpreter: ps names the file that runs, which is not sys.executable where the
+    # interpreter starts another (a framework build's Python.app, as on the CI runners)
+    stub = f" {CHILD.with_name('reading_stub.py')} hold {path / 'held'}"
     readers = marker["readers"]
-    return [(ppid, pid not in readers and group in readers, stopped, command)
-            for pid, ppid, group, stopped, command in marker["left"]] == [(1, True, True, stub)]
+    return [(ppid, pid not in readers and group in readers, stopped, command.endswith(stub))
+            for pid, ppid, group, stopped, command in marker["left"]] == [(1, True, True, True)]
 
 
 def left(marker, driver, path):
