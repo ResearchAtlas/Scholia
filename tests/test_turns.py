@@ -12,7 +12,8 @@ import pytest
 
 from backend import runs as runs_module
 from backend.db import new_id
-from scholia_app import PARAMETERS, FakeKeyring, MockProvider, background_idle, events, send, started
+from scholia_app import (PARAMETERS, FakeKeyring, MockProvider, answer_runs_wait_for_the_close, background_idle, events,
+                         send, started)
 
 pytestmark = pytest.mark.asyncio
 
@@ -629,16 +630,17 @@ async def test_an_invalid_reported_cost_neither_breaks_the_turn_nor_counts(tmp_p
     body = json_module.dumps({"choices": [{"message": {"content": "Fine."}}],
                               "usage": {"prompt_tokens": 1000, "completion_tokens": 1000, "cost": cost}})
     provider.replies.append((200, body.encode()))  # Infinity and NaN as some providers write them
-    async with started(tmp_path / "data", provider) as client:
-        conversation = await new_conversation(client, title="t")
-        stream = await send(client, conversation)
-        assert stream[-1]["status"] == "succeeded"
-        # Settled from the reported tokens at the price for the model, marked estimated.
-        [(settled, basis)] = await rows(client, "SELECT settled_usd, basis FROM budget_reservations")
-        assert basis == "estimated" and settled == pytest.approx(0.006)
-        [turn] = (await client.get(f"/api/conversations/{conversation}")).json()["turns"]
-        # Its tokens priced it, so it is estimated, not unknown.
-        assert turn["accounting"]["unknown_attempts"] == 0 and turn["accounting"]["reported_usd"] == 0
+    with answer_runs_wait_for_the_close():  # the answer's detached runs send and reserve nothing while it reads
+        async with started(tmp_path / "data", provider) as client:
+            conversation = await new_conversation(client, title="t")
+            stream = await send(client, conversation)
+            assert stream[-1]["status"] == "succeeded"
+            # Settled from the reported tokens at the price for the model, marked estimated.
+            [(settled, basis)] = await rows(client, "SELECT settled_usd, basis FROM budget_reservations")
+            assert basis == "estimated" and settled == pytest.approx(0.006)
+            [turn] = (await client.get(f"/api/conversations/{conversation}")).json()["turns"]
+            # Its tokens priced it, so it is estimated, not unknown.
+            assert turn["accounting"]["unknown_attempts"] == 0 and turn["accounting"]["reported_usd"] == 0
 
 
 async def test_a_providers_settings_and_key_do_not_change_while_a_run_uses_it(tmp_path):
@@ -755,21 +757,22 @@ async def test_a_call_settles_from_every_attempt_it_made(tmp_path, monkeypatch, 
     monkeypatch.setattr(openrouter, "resolve_model_reasoning",
                         lambda route, effort, **kw: ({"effort": "high"}, None))
     provider = MockProvider(first, (200, {"choices": [{"message": {"content": "ok"}}], "usage": second}))
-    async with started(tmp_path / "data", provider) as client:
-        settings = (await client.get("/api/settings")).json()
-        await client.put("/api/settings", json={"hash": settings["hash"], "updates": {
-            "providers.lab.kind": "openai-compatible", "providers.lab.base_url": "http://127.0.0.1:9/v1"}})
-        await client.put("/api/keys/lab", json={"key": "k"})
-        conversation = await new_conversation(client, title="t")
-        assert (await send(client, conversation, provider="lab", model="m"))[-1]["status"] == "succeeded"
-        assert len(provider.answers) == 2  # the field was rejected once, then sent without it
-        [(estimate, amount, basis)] = await rows(
-            client, "SELECT estimate_usd, settled_usd, basis FROM budget_reservations")
-        assert estimate > 0.002
-        assert (round(amount, 9), basis) == ((estimate if settled[0] == "estimate" else settled[0]), settled[1])
-        [turn] = (await client.get(f"/api/conversations/{conversation}")).json()["turns"]
-        # Only an attempt that went out and reported nothing usable counts as unknown.
-        assert turn["accounting"]["unknown_attempts"] == (1 if settled[0] == "estimate" else 0)
+    with answer_runs_wait_for_the_close():  # the answer's detached runs send and reserve nothing while it reads
+        async with started(tmp_path / "data", provider) as client:
+            settings = (await client.get("/api/settings")).json()
+            await client.put("/api/settings", json={"hash": settings["hash"], "updates": {
+                "providers.lab.kind": "openai-compatible", "providers.lab.base_url": "http://127.0.0.1:9/v1"}})
+            await client.put("/api/keys/lab", json={"key": "k"})
+            conversation = await new_conversation(client, title="t")
+            assert (await send(client, conversation, provider="lab", model="m"))[-1]["status"] == "succeeded"
+            assert len(provider.answers) == 2  # the field was rejected once, then sent without it
+            [(estimate, amount, basis)] = await rows(
+                client, "SELECT estimate_usd, settled_usd, basis FROM budget_reservations")
+            assert estimate > 0.002
+            assert (round(amount, 9), basis) == ((estimate if settled[0] == "estimate" else settled[0]), settled[1])
+            [turn] = (await client.get(f"/api/conversations/{conversation}")).json()["turns"]
+            # Only an attempt that went out and reported nothing usable counts as unknown.
+            assert turn["accounting"]["unknown_attempts"] == (1 if settled[0] == "estimate" else 0)
 
 
 async def test_a_claim_still_being_admitted_is_never_released_as_stale(tmp_path, monkeypatch):

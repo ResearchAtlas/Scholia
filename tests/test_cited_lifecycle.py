@@ -11,7 +11,7 @@ import pytest
 from backend import pipeline, runs as runs_module
 from backend.db import deletion
 from cited import ANSWER, Provider, cited, conversation_in, rows, with_papers
-from scholia_app import background_idle, events, run_finished, send
+from scholia_app import answer_runs_wait_for_the_close, background_idle, events, run_finished, send
 from test_search import WAGES, paper, setting
 
 pytestmark = pytest.mark.asyncio
@@ -119,21 +119,23 @@ async def test_the_judges_share_stays_held_until_the_judge_takes_it_and_no_reser
                                     "SELECT status, estimate_usd FROM budget_reservations ORDER BY rowid")
         return await real(self, claim, ctx, checked, judge)
     monkeypatch.setattr(runs_module.Harness, "_support", before_judge)
-    async with cited(tmp_path, provider) as client:
-        client_holder["client"] = client
-        project, _ = await with_papers(client, WAGES)
-        conversation = await conversation_in(client, project)
-        stream = await send(client, conversation, QUESTION)
-        assert stream[-1]["status"] == "succeeded"
-        answer, allowance, unspent = seen["before"]
-        assert answer[0] == "settled" and allowance == ("open", allowance[1]) and allowance[1] > 0  # held after the answer
-        assert unspent[0] == "open" and unspent[1] > 0  # the answer's unspent, held again for its judge (option C)
-        assert [r[0] for r in seen["during"][1:4]] == ["released", "released", "open"]  # taken by the judge's call
-        after = await rows(client, "SELECT status FROM budget_reservations ORDER BY rowid")
-        assert ("open",) not in after  # any rest released when the turn ends
-        [(started,)] = await rows(client, "SELECT data FROM run_events WHERE type = 'step_started'"
-                                          " AND json_extract(data, '$.phase') = 'answer'")
-        assert json.loads(started)["allowance_usd"] == allowance[1]
+    with answer_runs_wait_for_the_close():  # the answer's detached runs send and reserve nothing while it reads
+        async with cited(tmp_path, provider) as client:
+            client_holder["client"] = client
+            project, _ = await with_papers(client, WAGES)
+            conversation = await conversation_in(client, project)
+            stream = await send(client, conversation, QUESTION)
+            assert stream[-1]["status"] == "succeeded"
+            answer, allowance, unspent = seen["before"]
+            # held after the answer
+            assert answer[0] == "settled" and allowance == ("open", allowance[1]) and allowance[1] > 0
+            assert unspent[0] == "open" and unspent[1] > 0  # the answer's unspent, held again for its judge (option C)
+            assert [r[0] for r in seen["during"][1:4]] == ["released", "released", "open"]  # taken by the judge's call
+            after = await rows(client, "SELECT status FROM budget_reservations ORDER BY rowid")
+            assert ("open",) not in after  # any rest released when the turn ends
+            [(started,)] = await rows(client, "SELECT data FROM run_events WHERE type = 'step_started'"
+                                              " AND json_extract(data, '$.phase') = 'answer'")
+            assert json.loads(started)["allowance_usd"] == allowance[1]
 
 
 async def test_a_judge_share_that_does_not_cover_the_judge_leaves_it_unchecked_never_past_the_budget(tmp_path, monkeypatch,
@@ -640,19 +642,21 @@ async def test_each_judge_call_says_which_held_amount_funded_it_and_each_is_held
     # b3 (6): what is left of the share and of the answer's unspent are held apart, so a later call the share's
     # rest cannot cover is said to be funded by the answer's unspent, never by the share.
     provider = Provider(answer_text="Earnings rise [S1.1]. Employment barely moves [S1.1]. Prices adjust [S1.1].")
-    async with cited(tmp_path, provider) as client:
-        project, _ = await with_papers(client, WAGES)
-        await setting(client, "retrieval.judge_pairs", 1)
-        conversation = await conversation_in(client, project)
-        stream = await send(client, conversation, QUESTION)
-        steps = [json.loads(d) for (d,) in await rows(client, "SELECT data FROM run_events WHERE run_id = ?"
-                                                              " AND type = 'step_started' ORDER BY seq", stream[0]["run_id"])]
-        [answer] = [s for s in steps if s["phase"] == "answer"]
-        judges = [s for s in steps if s["phase"] == "judge"]
-        assert len(judges) == 3 and judges[0]["funded"] == "share"
-        share_left = answer["allowance_usd"] - judges[0]["estimate_usd"]
-        assert judges[1]["estimate_usd"] > share_left and judges[1]["funded"] == "answer_unspent"
-        assert ("open",) not in await rows(client, "SELECT status FROM budget_reservations")
+    with answer_runs_wait_for_the_close():  # the answer's detached runs send and reserve nothing while it reads
+        async with cited(tmp_path, provider) as client:
+            project, _ = await with_papers(client, WAGES)
+            await setting(client, "retrieval.judge_pairs", 1)
+            conversation = await conversation_in(client, project)
+            stream = await send(client, conversation, QUESTION)
+            steps = [json.loads(d) for (d,) in await rows(
+                client, "SELECT data FROM run_events WHERE run_id = ? AND type = 'step_started' ORDER BY seq",
+                stream[0]["run_id"])]
+            [answer] = [s for s in steps if s["phase"] == "answer"]
+            judges = [s for s in steps if s["phase"] == "judge"]
+            assert len(judges) == 3 and judges[0]["funded"] == "share"
+            share_left = answer["allowance_usd"] - judges[0]["estimate_usd"]
+            assert judges[1]["estimate_usd"] > share_left and judges[1]["funded"] == "answer_unspent"
+            assert ("open",) not in await rows(client, "SELECT status FROM budget_reservations")
 
 
 async def test_a_marker_in_a_tilde_fence_is_code_never_a_citation_or_a_judge_call(tmp_path):
@@ -687,29 +691,31 @@ async def test_a_paper_carried_through_history_and_cited_as_another_takes_every_
     from test_search import CHINESE
     rewrite = "The paper reports that minimum wages raise the earnings of low-paid workers [S1.1]."
     provider = Provider(answer_text=QUOTING)
-    async with cited(tmp_path, provider) as client:
-        project, [a, b] = await with_papers(client, WAGES, CHINESE)
-        conversation = await conversation_in(client, project)
-        await send(client, conversation, QUESTION, material_ids=[a])
-        provider.answer_text = rewrite
-        later = (await send(client, conversation, "最低工资 rewrite that", material_ids=[b]))[0]["run_id"]
-        [(cited_material, existence)] = await rows(client, "SELECT material_id, existence FROM citations WHERE owner_id = ?",
-                                                   later)
-        assert (cited_material, existence) == (b, "ok")
-        [(held,)] = await rows(client, "SELECT json_extract(inputs, '$.context_materials') FROM runs WHERE id = ?", later)
-        assert sorted(json.loads(held)) == sorted([a, b])  # its history carried A
-        assert (await client.delete(f"/api/materials/{a}")).status_code == 200
-        assert await rows(client, "SELECT quote, json_extract(context, '$.sentence') FROM citations WHERE owner_id = ?",
-                          later) == [(None, None)]
-        bodies, runs, judged = (await rows(client, "SELECT count(*) FROM run_bodies"), await rows(
-            client, "SELECT count(*) FROM runs"), len(provider.judged))
-        response = await client.post("/api/citations/check", json={"run_id": later})
-        assert (response.status_code, response.json()["code"]) == (409, "source_removed")
-        assert await rows(client, "SELECT count(*) FROM run_bodies") == bodies
-        assert await rows(client, "SELECT count(*) FROM runs") == runs and len(provider.judged) == judged
-        shown = (await client.get(f"/api/conversations/{conversation}")).json()["turns"]
-        assert shown[1]["answer"]["text"] == rewrite  # the answer stays the conversation's record
-        assert "low-paid" not in json.dumps(shown[1]["citations"])
+    with answer_runs_wait_for_the_close():  # the answer's detached runs send and reserve nothing while it reads
+        async with cited(tmp_path, provider) as client:
+            project, [a, b] = await with_papers(client, WAGES, CHINESE)
+            conversation = await conversation_in(client, project)
+            await send(client, conversation, QUESTION, material_ids=[a])
+            provider.answer_text = rewrite
+            later = (await send(client, conversation, "最低工资 rewrite that", material_ids=[b]))[0]["run_id"]
+            [(cited_material, existence)] = await rows(
+                client, "SELECT material_id, existence FROM citations WHERE owner_id = ?", later)
+            assert (cited_material, existence) == (b, "ok")
+            [(held,)] = await rows(client, "SELECT json_extract(inputs, '$.context_materials') FROM runs WHERE id = ?",
+                                   later)
+            assert sorted(json.loads(held)) == sorted([a, b])  # its history carried A
+            assert (await client.delete(f"/api/materials/{a}")).status_code == 200
+            assert await rows(client, "SELECT quote, json_extract(context, '$.sentence') FROM citations"
+                                      " WHERE owner_id = ?", later) == [(None, None)]
+            bodies, runs, judged = (await rows(client, "SELECT count(*) FROM run_bodies"), await rows(
+                client, "SELECT count(*) FROM runs"), len(provider.judged))
+            response = await client.post("/api/citations/check", json={"run_id": later})
+            assert (response.status_code, response.json()["code"]) == (409, "source_removed")
+            assert await rows(client, "SELECT count(*) FROM run_bodies") == bodies
+            assert await rows(client, "SELECT count(*) FROM runs") == runs and len(provider.judged) == judged
+            shown = (await client.get(f"/api/conversations/{conversation}")).json()["turns"]
+            assert shown[1]["answer"]["text"] == rewrite  # the answer stays the conversation's record
+            assert "low-paid" not in json.dumps(shown[1]["citations"])
 
 
 async def test_a_recheck_whose_judge_leaves_a_pair_unanswered_fails_when_another_pair_holds_two_citations(tmp_path):

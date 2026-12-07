@@ -240,9 +240,11 @@ async def test_admission_keeps_to_the_models_a_provider_offers(tmp_path):
         assert (refused.status_code, refused.json()["code"]) == (400, "model_not_offered")
         await send(client, conversation, model="auto")  # Auto: the router's preferred, offered model
         assert provider.answers[-1]["model"] == budget_router.MODEL_TIERS["mid"][0]
+        await background_idle(client)  # the answer's detached runs call the provider until they end
         await save(client, {"providers.openrouter.models": ["x/picked"]})
         await send(client, conversation, model="auto")  # under a Pick, Auto picks among the picked
         assert provider.answers[-1]["model"] == "x/picked"
+        await background_idle(client)  # the answer's detached runs call the provider until they end
         await save(client, {"providers.openrouter.models": []})
         nothing = await client.post(f"/api/conversations/{conversation}/message/stream", json={"content": "hi"})
         assert (nothing.status_code, nothing.json()["code"]) == (400, "model_needed")
@@ -262,6 +264,7 @@ async def test_auto_and_a_chosen_model_keep_to_usable_windows(tmp_path):
             assert (refused.status_code, refused.json()["code"]) == (400, code), model
         await send(client, conversation, model="auto")  # Auto passes over all three
         assert provider.answers[-1]["model"] == "x/good"
+        await background_idle(client)  # the answer's detached runs call the provider until they end
         await save(client, {"providers.openrouter.windows": {"x/unknown": 8192}})
         await send(client, conversation, model="x/unknown")  # a window set makes it usable
         assert provider.answers[-1]["model"] == "x/unknown"

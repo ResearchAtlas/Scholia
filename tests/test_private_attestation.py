@@ -15,7 +15,8 @@ from pathlib import Path
 import pytest
 
 from backend import governance, openrouter_client
-from scholia_app import KEY, FakeKeyring, MockProvider, background_idle, confirm_key, send, started
+from scholia_app import (KEY, FakeKeyring, MockProvider, answer_runs_wait_for_the_close, background_idle, confirm_key,
+                         send, started)
 
 pytestmark = pytest.mark.asyncio
 
@@ -196,21 +197,12 @@ async def test_a_confirmation_is_for_the_key_the_card_showed(tmp_path):
 
 
 async def test_a_private_title_run_resumed_after_a_restart_reads_the_catalog_first(tmp_path):
-    from backend.runs import Harness
     data, keyring = tmp_path / "data", FakeKeyring()
-    real = Harness.kick_background
-
-    async def not_now(self):  # the title run is queued, then the app closes before it starts
-        return None
-
-    Harness.kick_background = not_now
-    try:
+    with answer_runs_wait_for_the_close():  # the title run is queued, then the app closes before it starts
         async with started(data, MockProvider(catalog=[MODEL], zero_retention=[MODEL]), keyring=keyring) as client:
             conversation = await setup_private(client)
             await confirm(client)
             assert (await send(client, conversation, model=MODEL))[-1]["status"] == "succeeded"
-    finally:
-        Harness.kick_background = real
     openrouter_client.clear_cache()  # a new launch has read no catalog
     provider = MockProvider(catalog=[MODEL], zero_retention=[MODEL])
     async with started(data, provider, keyring=keyring, setup=False) as client:

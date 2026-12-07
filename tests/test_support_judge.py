@@ -10,7 +10,7 @@ import pytest
 
 from backend import runs as runs_module
 from cited import Provider, cited, conversation_in, events_of, rows, with_papers
-from scholia_app import send
+from scholia_app import answer_runs_wait_for_the_close, send
 from test_search import WAGES, paper, setting
 
 pytestmark = pytest.mark.asyncio
@@ -70,28 +70,30 @@ async def test_a_judge_that_fails_leaves_the_citations_unchecked_and_the_answer_
 
 
 async def test_the_judge_is_reserved_with_its_answer_and_a_budget_that_cannot_hold_both_refuses_first(tmp_path):
-    async with cited(tmp_path) as client:
-        project, _ = await with_papers(client, WAGES)
-        conversation = await conversation_in(client, project)
-        stream = await send(client, conversation, QUESTION)
-        [step, *_] = [d for kind, d, _ in await events_of(client, stream[0]["run_id"]) if kind == "step_started"]
-        assert step["judge_estimate_usd"] > 0 and step["allowance_usd"] == step["judge_estimate_usd"]
-        tight, _ = await with_papers(client, WAGES)
-        current = (await client.get("/api/settings", params={"project_id": tight})).json()
-        await client.put("/api/settings", json={"project_id": tight, "hash": current["hash"], "updates": {
-            "project.budget_usd": round(step["estimate_usd"] + step["judge_estimate_usd"] / 2, 6)}})  # the answer alone fits
-        before = len(client.provider.chats)
-        # S1-33 (B6): the step asks first, its estimate covering the judge's share; Not now ends it at the limit
-        from test_agent_loop import asked
-        tight_conversation = await conversation_in(client, tight)
-        sending = asyncio.create_task(send(client, tight_conversation, QUESTION))
-        ask = await asked(client, tight_conversation)
-        assert (ask["kind"], ask["params"]["form"], ask["params"]["budget"]) == ("budget", "step", "project")
-        assert ask["params"]["estimate_usd"] == pytest.approx(step["estimate_usd"] + step["judge_estimate_usd"])
-        await client.post(f"/api/runs/{ask['run_id']}/asks/{ask['ask_id']}", json={"option": "not_now"})
-        refused = await sending
-        assert [e["type"] for e in refused][-2:] == ["limit_reached", "run_finished"]
-        assert len(client.provider.chats) == before  # neither the answer nor the judge was sent
+    with answer_runs_wait_for_the_close():  # the answer's detached runs send and reserve nothing while it reads
+        async with cited(tmp_path) as client:
+            project, _ = await with_papers(client, WAGES)
+            conversation = await conversation_in(client, project)
+            stream = await send(client, conversation, QUESTION)
+            [step, *_] = [d for kind, d, _ in await events_of(client, stream[0]["run_id"]) if kind == "step_started"]
+            assert step["judge_estimate_usd"] > 0 and step["allowance_usd"] == step["judge_estimate_usd"]
+            tight, _ = await with_papers(client, WAGES)
+            current = (await client.get("/api/settings", params={"project_id": tight})).json()
+            await client.put("/api/settings", json={"project_id": tight, "hash": current["hash"], "updates": {
+                # the answer alone fits
+                "project.budget_usd": round(step["estimate_usd"] + step["judge_estimate_usd"] / 2, 6)}})
+            before = len(client.provider.chats)
+            # S1-33 (B6): the step asks first, its estimate covering the judge's share; Not now ends it at the limit
+            from test_agent_loop import asked
+            tight_conversation = await conversation_in(client, tight)
+            sending = asyncio.create_task(send(client, tight_conversation, QUESTION))
+            ask = await asked(client, tight_conversation)
+            assert (ask["kind"], ask["params"]["form"], ask["params"]["budget"]) == ("budget", "step", "project")
+            assert ask["params"]["estimate_usd"] == pytest.approx(step["estimate_usd"] + step["judge_estimate_usd"])
+            await client.post(f"/api/runs/{ask['run_id']}/asks/{ask['ask_id']}", json={"option": "not_now"})
+            refused = await sending
+            assert [e["type"] for e in refused][-2:] == ["limit_reached", "run_finished"]
+            assert len(client.provider.chats) == before  # neither the answer nor the judge was sent
 
 
 async def test_a_project_tightened_between_the_answer_and_the_judge_sends_nothing_more(tmp_path):

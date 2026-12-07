@@ -932,6 +932,8 @@ async def test_a_revoked_extraction_stays_revoked_when_its_ending_failed_and_it_
 
         async def edited_meanwhile(self, *args, **kwargs):
             if sys._getframe(1).f_code.co_name == "_extraction_call":
+                # the turn's end kick has run, passing over the held run, so only the kick below recovers it
+                await wait_for(lambda: all(task.done() for task in client.state["harness"]._tasks))
                 edited = await client.patch(f"/api/memory/{proposal}", json={"version": 1, "content": "We use surveys"})
                 assert edited.status_code == 200
             return await dispatch(self, *args, **kwargs)
