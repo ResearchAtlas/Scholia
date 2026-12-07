@@ -78,7 +78,8 @@ _DETACHED = ("project", "source_turn")
 CONTRACT = dict(
     agent=Kind(kind="turn", owners=("project", "conversation"), sends=True, restart="interrupted", pays=True,
                path=_TURN, ending=False, details=None, label=None,
-               records=("material_ids", "memory_ids", "summary_memory"), effect_outside=False, differs={}),
+               records=("material_ids", "memory_ids", "summary_memory"), effect_outside=False, differs={},
+               driver="Agent"),
     child=Kind(kind="child", owners=("project", "conversation"), sends=True, restart="interrupted", pays=None,
                path=None, ending=False, details=None, label=None, records=(), effect_outside=False, differs={
                    "writer": "no backend module writes a child run yet (S1-27): recovery ends one with the turns"
@@ -86,13 +87,14 @@ CONTRACT = dict(
                              " (backend/runs.py:388); a tightening revokes it, as a run with no workflow"
                              " (backend/governance.py:327)"}),
     title=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL, ending=False,
-               details=None, label="settings.workflowTitle", records=(), effect_outside=False, differs={}),
+               details=None, label="settings.workflowTitle", records=(), effect_outside=False, differs={},
+               driver="Title"),
     memory=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL,
                 ending=False, details=None, label="settings.workflowMemory", records=("material_ids", "memory_ids"),
-                effect_outside=False, differs={}),
+                effect_outside=False, differs={}, driver="Memory"),
     citation_check=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL,
                         ending=False, details=None, label="settings.workflowCitationCheck", records=("material_ids",),
-                        effect_outside=False, differs={}),
+                        effect_outside=False, differs={}, driver="CitationCheck"),
     extract=Kind(kind="background", owners=("project",), sends=False, restart="inputs", pays=False, path=_LOCAL,
                  ending=False, details="materials", label="settings.workflowExtract", records=("material_ids",),
                  effect_outside=False, differs={}),

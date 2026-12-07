@@ -7,8 +7,9 @@ must have exactly one entry in tests/lifecycle_contract.py, and each entry must 
 says no backend module writes one yet. The lists checked against the entries: governance.UNSENT_WORKFLOWS (the
 entries that send nothing), deletion.SCOPE_LINKS (the input keys that name records), Harness.endings,
 materials._WORKFLOWS and materials._other (the background-run list's details), and the background-run list's labels
-(Settings.jsx WORKFLOWS) with both catalogs. Planted cases show the census, the dispatch's reading and the unsent,
-scope-link, details and label checks fail on what they are there to find.
+(Settings.jsx WORKFLOWS) with both catalogs. The turn and every run that calls a model must name a driver of the
+shared lifecycle scenarios (tests/lifecycle_drivers.py, G1b). Planted cases show the census, the dispatch's reading
+and the unsent, scope-link, details, label and driver checks fail on what they are there to find.
 
 What it cannot see: a handler registered only under a condition the started test app does not meet; a workflow name
 that reaches a run only through a `?` placeholder (Harness.start_local, Harness.record_in, the `recorded` callbacks of
@@ -268,6 +269,25 @@ def test_every_background_run_has_a_label_in_the_list_and_both_catalogs(name):
     assert label_problems(name, CONTRACT, labels(SETTINGS), CATALOGS) == []
 
 
+def driver_problems(contract, drivers):
+    """G1b: the turn and every run that calls a model (an entry of kind turn, or ending through _finish_background
+    alone) names a driver, and each driver an entry names is one of tests/lifecycle_drivers.py: a subclass of its
+    Driver that starts a run (not Driver itself, nor Cited, a base with no start, nor another class there)."""
+    def driver(name):
+        found = getattr(drivers, name, None)
+        return isinstance(found, type) and issubclass(found, drivers.Driver) and hasattr(found, "start")
+    model = {name for name, entry in contract.items() if entry.kind == "turn" or entry.path == ("_finish_background",)}
+    return [f"{name}: no driver for the lifecycle scenarios" for name, entry in contract.items() if name in model
+            and not entry.driver] + \
+        [f"{name}: its driver {entry.driver} is not a driver of tests/lifecycle_drivers.py"
+         for name, entry in contract.items() if entry.driver and not driver(entry.driver)]
+
+
+def test_the_turn_and_every_run_that_calls_a_model_has_a_driver():
+    import lifecycle_drivers
+    assert driver_problems(CONTRACT, lifecycle_drivers) == []
+
+
 # Planted cases: the checks the real census uses, given a planted source or list.
 
 
@@ -344,6 +364,22 @@ def test_planted_a_new_name_in_the_unsent_list_or_a_scope_link_removed_fails():
     unread = "SELECT r.id FROM runs r WHERE json_extract(r.inputs, '$.version_id') IN (SELECT id FROM material_versions)"
     assert scope_problems([*deletion.SCOPE_LINKS, unread], CONTRACT) == [
         f"cannot read the input key a scope link reads: {unread}"]
+
+
+def test_planted_a_model_run_without_a_driver_or_a_driver_not_written_fails():
+    import dataclasses
+
+    import lifecycle_drivers
+    planted = {**CONTRACT, "title": dataclasses.replace(CONTRACT["title"], driver=None),
+               "summary": dataclasses.replace(CONTRACT["memory"], driver=None),
+               "extract": dataclasses.replace(CONTRACT["extract"], driver="Extract"),
+               "lookup": dataclasses.replace(CONTRACT["lookup"], driver="Owner"),
+               "index": dataclasses.replace(CONTRACT["index"], driver="Driver"),
+               "merge": dataclasses.replace(CONTRACT["merge"], driver="Cited")}
+    assert driver_problems(planted, lifecycle_drivers) == [
+        "title: no driver for the lifecycle scenarios", "summary: no driver for the lifecycle scenarios",
+        *(f"{name}: its driver {named} is not a driver of tests/lifecycle_drivers.py"
+          for name, named in (("extract", "Extract"), ("lookup", "Owner"), ("index", "Driver"), ("merge", "Cited")))]
 
 
 def test_planted_a_workflow_the_details_name_in_a_tuple_fails():
