@@ -4,7 +4,8 @@ Order matters. The data folder's lock is taken first, before the log is opened
 or anything else touches the folder, so a second instance stops without writing
 there; the operating system releases the lock when the process ends, however it
 ends, and nothing reads a process id from the file. Then the log, then the
-server on a port of this machine only, then the window. Closing the window stops
+server on a port of this machine only, then the window. Closing the window or
+quitting while work runs asks first (quit_question). Closing the window stops
 admissions, cancels what is running with a bounded wait, and stops the server.
 
 Launching the server directly (uvicorn) against a data folder the app also uses
@@ -39,8 +40,11 @@ ALREADY_OPEN = (
     "<body style='font:15px -apple-system,sans-serif;padding:24px'>"
     "<p>Scholia is already open.</p><p>Scholia 已经打开。</p>"
 )
+# Their passphrase is held in memory only: the next launch ends them interrupted (backups.register).
+ARCHIVES = ("full_backup", "project_export")
 
 log = logging.getLogger(__name__)
+_open_app = {}  # the state of the app whose window is open (_run_app), which the window's quit question reads
 
 
 class UnsafeDataFolderError(RuntimeError):
@@ -361,6 +365,7 @@ def _run_app(app_for, open_window, listening, backend):
         server.should_exit = True
         thread.join(STOP_SECONDS)
         return 1
+    _open_app["state"] = app.app.state.scholia
     try:
         open_window(f"{origin}/#session={session}")  # a fragment never reaches a server
     finally:
@@ -411,6 +416,102 @@ def _stop(app, server, thread, loop):
         log.warning("the backend did not stop within %s s; the process exits anyway", STOP_SECONDS)
 
 
+def quit_question(state, locale):
+    """What to ask before quitting, read from the app's harness now: (message, quit, cancel) in the interface's
+    language (the [ui] language setting; "system" follows locale, the system's language, as the interface does), or
+    None to quit without asking: nothing runs, or the harness cannot be read (the backend did not start or has
+    stopped, or it is stopping or held by a restore: its registry is closed).
+
+    What runs is what the registry holds and has not asked to stop. Each turn whose response has started (its task,
+    started once its run was recorded at admission), answering or waiting for an answer to its question, is said as
+    cut off with Continue. A claim still in admission is not: at a shutdown it writes nothing and its message is
+    refused, and it may yet start while the question is up, so no line would be true of it; nor is a stale claim,
+    whose response never started. Each background run whose record says running, with no reason to stop recorded
+    (a revoked one ends cancelled at the next launch), and that is not waiting for the researcher's answer (it does
+    nothing meanwhile, and asks again after a launch), is said to stop, the next launch taking up what it can: an
+    archive's file may not be made. How much a launch takes up depends on what the run had recorded, so no more is
+    promised. The idle daily backup, a restore and a model download are not runs the registry holds. If the
+    background runs cannot be read, the turns are still asked about."""
+    from backend import i18n
+    from backend.settings import load_settings
+
+    harness = state.get("harness")
+    if harness is None or harness.registry.closed:
+        return None
+    registry = harness.registry
+    held = [active for active in list(registry.runs.values()) if not active.cancel_requested.is_set()]
+    background = {active.run_id for active in held if active.kind == "background"}
+    try:  # every running background run, matched here to those held: no bound on how many are held
+        rows = harness.db.read(lambda conn: conn.execute(
+            "SELECT id, workflow FROM runs WHERE kind = 'background' AND status = 'running' AND cancel_reason IS NULL"
+            " AND waiting IS NOT 'ask'").fetchall()) if background else []
+    except Exception as error:
+        log.warning("asking about turns only: the background runs could not be read (%s)", type(error).__name__)
+        rows = []
+    workflows = [workflow for run_id, workflow in rows if run_id in background]
+    archives = sum(workflow in ARCHIVES for workflow in workflows)
+    counts = {"turns": sum(active.kind == "turn" and active.task is not None and active.run_id not in registry.finished
+                           for active in held),
+              "background": len(workflows) - archives, "archives": archives}
+    if not any(counts.values()):
+        return None
+    language = i18n.resolve_language(load_settings(harness.data_dir).values["ui"]["language"], locale)
+    lines = [i18n.render(f"quit.{key}.{'one' if count == 1 else 'other'}", language, count=count)
+             for key, count in counts.items() if count]
+    return ("\n".join([i18n.render("quit.heading", language), *lines]), i18n.render("quit.confirm", language),
+            i18n.render("quit.cancel", language))
+
+
+def closing_handler(window, question, ask):
+    """The window's closing handler. pywebview calls it on the main thread both when the window is closed and when the
+    app is quit from its menu or with Cmd-Q (webview/platforms/cocoa.py: windowShouldClose_ and
+    applicationShouldTerminate_, through BrowserView.should_close), and keeps the app open when it returns False.
+    question() is what to ask (quit_question) or None; ask(message, quit, cancel) shows it and says whether to quit.
+    Accepted, the window is closed (destroy) and the quit refused, so it ends as a closed window does, through _stop:
+    a quit let through ends the process inside AppKit, where _stop never runs. Only one prompt is ever up, and nothing
+    is asked once a quit was accepted: the lock is held while a prompt is up and from an accepted one on, and let go on
+    every other path. A question, dialog or destroy that fails lets this close go on as before, and the next asks."""
+    asking = threading.Lock()
+
+    def closing():
+        if not asking.acquire(blocking=False):  # a prompt is up, or an accepted quit is closing the window: refused
+            return False
+        accepted = False
+        try:
+            asked = question()
+            if asked is None:
+                return True
+            if not ask(*asked):
+                return False  # declined: nothing was stopped
+            window.destroy()
+            accepted = True
+            return False
+        except Exception as error:
+            log.warning("closing without the question on running work (%s)", type(error).__name__)
+            return True
+        finally:
+            if not accepted:
+                asking.release()
+
+    return closing
+
+
+def _ask(message, quit, cancel):
+    """The dialog pywebview's own close confirmation shows, on this, the main thread (BrowserView.should_close):
+    Window.create_confirmation_dialog would wait for this thread to show it, and never return."""
+    # macOS only, as the app is: elsewhere this import fails, and the app closes without asking (one log line)
+    from webview.platforms.cocoa import BrowserView
+
+    return BrowserView.display_confirmation_dialog(quit, cancel, message)
+
+
+def _system_locale():
+    """The system's first preferred language, which WebKit's navigator.language, the interface's "system", follows."""
+    import Foundation
+
+    return next(iter(Foundation.NSLocale.preferredLanguages()), None)
+
+
 class WindowApi:
     """What the interface may ask of the window (pywebview's js_api, as window.pywebview.api):
     only to choose a folder, for a full backup, an export or the data folder, and a model file to
@@ -437,7 +538,9 @@ def _webview_window(url):
     if url is None:
         webview.create_window(APP_NAME, html=ALREADY_OPEN, width=420, height=200)
     else:
-        webview.create_window(APP_NAME, url, width=1280, height=820, min_size=(720, 520), js_api=WindowApi())
+        window = webview.create_window(APP_NAME, url, width=1280, height=820, min_size=(720, 520), js_api=WindowApi())
+        state = _open_app.get("state", {})
+        window.events.closing += closing_handler(window, lambda: quit_question(state, _system_locale()), _ask)
     webview.start()
 
 
