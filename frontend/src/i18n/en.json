@@ -92,6 +92,7 @@
   "settings.workflowLookup": "Looking up details",
   "settings.workflowFullBackup": "Full backup",
   "settings.workflowExport": "Project export",
+  "settings.workflowCitationCheck": "Citation check",
   "settings.dataFolder": "Data folder",
   "settings.dataFolderHint": "Scholia keeps its database, files and settings here, readable only by your account.",
   "folder.label": "Folder",
