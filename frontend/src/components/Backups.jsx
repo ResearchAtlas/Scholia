@@ -141,10 +141,12 @@ export function useArchiveRun() {
     let row;
     try { // followed while the form is shown; the background-run list shows it otherwise
       row = await followRun(started.run_id, (current) => setRunning({ id: started.run_id, progress: current.progress }),
-        (ms) => (shown.current ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.reject(new Error('closed'))));
+        (ms) => (shown.current ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.reject(new Error('closed'))),
+        () => shown.current);
     } catch {
       return false;
     }
+    if (!row) return false; // the form went: nothing more is asked or set
     setRunning(null);
     const outcome = runOutcome(row);
     if (outcome.ok) setSaved(row.result.file);
