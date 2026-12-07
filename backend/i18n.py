@@ -29,6 +29,17 @@ TEMPLATES = {
         "export.status.failed": "Failed",
         "export.status.cancelled": "Cancelled",
         "export.status.interrupted": "Interrupted",
+        # Asked before quitting while work runs (backend/desktop.py, quit_question): .one for one, .other for several
+        "quit.heading": "Quit Scholia?",
+        "quit.turns.one": "An answer in progress will be cut off. You can continue it later.",
+        "quit.turns.other": "{count} answers in progress will be cut off. You can continue them later.",
+        "quit.background.one": "A background run will stop. Scholia takes up what it can the next time it opens.",
+        "quit.background.other":
+            "{count} background runs will stop. Scholia takes up what it can the next time it opens.",
+        "quit.archives.one": "A backup or export being written may not be finished.",
+        "quit.archives.other": "{count} backups or exports being written may not be finished.",
+        "quit.confirm": "Quit",
+        "quit.cancel": "Cancel",
     },
     "zh-CN": {
         "disclosure.heading": "人工智能工具使用声明",
@@ -49,6 +60,15 @@ TEMPLATES = {
         "export.status.failed": "失败",
         "export.status.cancelled": "已取消",
         "export.status.interrupted": "已中断",
+        "quit.heading": "要退出 Scholia 吗？",
+        "quit.turns.one": "进行中的回答会被中断，之后可以继续。",
+        "quit.turns.other": "{count} 个进行中的回答会被中断，之后可以继续。",
+        "quit.background.one": "一项后台任务会停止。下次打开 Scholia 时，能接着做的会接着做。",
+        "quit.background.other": "{count} 项后台任务会停止。下次打开 Scholia 时，能接着做的会接着做。",
+        "quit.archives.one": "正在写入的备份或导出可能无法完成。",
+        "quit.archives.other": "{count} 个正在写入的备份或导出可能无法完成。",
+        "quit.confirm": "退出",
+        "quit.cancel": "取消",
     },
 }
 

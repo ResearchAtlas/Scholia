@@ -7,9 +7,8 @@ must have exactly one entry in tests/lifecycle_contract.py, and each entry must 
 says no backend module writes one yet. The lists checked against the entries: governance.UNSENT_WORKFLOWS (the
 entries that send nothing), deletion.SCOPE_LINKS (the input keys that name records), Harness.endings,
 materials._WORKFLOWS and materials._other (the background-run list's details), and the background-run list's labels
-(Settings.jsx WORKFLOWS) with both catalogs. A gap found today is a strict expected failure naming the PR that fixes
-it. Planted cases show the census, the dispatch's reading and the unsent, scope-link and details checks fail on what
-they are there to find.
+(Settings.jsx WORKFLOWS) with both catalogs. Planted cases show the census, the dispatch's reading and the unsent,
+scope-link, details and label checks fail on what they are there to find.
 
 What it cannot see: a handler registered only under a condition the started test app does not meet; a workflow name
 that reaches a run only through a `?` placeholder (Harness.start_local, Harness.record_in, the `recorded` callbacks of
@@ -47,8 +46,6 @@ WRITES = re.compile(r"\binto\s+(?:\S+\.)?[\\\"`\[]*runs\b", re.I)  # looser, for
 VALUES = re.compile(r"\s*values\s*", re.I)
 REFERENCE = re.compile(r"\b((?:backend|frontend|tests)/[\w/.-]+\.\w+):(\d+)")
 BEHAVIOURS = {f"L{n}" for n in range(1, 10)} | {"writer"}
-# Gaps found today, by entry: each a strict expected failure until the PR named fixes it.
-LABEL_GAPS = {"citation_check": "G1e: the background-run list has no label for citation_check and shows its raw name"}
 
 
 @pytest.fixture(scope="module")
@@ -266,8 +263,7 @@ def test_the_background_run_lists_details_agree_with_the_entries():
     assert details_problems((ROOT / "backend/materials.py").read_text(), CONTRACT) == []
 
 
-@pytest.mark.parametrize("name", [pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=LABEL_GAPS[name]))
-                                  if name in LABEL_GAPS else name for name in LABELLED])
+@pytest.mark.parametrize("name", LABELLED)
 def test_every_background_run_has_a_label_in_the_list_and_both_catalogs(name):
     assert label_problems(name, CONTRACT, labels(SETTINGS), CATALOGS) == []
 
@@ -356,3 +352,10 @@ def test_planted_a_workflow_the_details_name_in_a_tuple_fails():
     assert source.count(old) == 1
     planted = source.replace(old, '    if workflow in ("title",):\n        return {"conversation": None}\n' + old)
     assert details_problems(planted, CONTRACT) == ["title: materials.py lists it as 'other', but its entry does not"]
+
+
+def test_planted_a_label_taken_out_of_the_list_fails():
+    line = re.search(r"^WORKFLOWS\.citation_check = .*\n", SETTINGS, re.M)
+    assert line, "Settings.jsx: no citation_check line in WORKFLOWS"
+    assert label_problems("citation_check", CONTRACT, labels(SETTINGS.replace(line[0], "")), CATALOGS) == [
+        "citation_check: no label in the background-run list (Settings.jsx WORKFLOWS), so it shows its raw name"]
