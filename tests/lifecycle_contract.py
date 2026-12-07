@@ -34,7 +34,7 @@ The fields of an entry:
 - restart: what a launch after a crash does with it unfinished: "interrupted" (it ends interrupted), "rules" (spec 6.1's
   four rules, `Harness._background`), "inputs" (its handler starts again from its inputs) or "fresh" (it ends
   interrupted and a fresh run of its project is recorded). Whichever it is, one revoked in its record ends cancelled
-  instead (backend/runs.py:580 for turns and child runs, backend/runs.py:2763 for background runs), and so does a
+  instead (backend/runs.py:588 for turns and child runs, backend/runs.py:2787 for background runs), and so does a
   background run of a kind whose restart is "rules" or "inputs" stopped in its record: its Stop is recorded
   (backend/runs.py `Harness.cancel`), the other kinds' (`STOP_NOT_RECORDED`, tests/test_lifecycle_census.py) is not.
 - pays: whether it opens budget reservations.
@@ -49,8 +49,13 @@ The fields of an entry:
   that comes after the file is published leaves it succeeded (`Harness._finish_local`).
 - differs: {behaviour: "reason (file:line)"} for any other way it differs; "writer" for a kind no backend module
   writes yet.
-- driver: its driver of the shared scenarios (tests/lifecycle_drivers.py; G1b, G1c), on every entry but the child run's;
-  kill: filled by G1d.
+- driver: its driver of the shared scenarios (tests/lifecycle_drivers.py; G1b, G1c), on every entry but the child run's.
+- kill: the points a launch is killed at by SIGKILL with the run unfinished (G1d, tests/test_lifecycle_kill.py), on
+  every entry but the child run's: "hold", its driver's hold point (for index and Zotero runs, which commit as they go,
+  past their first commit); "committed", for a kind whose driver offers that hold, a run that commits as it goes past
+  its first commit (a lookup of two identifiers); "recorded", a run that calls a model at its terminal write, its
+  steps recorded; "stopped", once a Stop on its held run has been answered, for every kind whose Stop is recorded.
+  NO_KILL_ONCE_STOPPED says why the others have no "stopped".
 Where a value is None for the child run, nothing in the code says it yet: no backend module writes one.
 """
 
@@ -81,34 +86,59 @@ _MODEL = ("_finish_background",)
 # through _finish_background (backend/runs.py Harness._background).
 _LOCAL = ("_finish_local", "_finish_background")
 _DETACHED = ("project", "source_turn")
+_RULES_KILLS = ("hold", "recorded", "stopped")
+_INPUTS_KILLS = ("hold", "stopped")
+# The kinds with no "stopped" kill point, and why: their Stop is not written into their record, so none of it outlives
+# the process for the launch after to honour.
+NO_KILL_ONCE_STOPPED = {
+    "agent": "a turn's Stop is written with its final record only (backend/runs.py Harness.cancel), and a launch ends"
+             " a turn left running interrupted, or cancelled if it was revoked (backend/runs.py Harness.recover)",
+    "index": "its Stop is not recorded (backend/runs.py STOP_NOT_RECORDED): a launch ends an index run left running"
+             " interrupted and records a fresh run of its project (backend/search.py open_index), or, when the index"
+             " cannot be opened, starts it again (the entry's L6 difference)",
+    "full_backup": "its Stop is not recorded (backend/runs.py STOP_NOT_RECORDED): a launch ends an archive left running"
+                   " interrupted, its passphrase held in memory only (backend/backups.py register)",
+    "project_export": "its Stop is not recorded (backend/runs.py STOP_NOT_RECORDED): a launch ends an archive left"
+                      " running interrupted, its passphrase held in memory only (backend/backups.py register)",
+}
 
 # Keyword arguments: a second entry under one name does not compile, so each name has exactly one.
 CONTRACT = dict(
     agent=Kind(kind="turn", owners=("project", "conversation"), sends=True, restart="interrupted", pays=True,
                path=_TURN, ending=False, details=None, label=None,
                records=("material_ids", "memory_ids", "summary_memory"), effect_outside=False, differs={},
-               driver="Agent"),
+               driver="Agent", kill=("hold", "recorded")),
     child=Kind(kind="child", owners=("project", "conversation"), sends=True, restart="interrupted", pays=None,
                path=None, ending=False, details=None, label=None, records=(), effect_outside=False, differs={
                    "writer": "no backend module writes a child run yet (S1-27): recovery ends one with the turns"
-                             " (backend/runs.py:563-565) and the dispatch check reads its conversation as a turn's"
-                             " (backend/runs.py:388); a tightening revokes it, as a run with no workflow"
+                             " (backend/runs.py:585-588) and the dispatch check reads its conversation as a turn's"
+                             " (backend/runs.py:410); a tightening revokes it, as a run with no workflow"
                              " (backend/governance.py:327)"}),
     title=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL, ending=False,
                details=None, label="settings.workflowTitle", records=(), effect_outside=False, differs={},
-               driver="Title"),
+               driver="Title", kill=_RULES_KILLS),
     memory=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL,
                 ending=False, details=None, label="settings.workflowMemory", records=("material_ids", "memory_ids"),
-                effect_outside=False, differs={}, driver="Memory"),
+                effect_outside=False, differs={}, driver="Memory", kill=_RULES_KILLS),
     citation_check=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL,
                         ending=False, details=None, label="settings.workflowCitationCheck", records=("material_ids",),
-                        effect_outside=False, differs={}, driver="CitationCheck"),
+                        effect_outside=False, differs={}, driver="CitationCheck", kill=_RULES_KILLS),
     extract=Kind(kind="background", owners=("project",), sends=False, restart="inputs", pays=False, path=_LOCAL,
                  ending=False, details="materials", label="settings.workflowExtract", records=("material_ids",),
-                 effect_outside=False, differs={}, driver="Reading"),
+                 effect_outside=False, differs={}, driver="Reading", kill=_INPUTS_KILLS),
     lookup=Kind(kind="background", owners=("project",), sends=True, restart="inputs", pays=False, path=_LOCAL,
                 ending=False, details="materials", label="settings.workflowLookup", records=("material_ids",),
-                effect_outside=False, differs={}, driver="Lookup"),
+                effect_outside=False,
+                differs={"L6": "a launch after a crash looks its identifiers up from the first again: one whose"
+                               " outcome committed before the crash is asked for again (its request and its outbound"
+                               " audit row again) and its outcome recorded again, and its paper's resolved_at,"
+                               " updated_at and retraction_checked_at are written again, later, with what the source"
+                               " answers (the test's, unchanged, fills nothing more); a graceful restart at the same"
+                               " point repeats it too, its run left running by the shutdown"
+                               " (backend/materials.py:637-649,"
+                               " backend/materials.py:682-701, backend/materials.py:883-885,"
+                               " backend/materials.py:915-921, backend/outbound_gate.py:1020, backend/runs.py:2824)"},
+                driver="Lookup", kill=("hold", "committed", "stopped")),
     index=Kind(kind="background", owners=("project",), sends=False, restart="fresh", pays=False, path=_LOCAL,
                ending=True, details="materials", label="settings.workflowIndex", records=(), effect_outside=False,
                differs={"L1": "a launch, and a restore once its database is in place, record the index runs a project"
@@ -124,18 +154,20 @@ CONTRACT = dict(
                               " (backend/search.py:506-511)",
                         "L6": "when the index cannot be opened at launch, a left-over run is not ended: the launch starts"
                               " it again and it ends failed, index_unavailable (backend/search.py:139-146,"
-                              " backend/search.py:525-527)"}, driver="Index"),
+                              " backend/search.py:525-527)"},
+               driver="Index", kill=("hold",)),
     model_offer=Kind(kind="background", owners=("project",), sends=True, restart="inputs", pays=False, path=_LOCAL,
                      ending=False, details="materials", label="settings.workflowModelOffer", records=(),
-                     effect_outside=False, differs={}, driver="Offer"),
+                     effect_outside=False, differs={}, driver="Offer", kill=_INPUTS_KILLS),
     merge=Kind(kind="background", owners=("project",), sends=False, restart="inputs", pays=False, path=_LOCAL,
                ending=False, details="other", label="settings.workflowMerge", records=("material_ids",),
                effect_outside=False,
                differs={"L4": "it goes on, but its question, asked under the earlier policy, is withdrawn and asked"
-                              " again under the current one (backend/references.py:307-318)"}, driver="Merge"),
+                              " again under the current one (backend/references.py:307-318)"},
+               driver="Merge", kill=_INPUTS_KILLS),
     zotero_import=Kind(kind="background", owners=("project",), sends=False, restart="inputs", pays=False, path=_LOCAL,
                        ending=True, details="other", label="settings.workflowZotero", records=("items", "material_ids"),
-                       effect_outside=False, differs={}, driver="ZoteroImport"),
+                       effect_outside=False, differs={}, driver="ZoteroImport", kill=_INPUTS_KILLS),
     full_backup=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
                      path=_LOCAL, ending=True, details=None, label="settings.workflowFullBackup", records=(),
                      effect_outside=True, differs={
@@ -144,7 +176,7 @@ CONTRACT = dict(
                          "L4": "it sends nothing, yet a stricter level or the review lock on any project stops one"
                                " written without a passphrase: its file is removed and it ends failed,"
                                " passphrase_required (backend/backups.py:594, backend/backups.py:1887-1888)"},
-                     driver="FullBackup"),
+                     driver="FullBackup", kill=("hold",)),
     project_export=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
                         path=_LOCAL, ending=True, details=None, label="settings.workflowExport", records=(),
                         effect_outside=True, differs={
@@ -158,5 +190,5 @@ CONTRACT = dict(
                             "L4": "it sends nothing, yet a stricter level or the review lock on its project stops one"
                                   " written without a passphrase: its file is removed and it ends failed,"
                                   " passphrase_required (backend/backups.py:1509, backend/backups.py:1887-1888)"},
-                        driver="ProjectExport"),
+                        driver="ProjectExport", kill=("hold",)),
 )
