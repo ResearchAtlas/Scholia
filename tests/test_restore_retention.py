@@ -548,7 +548,7 @@ async def test_three_restores_each_from_the_backup_the_one_before_took_keep_thos
 @pytest.mark.parametrize("restores", [2, 3, 4])
 async def test_a_second_restore_whose_put_back_a_launch_finishes_has_the_first_one_finished_too(tmp_path, monkeypatch,
                                                                                                restores):
-    # F4, backups.py:1294-1295 (the Fable recheck's probe T2): both put backs are interrupted after their direction
+    # F4, backups.py:1363-1364 (the Fable recheck's probe T2): both put backs are interrupted after their direction
     # is written. The launch finishes the second one's, which writes the first one's journal back, and then that one
     # too: the previous state, both audit rows, no journal. Without the two lines it runs on the first file's database.
     # Recheck r4 (pass 2, finding 2): with three or four, each one's row too, newest first (the earlier journal written
@@ -575,7 +575,7 @@ async def test_a_second_restore_whose_put_back_a_launch_finishes_has_the_first_o
 
 async def test_a_replay_whose_put_back_leaves_an_earlier_restore_keeps_the_app_limited_until_that_one_ends(
         tmp_path, monkeypatch):
-    # F4, backups.py:1342-1345 (the Fable recheck's probe T3), and Y1 through the journal written back: the second
+    # F4, backups.py:1411-1414 (the Fable recheck's probe T3), and Y1 through the journal written back: the second
     # restore is left to replay; the launch's replay cannot commit and its put back writes the first one's journal
     # back, so the app stays limited; the next launch replays the first (its database takes a backup before its
     # remaining migrations), cannot commit and puts the previous state back, removing what the first one added
