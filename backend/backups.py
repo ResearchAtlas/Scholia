@@ -584,7 +584,7 @@ def register(harness, state):
                 else:
                     write = lambda: _full_backup(db, destination, passphrase, state["archives"], stop,  # noqa: E731
                                                  progress, state.get("content"), active.run_id)
-                result = await harness.work(active, write)
+                result = await harness.work(active, lambda: _checked_once_named(write(), state["data_dir"]))
         except BackupError as error:
             raise RunOutcome("failed", error.code) from None
         except DatabaseClosedError:  # the app is closing, or a restore replaced the database
@@ -1801,8 +1801,12 @@ def _destination(text, data_dir):
     above it, as resolved and as given, so every spelling the file system takes for it is refused (another case or
     Unicode form, a firmlink, a link to it or a link inside it on the way); then any other folder that holds an entry
     named scholia.sqlite3, another data folder (in that order, since an automatic backup inside this one holds that
-    file too). Last the destination is looked at again: one that changed while it was checked is refused. What the check
-    cannot read refuses it, never admits it. The request checks, and the run again once it holds backups_lock."""
+    file too). Last, the text given and the path it returns must both still be the folder first seen, by device and
+    inode: a text whose resolution names another folder than the system reaches by it (a firmlink followed by ..) is
+    refused, and so is one seen to change meanwhile. What the check cannot read refuses it, never admits it. It is a
+    check at a moment: what changes while it looks, or after, it does not see. So it runs three times: at the request;
+    in the run once it holds backups_lock, before anything is written; and once the file has its name
+    (_checked_once_named), which is what "saved" rests on."""
     path = Path(text)
     if not path.is_absolute():
         raise BackupError(400, "invalid_destination", "Choose a folder by its full path")
@@ -1815,12 +1819,27 @@ def _destination(text, data_dir):
         if any(_holds_database(folder) for folder in folders):
             raise BackupError(400, "destination_in_other_data_folder",
                               "That folder is, or is inside, a folder that holds a file named scholia.sqlite3")
-        if not os.path.samestat(_folder(path), first) or path.resolve(strict=True) != resolved:
+        if not os.path.samestat(_folder(path), first) or not os.path.samestat(os.stat(resolved), first):
             raise BackupError(400, "destination_not_writable", "Scholia cannot write to that folder")
     except OSError as error:  # every one, a full disk's errno too (not _file_errors' disk_full): one answer
         log.warning("a destination could not be checked (%s, errno %s)", type(error).__name__, error.errno)
         raise BackupError(400, "destination_not_writable", "Scholia cannot write to that folder") from None
     return resolved
+
+
+def _checked_once_named(result, data_dir):
+    """A finished archive's result, its folder checked once more now that the file has its name: a file that is at the
+    end in a folder the check refuses is not reported saved, whatever changed since the run's check. Refused: the file
+    is removed by its path, as on any failure once it is named, and the run fails with the check's code; the audit row
+    written before the file stays, the record of an attempt."""
+    file = Path(result["file"])
+    try:
+        _destination(str(file.parent), data_dir)
+    except BackupError:
+        with contextlib.suppress(OSError):  # a removal that fails leaves the file; the run still fails
+            file.unlink(missing_ok=True)
+        raise
+    return result
 
 
 def _folder(path):
