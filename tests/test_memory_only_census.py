@@ -100,10 +100,10 @@ MEMORY = dict(
         task=Fact("the task that runs it", "Harness.events, kick_background, start_again, start_local,"
                   " record_background, start_follows, _background", NOT_NEEDED,
                   "a background run gets a new task as it is held again; a turn left running is ended",
-                  (_KICK, _RECOVER), "asyncio.create_task(self._background(active))"),
+                  (_KICK, _RECOVER), "active.task = asyncio.create_task(background)"),
         started=Fact("whether its task has begun", "Harness._turn, Harness._background", NOT_NEEDED,
                      "a background run gets a new task as it is held again; a turn left running is ended",
-                     (_KICK, _RECOVER), "asyncio.create_task(self._background(active))"),
+                     (_KICK, _RECOVER), "active.task = asyncio.create_task(background)"),
         events=Fact("a turn's stream events not yet read", "Harness._turn, _ended, steer, _say; backend/app.py's"
                     " queue route", NOT_NEEDED,
                     "the stream ends with the process; what it said is in the record (each step's events, the answer"
