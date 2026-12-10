@@ -332,6 +332,23 @@ def test_a_folder_that_becomes_a_link_into_the_staging_folder_during_the_check_i
     assert answer(chosen, data) == UNREADABLE
 
 
+def test_a_folder_moved_into_the_staging_folder_during_the_check_and_still_named_by_its_link_is_refused(
+        tmp_path, monkeypatch):
+    """The same folder (same device and inode) at the end, but no longer where the check walked."""
+    data, chosen, link = tmp_path / "data", tmp_path / "a" / "chosen", tmp_path / "link"
+    staging = data / a_data_folder(data)[2]
+    chosen.mkdir(parents=True)
+    link.symlink_to(chosen)
+
+    def moved():
+        chosen.rename(staging / "chosen")
+        link.unlink()
+        link.symlink_to(staging / "chosen")
+
+    changing(monkeypatch, moved)
+    assert answer(link, data) == UNREADABLE
+
+
 def test_a_destination_whose_folder_above_vanishes_during_the_check_is_refused_as_not_there(tmp_path, monkeypatch):
     data, chosen = tmp_path / "data", tmp_path / "parent" / "chosen"
     a_data_folder(data)
