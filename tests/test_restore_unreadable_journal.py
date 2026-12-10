@@ -142,6 +142,8 @@ AT_THE_PATH = {  # what may be at the journal's path, made there
     "a direction it does not know": lambda path: path.write_text(json.dumps({**WHOLE, "direction": "sideways"})),
     "a folder outside backups/": lambda path: path.write_text(json.dumps({**WHOLE, "staged": "../outside/restore"})),
     "the record a put back leaves": lambda path: path.write_text(json.dumps({"audits": [{"id": "row"}]})),
+    "a record with rows of another shape": lambda path: path.write_text(json.dumps({"audits": [1, {"id": "row"}]})),
+    "a record whose rows are not a list": lambda path: path.write_text(json.dumps({"audits": 5})),
     "a directory": lambda path: path.mkdir(),
     "a link to nothing": lambda path: path.symlink_to(path.with_name("nowhere.json")),
     "a file that cannot be read": lambda path: (path.write_text(json.dumps(WHOLE)), path.chmod(0)),
@@ -169,7 +171,7 @@ async def test_the_one_reader_takes_only_a_whole_journal_as_one_and_only_an_empt
                                                       else {})
         assert backups_module._replay_pending(data) == (kind != "nothing")  # staging is kept, a restore is limited
         rows = kind in ("a whole journal", "a direction it does not know", "a folder outside backups/",
-                        "the record a put back leaves")
+                        "the record a put back leaves", "a record with rows of another shape")
         assert backups_module._audits_to_write(data) == ([{"id": "row"}] if rows else [])  # carried by the next one
         assert backups_module._purge_staging(data) == ((1, 0) if kind in ("nothing", "a whole journal") else (0, 1))
         if kind != "a whole journal":
@@ -306,11 +308,13 @@ async def test_a_put_back_that_leaves_an_earlier_unfinished_journal_in_place_lea
         assert (await client.get("/api/projects")).status_code == 200  # the app runs normally
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(backups_module, "_put_in_place", read_differently)
-            patch.setattr(backups_module, "_commit_journal", failing)
+            undo = failing_recovery(patch, 1)  # the restored app cannot start: it is put back
             second = await client.post("/api/backups/restore", json={"generation": backup})
+            undo()
         assert (second.status_code, second.json()["code"]) == (500, "restore_failed")
         assert backups_module._read_journal(data) == {}  # the next launch is limited
         assert (await client.get("/api/projects")).json()["code"] == "restore_interrupted"  # and so is the app now
+        assert client.state.get("db") is None  # nothing is kept open on the folder put back
     async with started(data, setup=False) as client:
         assert (await client.get("/api/projects")).json()["code"] == "restore_interrupted"
         third = await client.post("/api/backups/restore", json={"generation": backup})
