@@ -1720,6 +1720,15 @@ async def test_a_kick_whose_first_start_fails_still_starts_the_other_run_once(tm
             await started_once(client, asked)
 
 
+async def test_where_an_error_was_raised_is_logged_without_its_folders_on_windows_too():
+    """The start-failure log lines say where the error was raised as file:line (backend.runs._where): a Windows path's
+    folders, which may name the researcher's profile, are left out too."""
+    from backend.runs import _where
+    with pytest.raises(ValueError) as raised:
+        exec(compile("raise ValueError()", "C:\\Users\\researcher\\Scholia\\backend\\runs.py", "exec"))
+    assert _where(raised.value) == "runs.py:1"
+
+
 async def test_a_cancel_whose_run_has_not_ended_within_the_wait_is_answered_cancelling(tmp_path, monkeypatch):
     """A Cancel of a title run at its call whose cancelled record is held up past the (shortened) wait: the record
     still says running, so the reply is cancelling; then it ends cancelled. Its cancelled write is held on the event

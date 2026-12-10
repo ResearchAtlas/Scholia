@@ -311,7 +311,7 @@ def _event(conn, run_id, event_type, data):
 def _where(error: BaseException) -> str:
     """Where an unexpected error was raised, as file:line, without its message (which may hold content)."""
     frames = traceback.extract_tb(error.__traceback__)
-    return f"{frames[-1].filename.rsplit('/', 1)[-1]}:{frames[-1].lineno}" if frames else "unknown"
+    return f"{frames[-1].filename.replace('\\', '/').rsplit('/', 1)[-1]}:{frames[-1].lineno}" if frames else "unknown"
 
 
 class _Cancelled(Exception):
