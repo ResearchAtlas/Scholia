@@ -172,7 +172,7 @@ def test_a_check_that_cannot_stat_refuses_an_otherwise_admissible_folder(tmp_pat
     a_data_folder(data)
     outside.mkdir()
     assert answer(outside, data) is None
-    above, = [folder for folder in outside.resolve().parents if folder == tmp_path.resolve()]
+    above = tmp_path.resolve()  # the folder above the destination, as the check walks its resolved path
     failing(monkeypatch, "stat", {"a folder above": lambda path: path == str(above),
                                   "the data folder": lambda path: path == str(data),
                                   "the database's name": lambda path: os.path.basename(path) == DB_NAME}[where])
