@@ -761,9 +761,12 @@ class _ReadOnlyFile:
             self._fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
         except OSError as error:
             raise apsw.CantOpenError(f"not opened (errno {error.errno})") from None
-        if not stat.S_ISREG(os.fstat(self._fd).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(self._fd).st_mode):
+                raise apsw.CantOpenError("not a regular file")
+        except BaseException:  # never kept open when it is not opened
             os.close(self._fd)
-            raise apsw.CantOpenError("not a regular file")
+            raise
         flags[1] = flags[0] & ~(apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE) | apsw.SQLITE_OPEN_READONLY
 
     def xRead(self, amount, offset):

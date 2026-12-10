@@ -89,8 +89,9 @@ def check_index() -> dict:
 def check_identity_in_place() -> dict:
     """The check of a chosen data folder's database (backend/db/database.py check_identity), which reads a log left
     beside it in place through its own read-only files, here called by SQLite through APSW from this build's Python:
-    on a database of this version whose version 999 is committed only in its log, with no -shm, its read in place
-    finds 999, the check answers newer, and the folder is left as it was."""
+    on a database of this version whose version 999 is committed only in its log, with no -shm, the check answers
+    newer, having opened the database and its log through those files (each open is recorded), and the folder is left
+    as it was."""
     import shutil
 
     from backend import data_folder
@@ -98,6 +99,13 @@ def check_identity_in_place() -> dict:
 
     def files(folder):
         return sorted((p.name, p.read_bytes(), p.stat().st_mode) for p in folder.iterdir())
+
+    opened, real = [], database._ReadOnlyFile
+
+    class Recorded(real):  # each file the check opens through its own layer, by inode
+        def __init__(self, name, flags):
+            super().__init__(name, flags)
+            opened.append(os.fstat(self._fd).st_ino)
 
     with tempfile.TemporaryDirectory() as folder:
         source, checked = Path(folder) / "source", Path(folder) / "checked"
@@ -113,15 +121,16 @@ def check_identity_in_place() -> dict:
         finally:
             writer.close()
         before = files(checked)
-        try:  # the read in place alone, through the check's own files: only the log holds 999
-            database._read_with_log(checked / database.DB_NAME, 998)
-        except database.NewerDatabaseError:
-            pass
-        else:
-            raise RuntimeError("the check's read in place did not find the log's version 999")
-        problem = data_folder.database_problem(checked)
+        database._ReadOnlyFile = Recorded  # the layer looks its file class up at each open
+        try:
+            problem = data_folder.database_problem(checked)
+        finally:
+            database._ReadOnlyFile = real
         if not problem or problem[0] != "newer":
             raise RuntimeError(f"the check answered {problem}, not newer")
+        read = {(checked / name).stat().st_ino for name in (database.DB_NAME, f"{database.DB_NAME}-wal")}
+        if not read <= set(opened):
+            raise RuntimeError("the check did not read the database and its log through its own read-only files")
         if files(checked) != before:
             raise RuntimeError("the check changed the folder it read")
     return {"answer": "newer"}

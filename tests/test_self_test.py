@@ -38,7 +38,27 @@ def test_the_identity_check_fails_when_the_check_s_own_files_cannot_read_the_log
         opening(self, name, flags)
 
     monkeypatch.setattr(database._ReadOnlyFile, "__init__", without_the_log)
-    with pytest.raises(apsw.CantOpenError):
+    with pytest.raises(RuntimeError, match=r"answered \('unchecked'.*not newer"):
+        st.check_identity_in_place()
+
+
+def test_the_identity_check_fails_when_the_check_reads_a_copy_and_not_through_its_own_files(tmp_path, monkeypatch):
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from backend import data_folder
+    from backend.db import database
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def copying(path, latest=len(database.MIGRATIONS)):  # the check as it was: a copy of the database and its log
+        with tempfile.TemporaryDirectory() as folder:
+            for name in (path.name, f"{path.name}-wal"):
+                shutil.copyfile(path.with_name(name), Path(folder) / name)
+            database._check_identity((Path(folder) / path.name).as_uri() + "?mode=ro", latest)
+
+    monkeypatch.setattr(data_folder, "check_identity", copying)
+    with pytest.raises(RuntimeError, match="did not read the database and its log through its own read-only files"):
         st.check_identity_in_place()
 
 
