@@ -10,6 +10,7 @@ Crash kill points are in test_durability_kill.py.
 
 import asyncio
 import contextlib
+import inspect
 import json
 import sqlite3
 import threading
@@ -1558,16 +1559,19 @@ async def test_a_restore_refused_while_the_answers_commit_records_its_runs_leave
         assert (len(provider.titles), len(provider.extractions)) == (0, 1)
 
 
-def failing_starts(monkeypatch, *numbers):
+def failing_starts(monkeypatch, *numbers, refused=None):
     """asyncio.create_task fails for the background runs' tasks numbered in numbers (1 for the first asked for from
-    here on), as a real failure does, its coroutine left to the caller: one the product does not close is reported
-    never awaited, an error under -W error. The run ids asked for, in order."""
+    here on), as a real failure does, its coroutine left to the caller; refused, a list if given, keeps each such
+    coroutine, for a test to check the product closed it (one left open is only reported never awaited, which plain
+    pytest lets pass). The run ids asked for, in order."""
     real, asked = asyncio.create_task, []
 
     def create_task(coro, *args, **kwargs):
         if getattr(coro, "cr_code", None) is not None and coro.cr_code.co_name == "_background":
             asked.append(coro.cr_frame.f_locals["active"].run_id)
             if len(asked) in numbers:
+                if refused is not None:
+                    refused.append(coro)
                 raise RuntimeError("its task could not be created")
         return real(coro, *args, **kwargs)
     monkeypatch.setattr(asyncio, "create_task", create_task)
@@ -1632,9 +1636,10 @@ async def test_a_run_the_answers_commit_cannot_start_stays_held_and_the_answer_i
     async with started(tmp_path / "data", provider) as client:
         harness = client.state["harness"]
         conversation_id, other = await new_conversation(client), await new_conversation(client, title="Named")
-        failing_starts(monkeypatch, 1 if failing == "title" else 2)
+        failing_starts(monkeypatch, 1 if failing == "title" else 2, refused=(refused := []))
         kicking = kicks_held_back(harness)
         assert saved(await send(client, conversation_id))
+        assert [inspect.getcoroutinestate(coro) for coro in refused] == [inspect.CORO_CLOSED]  # never left unawaited
         runs = await answer_runs(client, conversation_id)
         await wait_for(lambda: provider.extractions if failing == "title" else provider.titles)  # the other run's call
         kicking.set()
@@ -1780,6 +1785,7 @@ async def test_a_kick_whose_first_start_fails_still_starts_the_other_run_once(tm
         registry = client.state["harness"].registry
         await wait_for(lambda: len(asked) == 2 and not registry.is_active(asked[1]))  # it ended, and was let go
         assert sorted(asked) == sorted(ids)  # each asked for once
+        assert [inspect.getcoroutinestate(coro) for coro in refused] == [inspect.CORO_CLOSED]  # never left unawaited
         await held_with_no_task(client, asked[:1])
         assert await rows(client, "SELECT status FROM runs WHERE id = ?", asked[1]) == [("failed",)]
     async with started(data) as client:
@@ -1790,11 +1796,11 @@ async def test_a_kick_whose_first_start_fails_still_starts_the_other_run_once(tm
             "INSERT INTO runs (id, project_id, kind, workflow, inputs) VALUES (?, ?, 'background', 'merge', '{}')",
             [(run_id, general) for run_id in ids]))
         if kick == "resume":
-            asked = failing_starts(monkeypatch, 1)
+            asked = failing_starts(monkeypatch, 1, refused=(refused := []))
             await harness.resume()
             await started_once(client, asked)
     if kick == "launch":
-        asked = failing_starts(monkeypatch, 1)
+        asked = failing_starts(monkeypatch, 1, refused=(refused := []))
         async with started(data, setup=False) as client:
             await started_once(client, asked)
 
