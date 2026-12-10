@@ -14,7 +14,8 @@ The contract checks behaviour at structures M2 built, rather than building them 
   (`Harness._commit_answer`, its title and memory runs, M3 G1f): a run is held before its record commits (but one
   `record_in` records while the app is closing, which is recorded unheld: a resume's kick starts it if it reads it,
   and if that transaction commits after the kick has read, a later kick does, or the next launch, which ends an index
-  run so left interrupted and records a fresh one, backend/search.py `open_index`); `Harness._ended` marks it
+  run so left interrupted and records a fresh one, backend/search.py `open_index`, unless the index cannot be opened:
+  then the old one is started and ends failed, as the index entry's L6 says); `Harness._ended` marks it
   finished in the commit of its final record, but a background run whose stop write in `Harness._background`
   records it cancelled is marked once that write has returned, while it is still held (one whose stop write left it
   running for a shutdown, and whose Cancel then came, is recorded through `_ended`, marked in that commit).
@@ -164,7 +165,7 @@ CONTRACT = dict(
                ending=False, details="other", label="settings.workflowMerge", records=("material_ids",),
                effect_outside=False,
                differs={"L4": "it goes on, but its question, asked under the earlier policy, is withdrawn and asked"
-                              " again under the current one (backend/references.py:308-319)"},
+                              " again under the current one (backend/references.py:308-321)"},
                driver="Merge", kill=_INPUTS_KILLS),
     zotero_import=Kind(kind="background", owners=("project",), sends=False, restart="inputs", pays=False, path=_LOCAL,
                        ending=True, details="other", label="settings.workflowZotero", records=("items", "material_ids"),
