@@ -215,13 +215,29 @@ def found(destination):
     return {path.name: path.stat().st_size for path in destination.iterdir() if path.name not in BYSTANDERS}
 
 
+REMOVAL = "scholia-archive-removal"  # the name of the thread backups._start_removal starts
+
+
 def removals_ended():
     """Wait for the removals a run's ending started (backups._start_removal), which it does not wait for itself: each
-    must end within 10 s."""
+    must end within 10 s. It finds them by their thread's name (REMOVAL), which the next test pins to the product."""
     for thread in threading.enumerate():
-        if thread.name == "scholia-archive-removal":
+        if thread.name == REMOVAL:
             thread.join(10)
             assert not thread.is_alive()
+
+
+async def test_a_removal_runs_in_the_thread_the_wait_for_removals_looks_for(monkeypatch):
+    """A removal the product starts runs in a thread named REMOVAL, so a rename fails here instead of leaving
+    removals_ended with nothing to wait for."""
+    going = threading.Event()
+    monkeypatch.setattr(backups_module, "_remove_temporary", lambda *args: going.wait(10))
+    backups_module._start_removal("/nowhere", str(uuid.uuid4()))
+    try:
+        assert REMOVAL in [thread.name for thread in threading.enumerate()]
+    finally:
+        going.set()
+        removals_ended()
 
 
 def stored(data, run_id):
