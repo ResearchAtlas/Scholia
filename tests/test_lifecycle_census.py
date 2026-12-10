@@ -240,6 +240,40 @@ def test_every_backend_module_and_every_run_written_is_read():
     assert unread_writers(sources) == {}
 
 
+SETS = re.compile(r"\bupdate\s+runs\s+set\b(.*?)(?:\bwhere\b|$)", re.I | re.S)  # what an `UPDATE runs` sets
+STATUS = re.compile(r"\bstatus\s*=\s*('[^']*'|\?)", re.I)
+# Every write of a run's status but its insert, by "module:function": a final status, a literal or a parameter (recovery's
+# cancelled or interrupted, the terminal writers' status). Harness.cancel's read of whether a Stop is to be written, and
+# its write, rest on no writer setting a run running again (_STOPPABLE): one that writes 'running', or a new writer,
+# fails here; what a parameter passes is read by hand, as is a status set after a subquery's WHERE.
+STATUS_WRITES = {"backups.py:_ended_in_copy": ["'succeeded'"], "materials.py:again": ["'interrupted'"],
+                 "runs.py:_commit_answer": ["'succeeded'"], "search.py:requested": ["'interrupted'"],
+                 "runs.py:record": ["?"], "runs.py:_finish_turn": ["?"], "runs.py:_finish_background": ["?"],
+                 "runs.py:_finish_local": ["?"]}
+
+
+def status_writes(sources):
+    """{"module:function": what each `UPDATE runs SET` in its own code (not a function's inside it) sets status to}."""
+    found = {}
+    for module, source in sources.items():
+        tree = ast.parse(source)
+        for scope in [tree, *(n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]:
+            nodes, values = list(scope.body), []
+            while nodes:
+                node = nodes.pop()
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    values += [value for sets in SETS.findall(node.value) for value in STATUS.findall(sets)]
+                elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    nodes.extend(ast.iter_child_nodes(node))
+            if values:
+                found[f"{module}:{getattr(scope, 'name', '')}"] = sorted(values)
+    return found
+
+
+def test_no_writer_sets_a_run_running_again():
+    assert status_writes(_sources()) == STATUS_WRITES
+
+
 def test_every_entry_has_its_fields_and_each_difference_a_reason_and_a_code_reference():
     for name, entry in CONTRACT.items():
         assert entry.kind in ("turn", "child", "background"), name
