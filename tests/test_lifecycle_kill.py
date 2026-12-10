@@ -505,14 +505,16 @@ def the_sentinel(marker, path):
     sentinel, alone, stopped, its parent launchd, its command the reading stub's, in the process group of a reading
     child that held, and not that child."""
     # The command by what follows its interpreter: ps names the file that runs, which is not sys.executable where the
-    # interpreter starts another (a framework build's Python.app, as on the CI runners); what precedes it is a Python
-    # interpreter all the same (python, python3, python3.13, or that build's Python)
+    # interpreter starts another (a framework build's Python.app, as on the CI runners); what precedes it is one Python
+    # interpreter's path all the same (python, python3, python3.13, or that build's Python), an executable file with no
+    # argument beside it, as the stub is started ([sys.executable, the stub, ...]: tests/lifecycle_drivers.py Local)
     stub = f" {CHILD.with_name('reading_stub.py')} hold {path / 'held'}"
     readers = marker["readers"]
 
     def the_stub(command):
-        interpreter = os.path.basename(command[:-len(stub)]) if command.endswith(stub) else ""
-        return interpreter.lower().rstrip("0123456789.") == "python"
+        interpreter = command[:-len(stub)] if command.endswith(stub) else ""
+        return os.path.isfile(interpreter) and os.access(interpreter, os.X_OK) \
+            and os.path.basename(interpreter).lower().rstrip("0123456789.") == "python"
     return [(ppid, pid not in readers and group in readers, stopped, the_stub(command))
             for pid, ppid, group, stopped, command in marker["left"]] == [(1, True, True, True)]
 
@@ -651,15 +653,19 @@ def kill_problems(contract, unrecorded, unstopped, drivers):
 
 def test_what_a_reading_leaves_is_its_sentinel_only_where_a_python_interpreter_runs_the_stub(tmp_path):
     """the_sentinel takes the stub's command under sys.executable or a framework build's Python, not under another
-    program; left() names the readings' children when it fails."""
+    program, nor under a Python a shell was given; left() names the readings' children when it fails."""
     stub = f"{CHILD.with_name('reading_stub.py')} hold {tmp_path / 'held'}"
 
     def marker(command):  # a sentinel (pid 8) in the group of a reading's child (7) that held, left to launchd
         return {"readers": [7], "left": [(8, 1, 7, True, command)]}
-    framework = "/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python"
+    framework = tmp_path / "Python.app" / "Contents" / "MacOS" / "Python"  # as CI's ps names it, an executable here
+    framework.parent.mkdir(parents=True)
+    framework.write_bytes(b"")
+    framework.chmod(0o755)
     assert the_sentinel(marker(f"{sys.executable} {stub}"), tmp_path)
     assert the_sentinel(marker(f"{framework} {stub}"), tmp_path)
     assert not the_sentinel(marker(f"/bin/sh {stub}"), tmp_path)
+    assert not the_sentinel(marker(f"/bin/sh {sys.executable} {stub}"), tmp_path)
     with pytest.raises(AssertionError, match=r"the readings' children: \[7\]"):
         left(marker(f"/bin/sh {stub}"), None, tmp_path)
 
