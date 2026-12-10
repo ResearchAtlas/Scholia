@@ -142,6 +142,82 @@ async def test_single_flight_and_a_key_change_invalidates_the_generation(monkeyp
     assert await a is None
 
 
+class Undecided(httpx.AsyncBaseTransport):
+    """As the outbound gate: a request waits for its decision (decide) before it reaches the provider (serve), with
+    deciding set while one waits. A request that never gets past it was never sent."""
+
+    def __init__(self, serve):
+        self.provider = httpx.MockTransport(streaming(serve))
+        self.deciding, self.decide = asyncio.Event(), asyncio.Event()
+
+    async def handle_async_request(self, request):
+        self.deciding.set()
+        await self.decide.wait()
+        return await self.provider.handle_async_request(request)
+
+
+def one_model(request):
+    return httpx.Response(200, json={"data": [] if request.url.path.endswith("/zdr") else [{"id": "a"}]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason="a refresh is still sent after the one caller waiting for it was stopped")
+async def test_a_refresh_whose_one_caller_is_stopped_before_its_request_is_sent_sends_nothing():
+    sent = []
+
+    def serve(request):
+        sent.append((request.url.path, request.headers.get("authorization")))
+        return one_model(request)
+
+    gate = Undecided(serve)
+    client = httpx.AsyncClient(transport=gate)
+    async with asyncio.timeout(5):  # a failure, never a hang
+        caller = asyncio.create_task(catalog.models(client, OPENROUTER, KEY))  # a cold catalog: it starts a refresh
+        await gate.deciding.wait()
+        refresh = state()["task"]
+        caller.cancel()  # stopped while the refresh's first request waits for its decision
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        gate.decide.set()
+        await asyncio.wait({refresh})
+        assert sent == []
+        # Given up, not failed: no error, and the next caller refreshes at once, without waiting for the cooldown.
+        assert catalog.catalog_status(OPENROUTER, KEY)["error"] is None
+        assert set(await catalog.models(client, OPENROUTER, KEY)) == {"a"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [0, 1], ids=["the caller that started it", "a caller that joined it"])
+async def test_a_refresh_another_caller_still_waits_for_reaches_it_when_one_caller_is_stopped(stopped):
+    gate = Undecided(one_model)
+    client = httpx.AsyncClient(transport=gate)
+    async with asyncio.timeout(5):
+        callers = [asyncio.create_task(catalog.models(client, OPENROUTER, KEY))]
+        await gate.deciding.wait()
+        callers.append(asyncio.create_task(catalog.models(client, OPENROUTER, KEY)))
+        await asyncio.sleep(0)  # the second caller waits for the refresh under way
+        callers[stopped].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await callers[stopped]
+        gate.decide.set()
+        assert set(await callers[1 - stopped]) == {"a"}  # the other caller is neither cancelled nor left without it
+
+
+@pytest.mark.asyncio
+async def test_a_caller_that_comes_as_the_only_waiting_caller_is_stopped_gets_the_catalog():
+    gate = Undecided(one_model)
+    client = httpx.AsyncClient(transport=gate)
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(catalog.models(client, OPENROUTER, KEY))
+        await gate.deciding.wait()
+        first.cancel()
+        late = asyncio.create_task(catalog.models(client, OPENROUTER, KEY))  # in the same turn of the event loop
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        gate.decide.set()
+        assert set(await late) == {"a"}  # it was never stopped
+
+
 @pytest.mark.asyncio
 async def test_pagination_completeness_and_no_redirect_credentials():
     requests = []
