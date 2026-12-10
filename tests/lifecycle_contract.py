@@ -35,7 +35,7 @@ The fields of an entry:
 - restart: what a launch after a crash does with it unfinished: "interrupted" (it ends interrupted), "rules" (spec 6.1's
   four rules, `Harness._background`), "inputs" (its handler starts again from its inputs) or "fresh" (it ends
   interrupted and a fresh run of its project is recorded). Whichever it is, one revoked in its record ends cancelled
-  instead (backend/runs.py:588 for turns and child runs, backend/runs.py:2787 for background runs), and so does a
+  instead (backend/runs.py:589 for turns and child runs, backend/runs.py:2801 for background runs), and so does a
   background run of a kind whose restart is "rules" or "inputs" stopped in its record: its Stop is recorded
   (backend/runs.py `Harness.cancel`), the other kinds' (`STOP_NOT_RECORDED`, tests/test_lifecycle_census.py) is not.
 - pays: whether it opens budget reservations.
@@ -112,8 +112,8 @@ CONTRACT = dict(
     child=Kind(kind="child", owners=("project", "conversation"), sends=True, restart="interrupted", pays=None,
                path=None, ending=False, details=None, label=None, records=(), effect_outside=False, differs={
                    "writer": "no backend module writes a child run yet (S1-27): recovery ends one with the turns"
-                             " (backend/runs.py:585-588) and the dispatch check reads its conversation as a turn's"
-                             " (backend/runs.py:410); a tightening revokes it, as a run with no workflow"
+                             " (backend/runs.py:586-589) and the dispatch check reads its conversation as a turn's"
+                             " (backend/runs.py:411); a tightening revokes it, as a run with no workflow"
                              " (backend/governance.py:327)"}),
     title=Kind(kind="background", owners=_DETACHED, sends=True, restart="rules", pays=True, path=_MODEL, ending=False,
                details=None, label="settings.workflowTitle", records=(), effect_outside=False, differs={},
@@ -138,7 +138,7 @@ CONTRACT = dict(
                                " point repeats it too, its run left running by the shutdown"
                                " (backend/materials.py:637-649,"
                                " backend/materials.py:682-701, backend/materials.py:883-885,"
-                               " backend/materials.py:915-921, backend/outbound_gate.py:1020, backend/runs.py:2824)"},
+                               " backend/materials.py:915-921, backend/outbound_gate.py:1020, backend/runs.py:2838)"},
                 driver="Lookup", kill=("hold", "committed", "stopped")),
     index=Kind(kind="background", owners=("project",), sends=False, restart="fresh", pays=False, path=_LOCAL,
                ending=True, details="materials", label="settings.workflowIndex", records=(), effect_outside=False,
@@ -146,7 +146,7 @@ CONTRACT = dict(
                               " needs held by nothing (backend/search.py:182-205) until the kick that starts background"
                               " work holds them; nothing reads them meanwhile: a launch serves no request before that"
                               " kick, and a restore answers every request but health, the backups list and itself 503"
-                              " restoring until its own (backend/backups.py:183-188, backend/backups.py:737-745)",
+                              " restoring until its own (backend/backups.py:187-191, backend/backups.py:775-783)",
                         "L2": "a Stop ends it for now, its rerun dropped: the next launch asks a fresh run of its"
                               " project for the passages it left without embeddings (backend/search.py:474-478,"
                               " backend/search.py:196-204)",
@@ -164,7 +164,7 @@ CONTRACT = dict(
                ending=False, details="other", label="settings.workflowMerge", records=("material_ids",),
                effect_outside=False,
                differs={"L4": "it goes on, but its question, asked under the earlier policy, is withdrawn and asked"
-                              " again under the current one (backend/references.py:307-318)"},
+                              " again under the current one (backend/references.py:308-319)"},
                driver="Merge", kill=_INPUTS_KILLS),
     zotero_import=Kind(kind="background", owners=("project",), sends=False, restart="inputs", pays=False, path=_LOCAL,
                        ending=True, details="other", label="settings.workflowZotero", records=("items", "material_ids"),
@@ -176,20 +176,20 @@ CONTRACT = dict(
                                " (backend/db/deletion.py:325-326)",
                          "L4": "it sends nothing, yet a stricter level or the review lock on any project stops one"
                                " written without a passphrase: its file is removed and it ends failed,"
-                               " passphrase_required (backend/backups.py:594, backend/backups.py:1887-1888)"},
+                               " passphrase_required (backend/backups.py:620, backend/backups.py:1970-1971)"},
                      driver="FullBackup", kill=("hold",)),
     project_export=Kind(kind="background", owners=("project",), sends=False, restart="interrupted", pays=False,
                         path=_LOCAL, ending=True, details=None, label="settings.workflowExport", records=(),
                         effect_outside=True, differs={
                             "L3": "deleting its project as the researcher does by default first takes the backups"
                                   " lock, for the backup made before a deletion, which it holds while it writes"
-                                  " (backend/app.py:833-838, backend/backups.py:570): the deletion waits until it has"
+                                  " (backend/app.py:833-838, backend/backups.py:574): the deletion waits until it has"
                                   " ended, succeeded with its file published, then takes its run with the project,"
                                   " and the file, outside the data folder, stays. Delete everywhere (purge_backups)"
                                   " takes that lock only once the deletion has committed (backend/app.py:851-852,"
                                   " backend/app.py:860-864): it is revoked at once and leaves no file",
                             "L4": "it sends nothing, yet a stricter level or the review lock on its project stops one"
                                   " written without a passphrase: its file is removed and it ends failed,"
-                                  " passphrase_required (backend/backups.py:1509, backend/backups.py:1887-1888)"},
+                                  " passphrase_required (backend/backups.py:1547, backend/backups.py:1970-1971)"},
                         driver="ProjectExport", kill=("hold",)),
 )
