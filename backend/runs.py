@@ -86,9 +86,10 @@ MODEL_CALL_SECONDS = 120  # one call's total bound, both attempts included
 MAX_MESSAGE_CHARS = 100_000
 BACKGROUND_ATTEMPTS = 2
 CANCEL_WAIT_SECONDS = 10  # how long a cancel request waits to report how the run ended
-# The background workflows whose Stop is not written into their record (Harness.cancel): no launch starts them again (an
-# index run's project gets a fresh run, an archive ends interrupted), so their Stop stays in memory, as before. Every
-# other workflow's is recorded, a new one's too (tests/test_lifecycle_census.py pins this to the contract).
+# The background workflows whose Stop is not written into their record (Harness.cancel): no launch starts their work again
+# (an archive ends interrupted; an index run ends interrupted and its project gets a fresh run, or, when the index cannot
+# be opened, is started again only to end failed), so their Stop stays in memory, as before. Every other workflow's is
+# recorded, a new one's too (tests/test_lifecycle_census.py pins this to the contract).
 STOP_NOT_RECORDED = ("index", "full_backup", "project_export")
 # The run a Stop is recorded on (Harness.cancel): a background run still running whose record stops it for nothing yet, of
 # a kind a launch would start again. A row this does not match never comes to: no writer sets a run running again, takes
@@ -3212,8 +3213,8 @@ class Harness:
 
     def start_follows(self, active):
         """Start the runs active recorded with _hold once the write that recorded them has committed:
-        its terminal record (a turn's: the answer's commit), or, for local work that records one mid-run (a
-        lookup's title change asking for its project's index run, S1-17), that write."""
+        its terminal record, or, for local work that records one mid-run (a lookup's title change asking for its
+        project's index run, S1-17), that write. The answer's commit starts its runs itself (_start_answer_runs)."""
         for held in active.follows:
             held.task = asyncio.create_task(self._background(held))
         active.follows.clear()
