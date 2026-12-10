@@ -13,7 +13,6 @@ screen, S2) and records another place for the next launch.
 """
 
 import ctypes
-import errno
 import json  # the record of the chosen folder's path round-trips the file system's bytes (tests/test_whole_json.py)
 import logging
 import os
@@ -168,40 +167,37 @@ def database_problem(folder):
 
 
 def _inside_data_folder(folder):
-    """("inside", why) when a folder above folder holds an entry named scholia.sqlite3 that is not a folder (a
-    file, a link, a dangling link), so folder lies inside another data folder, whose upkeep can remove it;
-    ("unchecked", why) when such an entry cannot be looked at for another reason than its absence (logged without
-    its path); None otherwise. Each folder above is looked at in the file system, for every form of the path in
-    turn (see _forms); folder itself need not exist yet."""
-    for place in _forms(folder):
-        for above in place.parents:
-            try:
-                info = os.lstat(above / DB_NAME)
-            except FileNotFoundError:
-                continue
-            except OSError as error:  # whether a database is there cannot be told: not taken
-                log.warning("a folder above a chosen data folder could not be checked (%s, errno %s)",
-                            type(error).__name__, error.errno)
-                return "unchecked", "a folder above it could not be checked"
-            if not stat.S_ISDIR(info.st_mode):  # a folder of that name is not a database
-                return "inside", "it is inside a folder that holds Scholia's data"
-    return None
-
-
-def _forms(folder):
-    """The path as written, then the path each time its first link is followed, until no link is left. More than
-    32 links, as in a loop, raise OSError (ELOOP), as a lookup of the path would."""
-    path, forms = Path(os.path.abspath(folder)), []
-    while len(forms) <= 32:
-        forms.append(path)
-        for end in range(2, len(path.parts) + 1):
-            link = Path(*path.parts[:end])
-            if os.path.islink(link):  # the parts before it are none: its target is joined to a real folder
-                path = Path(os.path.abspath(link.parent / os.readlink(link))) / path.relative_to(link)
-                break
-        else:
-            return forms
-    raise OSError(errno.ELOOP, "too many links")
+    """("inside", why) when a folder that holds folder, as the file system has it, holds an entry named
+    scholia.sqlite3 that is not a folder (a file, a link, a dangling link): folder then lies inside another data
+    folder, whose upkeep can remove it; ("unchecked", why) when that cannot be told, because a folder above cannot be
+    opened, or a look or a step up fails for another reason than the entry's absence (logged without a path); None
+    otherwise. The folder above folder is opened once, as the system reaches it, and each folder above that is
+    reached from the open one below by "..", up to the top: no link is followed, no ".." collapsed and no path
+    compared here, so every way of writing a path to one folder gets one answer. folder itself need not exist yet;
+    its path must not hold "..", which both callers refuse first (the last part is split off as text). A folder
+    another data folder reaches only through a link inside itself does not lie in it: a data folder that holds a
+    link is refused at its own launch (desktop.narrow_tree)."""
+    try:
+        top = os.stat("/")
+        here = os.open(Path(folder).parent, os.O_SEARCH)  # to pass through a folder, not to list it
+        try:
+            while True:
+                try:
+                    info = os.lstat(DB_NAME, dir_fd=here)
+                except FileNotFoundError:
+                    info = None
+                if info is not None and not stat.S_ISDIR(info.st_mode):  # a folder of that name is not a database
+                    return "inside", "it is inside a folder that holds Scholia's data"
+                if os.path.samestat(os.fstat(here), top):
+                    return None
+                here, below = os.open("..", os.O_SEARCH, dir_fd=here), here
+                os.close(below)  # the one above is held first: a close that fails loses no descriptor
+        finally:
+            os.close(here)
+    except OSError as error:  # whether a database is above cannot be told: not taken
+        log.warning("a folder above a chosen data folder could not be checked (%s, errno %s)",
+                    type(error).__name__, error.errno)
+        return "unchecked", "a folder above it could not be checked"
 
 
 class FolderRefused(ValueError):

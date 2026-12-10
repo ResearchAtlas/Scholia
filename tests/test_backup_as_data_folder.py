@@ -1,6 +1,7 @@
 """A folder inside another data folder is never taken as the data folder, at the data-folder screen or at a launch.
 
-A folder lies inside another data folder when a folder above it holds a scholia.sqlite3. That data folder's upkeep
+A folder lies inside another data folder when a folder that really holds it, as the file system has it, holds an
+entry named scholia.sqlite3 that is not a folder. That data folder's upkeep
 can remove it with the work in it: the retention and purge of its backups (backups/daily/<stamp>,
 backups/weekly/<stamp>, damaged copies, a restore's staging), a project's deletion (projects/<id>/). Every backup here
 is made by the app's own backup code. The refusal's reason is "inside" (code data_folder_inside).
@@ -56,15 +57,58 @@ def nothing_above(folder):
 
 
 def failing_lstat(monkeypatch, failing):
-    """os.lstat fails with an I/O error for the one path failing, as a fault confined to that entry would."""
-    real = os.lstat
+    """os.lstat fails with an I/O error for the one entry failing, however its folder is reached (by a path, or from
+    an open folder), as a fault confined to that entry would."""
+    real, folder = os.lstat, os.stat(failing.parent)
 
-    def lstat(path, *args, **kwargs):
-        if os.fspath(path) == os.fspath(failing):
-            raise OSError(errno.EIO, "Input/output error", os.fspath(path))
-        return real(path, *args, **kwargs)
+    def lstat(path, *args, dir_fd=None, **kwargs):
+        name = Path(os.fspath(path))
+        if name.name == failing.name and (dir_fd is None or len(name.parts) == 1):
+            try:
+                above = os.fstat(dir_fd) if dir_fd is not None else os.stat(name.parent)
+            except OSError:
+                above = None
+            if above is not None and os.path.samestat(above, folder):
+                raise OSError(errno.EIO, "Input/output error", os.fspath(path))
+        return real(path, *args, dir_fd=dir_fd, **kwargs)
 
     monkeypatch.setattr(os, "lstat", lstat)
+
+
+CALLS = ("lstat", "readlink", "open", "stat", "fstat", "close")  # every system call a check of a path may make
+
+
+def counted(monkeypatch, fail=None):
+    """The system calls the check (data_folder._inside_data_folder) makes, in its own thread, by name; with fail, the
+    fail-th of them fails with an I/O error once (a close that fails still lets its descriptor go, as on macOS)."""
+    calls, inner, checking = [], data_folder._inside_data_folder, set()
+
+    def check(folder):
+        checking.add(threading.get_ident())
+        try:
+            return inner(folder)
+        finally:
+            checking.discard(threading.get_ident())
+
+    def call(name, real):
+        def made(*args, **kwargs):
+            if threading.get_ident() in checking:
+                calls.append(name)
+                if len(calls) == fail:
+                    if name == "close":
+                        real(*args, **kwargs)
+                    raise OSError(errno.EIO, "Input/output error")
+            return real(*args, **kwargs)
+        return made
+
+    monkeypatch.setattr(data_folder, "_inside_data_folder", check)
+    for name in CALLS:
+        monkeypatch.setattr(os, name, call(name, getattr(os, name)))
+    return calls
+
+
+def descriptors():
+    return len(os.listdir("/dev/fd"))
 
 
 def held(monkeypatch, name, after):
@@ -294,7 +338,7 @@ async def test_a_damaged_copy_a_restore_set_aside_is_refused(tmp_path):
     assert contents(aside) == before
 
 
-# Other spellings of the same folder
+# Every way of writing a path: the folders that really hold it are asked of the file system
 
 
 @pytest.mark.parametrize("spelling", ["another case", "decomposed", "a link above", "/System/Volumes/Data"])
@@ -323,6 +367,127 @@ def test_other_spellings_of_a_backup_are_refused_at_the_screen_and_at_a_launch(t
     assert contents(generation) == before
 
 
+@pytest.mark.parametrize("name", ["a link", "a link whose target goes back up after another link", "a later link",
+                                  "the volume's own name for the folder"])
+def test_every_way_of_writing_a_path_into_another_data_folder_is_refused(tmp_path, locked, name):
+    # the folders above are asked of the file system from the folder itself, so no way of writing its path hides them
+    default, owner, side = tmp_path / "Scholia", tmp_path / "Owner", tmp_path / "Side"
+    generation = generation_of(owner, "daily")
+    daily = generation.parent
+    side.mkdir()
+    if name == "a link":
+        (tmp_path / "Daily").symlink_to(daily)
+        path = tmp_path / "Daily" / generation.name
+    elif name == "a link whose target goes back up after another link":  # the system follows Via before the ".."
+        (owner / "backups" / "anchor").mkdir()
+        (side / "Via").symlink_to(owner / "backups" / "anchor")
+        os.symlink(f"{side}/Via/../daily", tmp_path / "Alias")
+        path = tmp_path / "Alias" / generation.name
+    elif name == "a later link":
+        (side / "daily").symlink_to(daily)
+        (tmp_path / "Hop").symlink_to(side)
+        path = tmp_path / "Hop" / "daily" / generation.name
+    else:  # no link at all, and no folder of Owner's in the path as written
+        info = os.stat(daily)
+        path = Path(f"/.vol/{info.st_dev}/{info.st_ino}") / generation.name
+        try:
+            same = os.path.samefile(path, generation)
+        except OSError:
+            same = False
+        if not same:
+            pytest.skip("this volume gives the folder no /.vol name")
+    assert os.path.samefile(path, generation)
+    before = contents(generation)
+    assert refused(default, path) == "data_folder_inside" and record_of(default) is None
+    assert refused(default, path.parent / "New") == "data_folder_inside" and not (daily / "New").exists()
+    write_record(default, path)
+    returned, health = launch(default)
+    assert returned == 1 and health["data_folder_problem"] == "inside" and locked == []
+    assert contents(generation) == before
+
+
+@pytest.mark.parametrize("named", ["through a link into it", "through a later link into it", "through the data folder",
+                                   "where it really is"])
+def test_a_backup_its_data_folder_reaches_only_through_a_link_is_not_inside_it_and_that_data_folder_is_refused(
+        tmp_path, named):
+    # The stated limit: the backups lie in Store, outside Owner, whatever path names them, so they are taken. The other
+    # half: Owner, which holds a link, is refused at its own launch, so its upkeep does not run through the link
+    default, owner, store = tmp_path / "Scholia", tmp_path / "Owner", tmp_path / "Store"
+    generation = generation_of(owner, "daily")
+    nothing_above(tmp_path)
+    (owner / "backups").rename(store)
+    (owner / "backups").symlink_to(store)
+    if named == "through a link into it":
+        (tmp_path / "Daily").symlink_to(owner / "backups" / "daily")
+    elif named == "through a later link into it":
+        (tmp_path / "Plain").mkdir()
+        (tmp_path / "Plain" / "daily").symlink_to(owner / "backups" / "daily")
+        (tmp_path / "Hop").symlink_to(tmp_path / "Plain")
+    path = {"through a link into it": tmp_path / "Daily" / generation.name,
+            "through a later link into it": tmp_path / "Hop" / "daily" / generation.name,
+            "through the data folder": owner / "backups" / "daily" / generation.name,
+            "where it really is": store / "daily" / generation.name}[named]
+    assert data_folder.choose(default, str(path)) == path
+    data_folder.choose(default, str(default))
+    returned, health = launch(owner)
+    assert returned == 1 and health["data_folder_problem"] == "unsafe" and "holds a link" in health["data_folder_reason"]
+    assert (store / "daily" / generation.name / DB_NAME).is_file()
+
+
+@pytest.mark.parametrize("beside", ["a database file", "a loop of links"])
+def test_a_usable_folder_is_not_refused_for_a_folder_the_system_never_passes_through(tmp_path, locked, beside):
+    # Alias leads to Side/Via/../daily, and Via to Clean/anchor: the system follows Via before the "..", so Alias names
+    # Clean/daily and never passes through Side/daily
+    default, side, clean = tmp_path / "Scholia", tmp_path / "Side", tmp_path / "Clean"
+    nothing_above(tmp_path)
+    (clean / "anchor").mkdir(parents=True)
+    (clean / "daily").mkdir()
+    Database(clean / "daily" / "Study").close()
+    (side / "daily").mkdir(parents=True)
+    if beside == "a database file":
+        (side / "daily" / DB_NAME).write_bytes(b"")
+    else:
+        (side / "daily").rmdir()
+        (side / "daily").symlink_to(side / "daily")
+    (side / "Via").symlink_to(clean / "anchor")
+    os.symlink(f"{side}/Via/../daily", tmp_path / "Alias")
+    path = tmp_path / "Alias" / "Study"
+    assert data_folder.choose(default, str(path)) == path
+    returned, health = launch(default)
+    assert returned == 0 and health["data_folder"] == str(path) and locked == [path]
+
+
+def test_a_usable_folder_below_folders_that_can_be_passed_through_but_not_listed_is_taken(tmp_path, locked):
+    default, top = tmp_path / "Scholia", tmp_path / "Top"
+    nothing_above(tmp_path)
+    folder = top / "Disk" / "Study"
+    folder.parent.mkdir(parents=True)
+    Database(folder).close()
+    (top / "Disk").chmod(0o300)
+    top.chmod(0o100)
+    try:
+        assert data_folder.choose(default, str(folder)) == folder
+        returned, health = launch(default)
+    finally:
+        top.chmod(0o700)
+        (top / "Disk").chmod(0o700)
+    assert returned == 0 and health["data_folder"] == str(folder) and locked == [folder]
+
+
+def test_a_path_that_goes_back_up_is_refused_before_the_check_at_the_screen_and_at_a_launch(tmp_path, monkeypatch,
+                                                                                            locked):
+    # the check splits the last part off the path as text, which is exact only because such a path never reaches it
+    default, owner = tmp_path / "Scholia", tmp_path / "Owner"
+    generation = generation_of(owner, "daily")
+    path = generation.parent / ".." / "daily" / generation.name
+    checked = []
+    monkeypatch.setattr(data_folder, "_inside_data_folder", checked.append)
+    assert refused(default, path) == "data_folder_invalid"
+    write_record(default, path)
+    returned, health = launch(default)
+    assert returned == 1 and health["data_folder_problem"] == "unsafe" and checked == [] and locked == []
+
+
 @pytest.mark.parametrize("kind", ["a file", "a link to a folder", "a dangling link", "a FIFO"])
 def test_a_folder_below_any_entry_of_the_databases_name_but_a_folder_is_refused(tmp_path, kind):
     # the name is what marks a data folder, not what it leads to; a folder of that name is not a database
@@ -340,58 +505,32 @@ def test_a_folder_named_like_the_database_is_taken_and_does_not_refuse_the_folde
     research.mkdir()
     nothing_above(tmp_path)
     named = research / DB_NAME
-    assert data_folder.choose(default, str(named)) == named  # made by the screen, a folder, and taken
-    assert data_folder.choose(default, str(research / "Other")) == research / "Other"  # beside a folder of that name
-    write_record(default, named)
+    assert data_folder.choose(default, str(named)) == named  # made by the screen, a folder, and recorded
     returned, health = launch(default)
     assert returned == 0 and health["data_folder"] == str(named) and locked == [named]
+    assert data_folder.choose(default, str(research / "Other")) == research / "Other"  # beside a folder of that name
 
 
-@pytest.mark.parametrize("step", ["the first link", "a later link"])
-def test_a_link_that_passes_through_another_data_folder_at_one_step_is_refused(tmp_path, locked, step):
-    # neither the path as written nor the path with every link followed passes through Owner; the path does at the step
-    # where the link into Owner's backups is followed
-    default, owner, store = tmp_path / "Scholia", tmp_path / "Owner", tmp_path / "Store"
-    generation = generation_of(owner, "daily")
-    (owner / "backups").rename(store)
-    (owner / "backups").symlink_to(store)
-    if step == "the first link":
-        (tmp_path / "Daily").symlink_to(owner / "backups" / "daily")
-        path = tmp_path / "Daily" / generation.name
-    else:  # a link to a plain folder first, and in it the link into Owner's backups
-        (tmp_path / "Plain").mkdir()
-        (tmp_path / "Plain" / "daily").symlink_to(owner / "backups" / "daily")
-        (tmp_path / "Hop").symlink_to(tmp_path / "Plain")
-        path = tmp_path / "Hop" / "daily" / generation.name
-    before = contents(store)
-    assert refused(default, path) == "data_folder_inside" and record_of(default) is None
-    write_record(default, path)
-    returned, health = launch(default)
-    assert returned == 1 and health["data_folder_problem"] == "inside" and locked == []
-    assert contents(store) == before
-
-
-def test_a_backup_named_through_its_data_folder_is_refused_when_the_backups_folder_leads_elsewhere(tmp_path, locked):
-    # the path as written passes through the data folder, the path with links followed does not
-    default, owner, store = tmp_path / "Scholia", tmp_path / "Owner", tmp_path / "Store"
-    generation = generation_of(owner, "daily")
-    (owner / "backups").rename(store)
-    (owner / "backups").symlink_to(store)
-    path = owner / "backups" / "daily" / generation.name
-    assert refused(default, path) == "data_folder_inside"
-    write_record(default, path)
-    returned, health = launch(default)
-    assert returned == 1 and health["data_folder_problem"] == "inside" and locked == []
-
-
-def test_a_chosen_folder_that_is_a_loop_of_links_ends_as_an_error_and_nothing_is_made(tmp_path):
-    # the error a lookup of the path gives (too many links), which the screen's route answers data_folder_invalid
+def test_a_chosen_folder_that_is_a_loop_of_links_is_refused_as_any_link_is_and_nothing_is_made(tmp_path):
     default, first, second = tmp_path / "Scholia", tmp_path / "First", tmp_path / "Second"
     first.symlink_to(second)
     second.symlink_to(first)
-    with pytest.raises(OSError) as raised:
-        data_folder.choose(default, str(first))
-    assert raised.value.errno == errno.ELOOP and first.is_symlink() and record_of(default) is None
+    assert refused(default, first) == "data_folder_invalid"
+    assert first.is_symlink() and second.is_symlink() and record_of(default) is None
+
+
+@pytest.mark.parametrize("leads", ["into another data folder's backup", "to a loop of links"])
+def test_a_chosen_folder_that_is_itself_a_link_is_answered_as_any_link_is(tmp_path, locked, leads):
+    default, owner = tmp_path / "Scholia", tmp_path / "Owner"
+    generation = generation_of(owner, "daily")
+    leaf = tmp_path / "Leaf"
+    leaf.symlink_to(generation if leads == "into another data folder's backup" else leaf)
+    assert refused(default, leaf) == "data_folder_invalid"  # "That is not a folder"
+    write_record(default, leaf)
+    returned, health = launch(default)
+    # a link is unsafe as the data folder; a loop of links names no folder at all
+    expected = "unsafe" if leads == "into another data folder's backup" else "missing"
+    assert returned == 1 and health["data_folder_problem"] == expected and locked == []
 
 
 # A folder above that cannot be looked at
@@ -416,18 +555,131 @@ def test_an_error_looking_above_is_answered_unchecked_at_the_screen_and_at_a_lau
     assert str(marker) not in str(refusal.value) + json.dumps(health)
     assert [r.getMessage() for r in caplog.records if r.name == data_folder.log.name] == [
         f"a folder above a chosen data folder could not be checked (OSError, errno {errno.EIO})"] * 2
-    assert not any(str(tmp_path) in r.getMessage() for r in caplog.records)
+    assert not any(r.exc_info or r.exc_text or r.stack_info for r in caplog.records)
+    assert str(tmp_path) not in caplog.text and str(os.path.realpath(tmp_path)) not in caplog.text
 
 
-def test_a_database_on_the_path_as_written_is_found_before_an_error_on_the_path_with_links_followed(tmp_path,
-                                                                                                    monkeypatch):
-    # the forms are looked at in one order, as written first, so the answer does not depend on the order of a set
-    default, owner, elsewhere = tmp_path / "Scholia", tmp_path / "Owner", tmp_path / "Elsewhere"
+def test_an_error_going_up_from_the_folder_is_answered_unchecked_and_nothing_is_made(tmp_path, monkeypatch):
+    default, owner = tmp_path / "Scholia", tmp_path / "Owner"
     generation_of(owner, "daily")
-    elsewhere.mkdir()
-    (owner / "link").symlink_to(elsewhere)
-    failing_lstat(monkeypatch, elsewhere / DB_NAME)
-    assert refused(default, owner / "link" / "New") == "data_folder_inside"
+    project, real = owner / "projects" / new_id(), os.open
+    project.mkdir(parents=True)
+
+    def no_way_up(path, flags, *args, dir_fd=None, **kwargs):  # from the project's folder: Owner is never reached
+        if os.fspath(path) == ".." and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), os.stat(project)):
+            raise OSError(errno.EIO, "Input/output error", "..")
+        return real(path, flags, *args, dir_fd=dir_fd, **kwargs)
+
+    monkeypatch.setattr(os, "open", no_way_up)
+    assert refused(default, project / "New") == "data_folder_unchecked"
+    assert not (project / "New").exists() and record_of(default) is None
+
+
+def every_single_fault(tmp_path, monkeypatch, caplog, build, inside):
+    """For each k, the kth system call of the check fails once, at the screen's function and at a launch (which takes
+    no lock here: reaching it is enough). What may never happen: an inside folder taken, an error leaving the screen's
+    function or the launch, a refused folder made, a path or a traceback in the log. Returns what each measure gave."""
+    seen, problems = {"screen": set(), "launch": set()}, []
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    for measure in ("screen", "launch"):
+        for k in range(1, 1000):
+            root = tmp_path / f"{measure}{k}"
+            root.mkdir()
+            default, path = build(root, measure)
+            there, locks, health = os.path.lexists(path), [], []
+            caplog.clear()
+
+            def window(url):
+                if url is not None:
+                    _window(health)(url)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(desktop, "take_lock", lambda data_dir: locks.append(data_dir))  # reached, not taken
+                calls = counted(patch, fail=k)
+                try:
+                    if measure == "screen":
+                        data_folder.choose(default, str(path))
+                        answer = "taken"
+                    else:
+                        desktop.run(default, window, listening=register_server)
+                        answer = "lock" if locks else health[0]["data_folder_problem"]
+                except data_folder.FolderRefused as refusal:
+                    answer = refusal.code
+                except BaseException as error:
+                    answer = f"raised {type(error).__name__}"
+            if len(calls) < k:  # past the check's last call: every single fault has been met
+                break
+            seen[measure].add(answer)
+            if inside and answer in ("taken", "lock") or answer.startswith("raised"):
+                problems.append(f"{measure} k={k}: {answer}")
+            if not there and os.path.lexists(path) and answer != "taken":
+                problems.append(f"{measure} k={k}: a refused folder was made")
+            if str(root) in caplog.text or any(r.exc_info or r.exc_text for r in caplog.records):
+                problems.append(f"{measure} k={k}: a path or a traceback in the log")
+    assert problems == []
+    return seen
+
+
+def test_every_single_fault_in_the_check_on_a_folder_inside_another_data_folder_refuses_it(tmp_path, monkeypatch,
+                                                                                           caplog):
+    def build(root, measure):
+        owner = root / "Owner"
+        daily = generation_of(owner, "daily").parent
+        (root / "Daily").symlink_to(daily)
+        path = root / "Daily" / "New"
+        if measure == "launch":
+            path.mkdir()  # a record names a folder that is there
+        return root / "Scholia", path
+
+    seen = every_single_fault(tmp_path, monkeypatch, caplog, build, inside=True)
+    assert seen["screen"] <= {"data_folder_inside", "data_folder_unchecked"} and seen["launch"] <= {"inside", "unchecked"}
+
+
+def test_every_single_fault_in_the_check_on_a_usable_folder_reached_through_a_link_ends_well(tmp_path, monkeypatch,
+                                                                                             caplog):
+    nothing_above(tmp_path)
+
+    def build(root, measure):
+        (root / "Plain").mkdir()
+        Database(root / "Plain" / "Study").close()
+        (root / "Link").symlink_to(root / "Plain")
+        return root / "Scholia", root / "Link" / "Study"
+
+    seen = every_single_fault(tmp_path, monkeypatch, caplog, build, inside=False)
+    assert seen["screen"] <= {"taken", "data_folder_unchecked"} and seen["launch"] <= {"lock", "unchecked"}
+
+
+def test_no_descriptor_is_left_open_after_a_check_on_success_or_after_a_fault_at_each_step(tmp_path, monkeypatch):
+    owner = tmp_path / "Owner"
+    generation = generation_of(owner, "daily")
+    (tmp_path / "Plain").mkdir()
+    before = descriptors()
+    for folder in (generation, tmp_path / "Plain" / "New"):  # found inside, and not
+        for k in range(1, 1000):  # the last k meets no fault: the check's own success
+            with monkeypatch.context() as patch:
+                calls = counted(patch, fail=k)
+                data_folder._inside_data_folder(folder)
+            assert descriptors() == before, f"{folder.name}: left open after a fault at call {k}"
+            if len(calls) < k:
+                break
+
+
+def test_the_check_makes_three_calls_for_each_folder_above_however_many_links_its_path_has(tmp_path, monkeypatch):
+    real = written = tmp_path
+    for depth in range(60):  # 60 folders, 24 of them reached by a link beside them
+        real = real / f"r{depth}"
+        real.mkdir()
+        if depth % 5 < 2:
+            (real.parent / f"l{depth}").symlink_to(real)
+            written = written / f"l{depth}"
+        else:
+            written = written / f"r{depth}"
+    above = len(Path(os.path.realpath(real)).parts)  # the folders that hold Leaf, up to the top
+    for path in (written / "Leaf", real / "Leaf"):
+        with monkeypatch.context() as patch:
+            calls = counted(patch)
+            assert data_folder._inside_data_folder(path) is None
+        assert len([name for name in calls if name != "close"]) <= 3 * above + 1, (path, len(calls))
 
 
 # What must still be taken, and what the rule refuses that nothing would remove
@@ -508,7 +760,9 @@ def test_work_done_after_choosing_a_backup_outlives_the_data_folders_own_backup_
     before = contents(generation)
     returned, health = launch(default, lambda http: make(http, "Recovered"))
     worked_in = Path(health["data_folder"])
-    if code is not None:
+    if code is None:  # taken: then the next launch opens it, not the default kept silently
+        assert worked_in == generation
+    else:
         assert code == "data_folder_inside" and worked_in == default and contents(generation) == before
     data_folder.choose(default, str(default))  # back to the data folder itself
     with Database(default) as db:
@@ -533,7 +787,8 @@ def test_work_done_after_choosing_a_folder_in_a_project_outlives_that_projects_d
     code = chosen(default, project_folder / "Recovered")  # a new folder: the screen makes it when it takes it
     returned, health = launch(default, lambda http: make(http, "Recovered"))
     worked_in = Path(health["data_folder"])
-    assert code in (None, "data_folder_inside")  # refused, the data folder opens instead
+    # taken, the next launch opens it, not the default kept silently; refused, the data folder opens instead
+    assert (code, worked_in) in ((None, project_folder / "Recovered"), ("data_folder_inside", default))
     data_folder.choose(default, str(default))  # back to the data folder itself, where the project is deleted
     returned, health = launch(default, lambda http: http.delete(f"/api/projects/{made['project']}").raise_for_status())
     assert returned == 0 and not project_folder.exists()
