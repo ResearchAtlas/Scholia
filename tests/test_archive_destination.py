@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import shutil
+import time
 import unicodedata
 import zipfile
 from pathlib import Path
@@ -639,15 +640,16 @@ async def test_a_folder_changed_while_its_run_waits_is_checked_again_before_anyt
     assert listing(data / "backups" / STAGING) == [] and listing(tmp_path / "tree-moved" / "backups" / STAGING) == []
 
 
-# The check is a check at a moment; the run checks again under the lock and once more once the file has its name, which
-# is what "saved" rests on. Each scenario below changes the folder at one named moment of one call of the check, or of
-# the run, and says what a correct product gives: a run that says "saved" names a file a launch does not remove.
+# The check is a check at a moment, made at the request and again in the run once it holds the backups lock, before
+# anything is written. Each scenario below changes the folder at one named moment of one call of the check, or of the
+# run, and says what the product gives: refused where the check still sees the change; where it cannot, the limit,
+# pinned as it is (the run says saved, by the name where the writer put the file).
 
 
 def hooked(monkeypatch, call, point, change):
-    """change() run once, in call number `call` of the check (1 the request, 2 the run under the lock, 3 once the file
-    has its name), at `point`: "before the markers" (after the identity pass), "after the markers" (before the last
-    look), "inside the last look" (after its first look), "on return" (the check has answered). Returns its state."""
+    """change() run once, in call number `call` of the check (1 the request, 2 the run under the lock), at `point`:
+    "before the markers" (after the identity pass), "after the markers" (before the last look), "inside the last look"
+    (after its first look), "on return" (the check has answered). Returns its state."""
     state = {"call": 0, "folder": 0, "fired": False}
     real_destination, real_folder, real_holds = backups._destination, backups._folder, backups._holds_database
 
@@ -723,11 +725,10 @@ BOTH = pytest.mark.parametrize("archive", ["full_backup", "project_export"])
 
 @pytest.mark.asyncio
 @BOTH
-@pytest.mark.parametrize("point, code, audits", [("inside the last look", UNREADABLE, 0), ("on return", IN_OTHER, 1)])
-async def test_another_data_folders_staging_takes_the_path_late_in_the_runs_check(tmp_path, monkeypatch, archive,
-                                                                                    point, code, audits):
-    """No link: the tree moved aside and a closed data folder put at its name. Inside the last look the run's check
-    sees two folders at one path; on return only the check once the file has its name sees it."""
+async def test_another_data_folders_staging_at_the_same_path_inside_the_runs_last_look_is_refused(tmp_path, monkeypatch,
+                                                                                                    archive):
+    """No link: the tree moved aside and a closed data folder put at its name, between the last look's two calls of the
+    run's check, which compares both by identity."""
     data, outside, tree = tmp_path / "data", tmp_path / "outside", tmp_path / "tree"
     chosen = tree / "backups" / STAGING
     outside.mkdir()
@@ -739,33 +740,16 @@ async def test_another_data_folders_staging_takes_the_path_late_in_the_runs_chec
 
     async with started(data) as client:
         path = await prepared(client, archive, outside)
-        state = hooked(monkeypatch, 2, point, swapped)
+        state = hooked(monkeypatch, 2, "inside the last look", swapped)
         told = await archived(client, path, chosen)
-    assert state["fired"] and told == (("failed", code), audits)
+    assert state["fired"] and told == (("failed", UNREADABLE), 0)
     assert zips(chosen) == [] and zips(tmp_path / "tree-moved" / "backups" / STAGING) == []
-    await launched(tree)  # the other data folder opened: nothing it removes was said saved
 
 
 @pytest.mark.asyncio
 @BOTH
-async def test_a_folder_above_gains_its_database_file_right_after_its_lookup(tmp_path, monkeypatch, archive):
-    data, outside, tree = tmp_path / "data", tmp_path / "outside", tmp_path / "tree"
-    chosen = tree / "backups" / STAGING
-    outside.mkdir()
-    chosen.mkdir(parents=True)
-    async with started(data) as client:
-        path = await prepared(client, archive, outside)
-        state = hooked(monkeypatch, 2, "after the markers", lambda: Database(tree).close())
-        told = await archived(client, path, chosen)
-    assert state["fired"] and (tree / DB_NAME).is_file()
-    assert told == (("failed", IN_OTHER), 1) and zips(chosen) == []  # its file removed; the attempt's audit row stays
-
-
-@pytest.mark.asyncio
-@BOTH
-@pytest.mark.parametrize("point, code, audits", [("before the markers", UNREADABLE, 0), ("on return", IN_DATA, 1)])
-async def test_the_chosen_name_becomes_a_link_into_this_data_folders_staging(tmp_path, monkeypatch, archive, point,
-                                                                             code, audits):
+async def test_the_chosen_name_becoming_a_link_into_staging_during_the_runs_check_is_refused(tmp_path, monkeypatch,
+                                                                                               archive):
     data, outside, chosen = tmp_path / "data", tmp_path / "outside", tmp_path / "chosen"
     staging = data / "backups" / STAGING
     outside.mkdir()
@@ -777,31 +761,39 @@ async def test_the_chosen_name_becomes_a_link_into_this_data_folders_staging(tmp
 
     async with started(data) as client:
         path = await prepared(client, archive, outside)
-        state = hooked(monkeypatch, 2, point, into_staging)
+        state = hooked(monkeypatch, 2, "before the markers", into_staging)
         told = await archived(client, path, chosen)
-    assert state["fired"] and told == (("failed", code), audits)
+    assert state["fired"] and told == (("failed", UNREADABLE), 0)
     assert zips(staging) == [] and zips(tmp_path / "chosen-moved") == []
 
 
 @pytest.mark.asyncio
 @BOTH
-async def test_the_chosen_folder_is_moved_into_staging_and_a_link_left_at_its_name_after_the_runs_check(
-        tmp_path, monkeypatch, archive):
-    """The same folder (device and inode) throughout; only where it is changes."""
+async def test_a_run_refused_under_the_lock_leaves_no_file_no_audit_row_and_the_lock_free(tmp_path, monkeypatch,
+                                                                                            archive):
     data, outside, chosen = tmp_path / "data", tmp_path / "outside", tmp_path / "chosen"
     staging = data / "backups" / STAGING
     outside.mkdir()
     chosen.mkdir()
 
-    def moved():
-        chosen.rename(staging / "chosen")
-        chosen.symlink_to(staging / "chosen")
+    def into_staging():
+        chosen.rename(tmp_path / "chosen-moved")
+        chosen.symlink_to(staging)
 
     async with started(data) as client:
         path = await prepared(client, archive, outside)
-        state = hooked(monkeypatch, 2, "on return", moved)
-        told = await archived(client, path, chosen)
-    assert state["fired"] and told == (("failed", IN_DATA), 1) and zips(staging / "chosen") == []
+        hooked(monkeypatch, 2, "before the markers", into_staging)
+        audited = await archive_audit(client)
+        response = await client.post(path, json={"destination": str(chosen)})
+        run = await run_finished(client, response.json()["run_id"])
+        assert (run["status"], run["result"]["reason"]) == ("failed", UNREADABLE)
+        [(stored,)] = await asyncio.to_thread(client.state["db"].read, lambda conn: conn.execute(
+            "SELECT status FROM runs WHERE id = ?", (response.json()["run_id"],)).fetchall())
+        assert stored == "failed" and await archive_audit(client) == audited  # the record; no attempt recorded
+        assert zips(staging) == [] and zips(tmp_path / "chosen-moved") == []
+        assert not client.state["backups_lock"].locked()
+        again, _ = await archived(client, path, outside)  # the same session: the next archive is saved
+    assert again[0] == "saved" and Path(again[1]).is_file()
 
 
 @pytest.mark.asyncio
@@ -894,79 +886,45 @@ def after_reading(monkeypatch, archive, change):
     return done
 
 
-@pytest.mark.asyncio
-@BOTH
-@pytest.mark.parametrize("change, code", [("another data folder at the tree's name", IN_OTHER),
-                                          ("moved into staging, a link left", IN_DATA)])
-async def test_a_change_while_the_run_reads_what_it_writes_is_caught_once_the_file_has_its_name(tmp_path, monkeypatch,
-                                                                                                  archive, change,
-                                                                                                  code):
-    """The whole copy of the database (or the read of an export's records) lies between the run's check and its first
-    look at the folder: two renames in Finder there are seen by the check after the write, and nothing is said saved."""
-    data, outside, tree = tmp_path / "data", tmp_path / "outside", tmp_path / "tree"
-    by_link = change == "moved into staging, a link left"
-    chosen = tmp_path / "chosen" if by_link else tree / "backups" / STAGING
-    staging = data / "backups" / STAGING
-    outside.mkdir()
-    chosen.mkdir(parents=True)
-
-    def changed():
-        if by_link:
-            chosen.rename(staging / "chosen")
-            chosen.symlink_to(staging / "chosen")
-        else:
-            os.rename(tree, tmp_path / "tree-moved")
-            a_closed_data_folder_at(tree, chosen)
-
-    async with started(data) as client:
-        path = await prepared(client, archive, outside)
-        done = after_reading(monkeypatch, archive, changed)
-        told = await archived(client, path, chosen)
-    assert done and told == (("failed", code), 1)
-    assert zips(staging / "chosen" if by_link else chosen) == []
-    await launched(data if by_link else tree)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change, code", [("another data folder at the tree's name", "write_failed"),
-                                          ("moved into staging, a link left", IN_DATA)])
-async def test_a_change_just_before_the_file_is_named(tmp_path, monkeypatch, change, code):
-    """The tree renamed under the hidden temporary file: the naming fails and the temporary file stays in the tree moved
-    aside (the stated limit). Moved into staging behind a link: named, then refused by the check after the write."""
-    data, outside, tree = tmp_path / "data", tmp_path / "outside", tmp_path / "tree"
-    by_link = change == "moved into staging, a link left"
-    chosen = tmp_path / "chosen" if by_link else tree / "backups" / STAGING
-    staging = data / "backups" / STAGING
-    outside.mkdir()
-    chosen.mkdir(parents=True)
+def before_naming(monkeypatch, change):
+    """change() run once, just before the written file is given its name. Returns whether it ran."""
     publish, done = backups._publish, []
 
     def named(tmp, final):
         if not done:
-            done.append(True)
-            if by_link:
-                chosen.rename(staging / "chosen")
-                chosen.symlink_to(staging / "chosen")
-            else:
-                os.rename(tree, tmp_path / "tree-moved")
-                a_closed_data_folder_at(tree, chosen)
+            done.append(change())
         return publish(tmp, final)
+
+    monkeypatch.setattr(backups, "_publish", named)
+    return done
+
+
+@pytest.mark.asyncio
+async def test_a_tree_renamed_just_before_the_file_is_named_fails_the_naming_and_leaves_its_temporary_file(
+        tmp_path, monkeypatch):
+    """The tree renamed under the hidden temporary file, a closed data folder put at its name: the naming fails and the
+    temporary file stays in the tree moved aside (an existing limit)."""
+    data, outside, tree = tmp_path / "data", tmp_path / "outside", tmp_path / "tree"
+    chosen = tree / "backups" / STAGING
+    outside.mkdir()
+    chosen.mkdir(parents=True)
+
+    def swapped():
+        os.rename(tree, tmp_path / "tree-moved")
+        a_closed_data_folder_at(tree, chosen)
 
     async with started(data) as client:
         path = await prepared(client, "full_backup", outside)
-        monkeypatch.setattr(backups, "_publish", named)
+        done = before_naming(monkeypatch, swapped)
         told = await archived(client, path, chosen)
-    assert done and told == (("failed", code), 1)
-    if by_link:
-        assert zips(staging / "chosen") == []
-    else:
-        [left] = zips(tmp_path / "tree-moved" / "backups" / STAGING)
-        assert left.startswith(".scholia-") and left.endswith(".zip.tmp") and zips(chosen) == []
+    assert done and told == (("failed", "write_failed"), 1)
+    [left] = zips(tmp_path / "tree-moved" / "backups" / STAGING)
+    assert left.startswith(".scholia-") and left.endswith(".zip.tmp") and zips(chosen) == []
 
 
 @pytest.mark.asyncio
 async def test_a_database_file_above_only_while_the_file_is_written_does_not_fail_the_run(tmp_path, monkeypatch):
-    """The check after the write looks at how things are at the end, and adds no refusal for what is gone by then."""
+    """A mark that is there only while the file is written is never looked at: the run's check was before it."""
     data, outside, tree = tmp_path / "data", tmp_path / "outside", tmp_path / "tree"
     chosen = tree / "exports"
     outside.mkdir()
@@ -987,120 +945,204 @@ async def test_a_database_file_above_only_while_the_file_is_written_does_not_fai
     assert told[0] == "saved" and Path(told[1]).is_file() and audits == 1
 
 
-@pytest.mark.asyncio
-async def test_new_failure_state_a_read_error_in_the_check_after_the_write_fails_the_run_and_removes_the_file(
-        tmp_path, monkeypatch):
-    """A complete file is written, then a lookup in the check after it is refused by the system: the run fails and its
-    file is removed (removing it there, rather than leaving it, is pending a decision)."""
-    data, outside, chosen = tmp_path / "data", tmp_path / "outside", tmp_path / "chosen"
-    outside.mkdir()
-    chosen.mkdir()
-
-    def refused():
-        raise OSError(errno.EIO, os.strerror(errno.EIO))
-
-    async with started(data) as client:
-        path = await prepared(client, "full_backup", outside)
-        state = hooked(monkeypatch, 3, "before the markers", refused)
-        told = await archived(client, path, chosen)
-    assert state["fired"] and told == (("failed", UNREADABLE), 1) and zips(chosen) == []
+LIMIT_CHANGES = {  # change: (the chosen folder, in tmp_path; the data folder whose launch empties where the file is)
+    "another data folder at the tree's name": ("tree/backups/" + STAGING, "tree"),
+    "a database file put above": ("tree/backups/" + STAGING, "tree"),
+    "a link into this data folder's staging": ("chosen", "data"),
+    "moved into staging, a link left": ("chosen", "data"),
+}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("point, code", [("before the markers", IN_OTHER), ("inside the last look", UNREADABLE)])
-async def test_new_failure_state_a_tree_swapped_in_the_check_after_the_write_leaves_the_file_in_the_tree_moved_aside(
-        tmp_path, monkeypatch, point, code):
-    """The run fails; the complete file stays in the tree that was moved aside, since its removal is by the path, which
-    no longer leads to it."""
-    data, outside, tree = tmp_path / "data", tmp_path / "outside", tmp_path / "tree"
-    chosen = tree / "backups" / STAGING
-    outside.mkdir()
-    chosen.mkdir(parents=True)
-
-    def swapped():
-        os.rename(tree, tmp_path / "tree-moved")
-        a_closed_data_folder_at(tree, chosen)
-
-    async with started(data) as client:
-        path = await prepared(client, "full_backup", outside)
-        state = hooked(monkeypatch, 3, point, swapped)
-        told = await archived(client, path, chosen)
-    assert state["fired"] and told == (("failed", code), 1) and zips(chosen) == []
-    [left] = zips(tmp_path / "tree-moved" / "backups" / STAGING)
-    assert left.startswith("scholia-backup-") and left.endswith(".zip")
-
-
-@pytest.mark.asyncio
-async def test_limit_a_database_file_put_above_right_after_the_last_check_of_all_is_not_seen(tmp_path, monkeypatch):
-    """Pinned as the limit no check closes: a change after the last check of all is an act after "saved"."""
-    data, outside, tree = tmp_path / "data", tmp_path / "outside", tmp_path / "tree"
-    chosen = tree / "backups" / STAGING
+@BOTH
+@pytest.mark.parametrize("change, moment", [
+    ("a database file put above", "between two looks of the run's check"),
+    ("another data folder at the tree's name", "as the run's check returns"),
+    ("a database file put above", "as the run's check returns"),
+    ("a link into this data folder's staging", "as the run's check returns"),
+    ("moved into staging, a link left", "as the run's check returns"),
+    ("another data folder at the tree's name", "while the run reads what it writes"),
+    ("moved into staging, a link left", "while the run reads what it writes"),
+    ("moved into staging, a link left", "just before the file is named"),
+])
+async def test_limit_a_change_the_runs_check_does_not_see_is_not_seen_and_the_file_is_said_saved(
+        tmp_path, monkeypatch, archive, change, moment):
+    """Pinned as the limit it is: the check is a check at a moment. A folder changed after the run's check (or between
+    two of its looks) so that the path leads into a folder a launch empties: the run says saved, by the name where the
+    writer put the file, and that launch removes it."""
+    data, outside = tmp_path / "data", tmp_path / "outside"
+    relative, emptied = LIMIT_CHANGES[change]
+    chosen, tree, staging = tmp_path / relative, tmp_path / "tree", data / "backups" / STAGING
     outside.mkdir()
     chosen.mkdir(parents=True)
+    written_at = chosen.resolve()  # the path the run's check returns, where the writer puts the file
+
+    def changed():
+        if change == "another data folder at the tree's name":
+            os.rename(tree, tmp_path / "tree-moved")
+            a_closed_data_folder_at(tree, chosen)
+        elif change == "a database file put above":
+            Database(tree).close()
+        elif change == "a link into this data folder's staging":
+            chosen.rename(tmp_path / "chosen-moved")
+            chosen.symlink_to(staging)
+        else:
+            chosen.rename(staging / "chosen")
+            chosen.symlink_to(staging / "chosen")
+
     async with started(data) as client:
-        path = await prepared(client, "full_backup", outside)
-        state = hooked(monkeypatch, 3, "on return", lambda: Database(tree).close())
+        path = await prepared(client, archive, outside)
+        if moment == "while the run reads what it writes":
+            done = after_reading(monkeypatch, archive, changed)
+        elif moment == "just before the file is named":
+            done = before_naming(monkeypatch, changed)
+        else:
+            state = hooked(monkeypatch, 2, "after the markers" if "between" in moment else "on return", changed)
+            done = state["fired"]
         told, audits = await archived(client, path, chosen)
-    assert state["fired"] and told[0] == "saved" and Path(told[1]).is_file()
-    await launched(tree)
+        done = done if isinstance(done, list) else state["fired"]
+    assert done
+    assert told[0] == "saved" and Path(told[1]).parent == written_at and Path(told[1]).is_file() and audits == 1
+    await launched(tmp_path / emptied)
     assert not Path(told[1]).exists()
 
 
+def once_named(monkeypatch, change):
+    """change(result) run once, in the writer's thread, right after the writer returns: the file has its name and its
+    size was read, and the run still reads running. Returns its state."""
+    state = {"fired": False}
+    for name in ("_full_backup", "_export"):
+        def wrapped(*args, _real=getattr(backups, name), **kwargs):
+            result = _real(*args, **kwargs)
+            if not state["fired"]:
+                state["fired"] = True
+                change(result)
+            return result
+
+        monkeypatch.setattr(backups, name, wrapped)
+    return state
+
+
 @pytest.mark.asyncio
 @BOTH
-async def test_a_run_is_said_saved_only_after_the_check_once_its_file_has_its_name(tmp_path, monkeypatch, archive):
-    """Three checks for one run (the request, the run under the lock, the file's folder once named), and the run's
-    record still running at the third."""
-    data, outside, chosen = tmp_path / "data", tmp_path / "outside", tmp_path / "chosen"
+async def test_a_file_the_run_did_not_write_is_never_deleted_when_its_folder_is_swapped_once_named(tmp_path,
+                                                                                                    monkeypatch,
+                                                                                                    archive):
+    """Once the file is named, its folder is moved aside, and a folder the check would refuse (it holds a file named
+    scholia.sqlite3), holding another file of the same name, takes the path. Nothing removes that other file; the run
+    says saved at a name that is now the other file (the limit) and its own file is in the folder moved aside."""
+    data, outside, chosen, moved = tmp_path / "data", tmp_path / "outside", tmp_path / "chosen", tmp_path / "moved"
     outside.mkdir()
     chosen.mkdir()
+    theirs = []
+
+    def swapped(result):
+        name = Path(result["file"]).name
+        chosen.rename(moved)
+        chosen.mkdir()
+        (chosen / DB_NAME).write_bytes(b"")
+        (chosen / name).write_bytes(b"theirs")
+        theirs.append(chosen / name)
+
     async with started(data) as client:
         path = await prepared(client, archive, outside)
-        checked, real, db = [], backups._destination, client.state["db"]
-
-        def destination(text, data_dir):
-            running = db.read(lambda conn: conn.execute(
-                "SELECT count(*) FROM runs WHERE status = 'running' AND workflow IN ('full_backup', 'project_export')"
-            ).fetchone()[0])
-            checked.append((text, running))
-            return real(text, data_dir)
-
-        monkeypatch.setattr(backups, "_destination", destination)
+        state = once_named(monkeypatch, swapped)
         told, audits = await archived(client, path, chosen)
-    assert told[0] == "saved" and Path(told[1]).is_file() and audits == 1
-    assert [text for text, _ in checked] == [str(chosen), str(chosen.resolve()), str(Path(told[1]).parent)]
-    assert checked[2][1] == 1  # not yet recorded saved when its folder was checked the third time
+    assert state["fired"] and theirs[0].read_bytes() == b"theirs"
+    assert told[0] == "saved" and Path(told[1]) == theirs[0] and audits == 1
+    assert zips(moved) == [theirs[0].name]
 
 
 @pytest.mark.asyncio
 @BOTH
-async def test_a_run_refused_once_its_file_is_named_leaves_no_file_one_audit_row_and_the_lock_free(tmp_path,
-                                                                                                   monkeypatch,
-                                                                                                   archive):
+@pytest.mark.parametrize("left", ["an empty folder", "a folder with another file of that name"])
+async def test_limit_the_folder_goes_into_staging_once_the_file_is_named_and_another_takes_its_path(
+        tmp_path, monkeypatch, archive, left):
+    """Pinned as the limit it is: the run says saved at a name where its file is not (or where another file is), and
+    the next launch removes its file from staging."""
     data, outside, chosen = tmp_path / "data", tmp_path / "outside", tmp_path / "chosen"
     staging = data / "backups" / STAGING
     outside.mkdir()
     chosen.mkdir()
 
-    def into_staging():
-        chosen.rename(tmp_path / "chosen-moved")
-        chosen.symlink_to(staging)
+    def moved(result):
+        chosen.rename(staging / "chosen")
+        chosen.mkdir()
+        if left != "an empty folder":
+            (chosen / Path(result["file"]).name).write_bytes(b"theirs")
 
     async with started(data) as client:
         path = await prepared(client, archive, outside)
-        hooked(monkeypatch, 2, "on return", into_staging)
-        response = await client.post(path, json={"destination": str(chosen)})
-        run = await run_finished(client, response.json()["run_id"])
-        assert (run["status"], run["result"]["reason"]) == ("failed", IN_DATA)
-        [(stored,)] = await asyncio.to_thread(client.state["db"].read, lambda conn: conn.execute(
-            "SELECT status FROM runs WHERE id = ?", (response.json()["run_id"],)).fetchall())
-        assert stored == "failed"  # the run's own record, not only the list's reading of it
-        audited = [json.loads(data)["file"] for (data,) in await archive_audit(client)]
-        assert len(audited) == 2 and Path(audited[-1]).parent == tmp_path.resolve() / "chosen"  # the attempt's row
-        assert zips(staging) == [] and zips(tmp_path / "chosen-moved") == []
-        assert not client.state["backups_lock"].locked()
-        again, _ = await archived(client, path, outside)  # the same session: the next archive is saved
-    assert again[0] == "saved" and Path(again[1]).is_file()
+        state = once_named(monkeypatch, moved)
+        told, audits = await archived(client, path, chosen)
+    assert state["fired"] and told[0] == "saved" and audits == 1
+    name = Path(told[1]).name
+    assert zips(staging / "chosen") == [name]
+    assert (Path(told[1]).read_bytes() == b"theirs") if left != "an empty folder" else not Path(told[1]).exists()
+    await launched(data)
+    assert zips(staging / "chosen") is None
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_a_stop_once_the_file_is_named_leaves_the_run_succeeded_with_its_file(tmp_path, monkeypatch, archive):
+    """Once the file is named, a file named scholia.sqlite3 is put above its folder and the researcher presses Stop: as
+    for any Stop once the archive is published, the run says what the folder holds."""
+    data, outside, tree = tmp_path / "data", tmp_path / "outside", tmp_path / "tree"
+    chosen = tree / "exports"
+    outside.mkdir()
+    chosen.mkdir(parents=True)
+    loop, actives = asyncio.get_running_loop(), []
+
+    async with started(data) as client:
+        path = await prepared(client, archive, outside)
+        harness = client.state["harness"]
+        work = harness.work
+
+        async def working(active, fn):
+            actives.append(active)
+            return await work(active, fn)
+
+        def marked_and_stopped(result):
+            (tree / DB_NAME).write_bytes(b"")
+            loop.call_soon_threadsafe(harness._request_cancel, actives[-1], "researcher")
+            deadline = time.monotonic() + 10
+            while not actives[-1].cancel_requested.is_set() and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+        monkeypatch.setattr(harness, "work", working)
+        state = once_named(monkeypatch, marked_and_stopped)
+        told, audits = await archived(client, path, chosen)
+    assert state["fired"] and actives[-1].cancel_requested.is_set()
+    assert told[0] == "saved" and Path(told[1]).is_file() and audits == 1
+
+
+def test_a_firmlink_followed_by_dotdot_is_refused_whatever_is_above_it():
+    """Which refusal it gets depends on what is above it: the data folder's identity or a mark answers first."""
+    if not (os.path.isdir(FIRMLINK_DOTDOT) and os.path.samefile(FIRMLINK_DOTDOT, "/")):
+        missing(WHY_NONE["dotdot"])
+    assert answer(FIRMLINK_DOTDOT, Path("/System/Volumes/Data")) == IN_DATA
+    assert answer(FIRMLINK_DOTDOT, Path("/System/Volumes/Data/Users/Shared")) == UNREADABLE
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_an_archive_is_checked_twice_at_the_request_and_under_the_lock(tmp_path, monkeypatch, archive):
+    data, outside, chosen = tmp_path / "data", tmp_path / "outside", tmp_path / "chosen"
+    outside.mkdir()
+    chosen.mkdir()
+    async with started(data) as client:
+        path = await prepared(client, archive, outside)
+        checked, real = [], backups._destination
+
+        def destination(text, data_dir):
+            checked.append(str(text))
+            return real(text, data_dir)
+
+        monkeypatch.setattr(backups, "_destination", destination)
+        told, audits = await archived(client, path, chosen)
+    assert told[0] == "saved" and Path(told[1]).is_file() and audits == 1
+    assert checked == [str(chosen), str(chosen.resolve())]
 
 
 def test_a_different_folder_at_the_same_path_between_the_last_looks_two_calls_is_refused(tmp_path, monkeypatch):

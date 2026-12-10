@@ -584,7 +584,7 @@ def register(harness, state):
                 else:
                     write = lambda: _full_backup(db, destination, passphrase, state["archives"], stop,  # noqa: E731
                                                  progress, state.get("content"), active.run_id)
-                result = await harness.work(active, lambda: _checked_once_named(write(), state["data_dir"]))
+                result = await harness.work(active, write)
         except BackupError as error:
             raise RunOutcome("failed", error.code) from None
         except DatabaseClosedError:  # the app is closing, or a restore replaced the database
@@ -1804,9 +1804,9 @@ def _destination(text, data_dir):
     file too). Last, the text given and the path it returns must both still be the folder first seen, by device and
     inode: a text whose resolution names another folder than the system reaches by it (a firmlink followed by ..) is
     refused, and so is one seen to change meanwhile. What the check cannot read refuses it, never admits it. It is a
-    check at a moment: what changes while it looks, or after, it does not see. So it runs three times: at the request;
-    in the run once it holds backups_lock, before anything is written; and once the file has its name
-    (_checked_once_named), which is what "saved" rests on."""
+    check at a moment: what changes while it looks, or after, it does not see. It runs at the request, and in the run
+    once it holds backups_lock, before anything is written; a folder that changes after that is not seen, and a file
+    can then be reported saved in a folder the app empties."""
     path = Path(text)
     if not path.is_absolute():
         raise BackupError(400, "invalid_destination", "Choose a folder by its full path")
@@ -1825,21 +1825,6 @@ def _destination(text, data_dir):
         log.warning("a destination could not be checked (%s, errno %s)", type(error).__name__, error.errno)
         raise BackupError(400, "destination_not_writable", "Scholia cannot write to that folder") from None
     return resolved
-
-
-def _checked_once_named(result, data_dir):
-    """A finished archive's result, its folder checked once more now that the file has its name: a file that is at the
-    end in a folder the check refuses is not reported saved, whatever changed since the run's check. Refused: the file
-    is removed by its path, as on any failure once it is named, and the run fails with the check's code; the audit row
-    written before the file stays, the record of an attempt."""
-    file = Path(result["file"])
-    try:
-        _destination(str(file.parent), data_dir)
-    except BackupError:
-        with contextlib.suppress(OSError):  # a removal that fails leaves the file; the run still fails
-            file.unlink(missing_ok=True)
-        raise
-    return result
 
 
 def _folder(path):
