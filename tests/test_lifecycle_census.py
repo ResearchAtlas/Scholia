@@ -240,8 +240,9 @@ def test_every_backend_module_and_every_run_written_is_read():
     assert unread_writers(sources) == {}
 
 
-SETS = re.compile(r"\bupdate\s+runs\s+set\b(.*?)(?:\bwhere\b|$)", re.I | re.S)  # what an `UPDATE runs` sets
-STATUS = re.compile(r"\bstatus\s*=\s*('[^']*'|\?)", re.I)
+# What an `UPDATE runs` sets, its table schema-qualified or quoted too, and the status it sets, its column quoted too
+SETS = re.compile(r"\bupdate\s+(?:\w+\.)?[\"`\[]?runs\b[\"`\]]?\s+set\b(.*?)(?:\bwhere\b|$)", re.I | re.S)
+STATUS = re.compile(r"[\"`\[]?\bstatus\b[\"`\]]?\s*=\s*('[^']*'|\?)", re.I)
 # Every write of a run's status but its insert, by "module:function": a final status, a literal or a parameter (recovery's
 # cancelled or interrupted, the terminal writers' status). Harness.cancel's read of whether a Stop is to be written, and
 # its write, rest on no writer setting a run running again (_STOPPABLE): one that writes 'running', or a new writer,
@@ -272,6 +273,14 @@ def status_writes(sources):
 
 def test_no_writer_sets_a_run_running_again():
     assert status_writes(_sources()) == STATUS_WRITES
+
+
+def test_planted_writers_that_set_a_run_running_are_found_however_the_table_or_column_is_written():
+    planted = {"planted.py": "def reopen(conn):\n"
+                             "    conn.execute(\"UPDATE runs SET status = 'running' WHERE id = ?\")\n"
+                             "    conn.execute('UPDATE runs SET \"status\" = \\'running\\' WHERE id = ?')\n"
+                             "    conn.execute(\"UPDATE main.runs SET status = 'running' WHERE id = ?\")\n"}
+    assert status_writes(planted) == {"planted.py:reopen": ["'running'"] * 3}
 
 
 def test_every_entry_has_its_fields_and_each_difference_a_reason_and_a_code_reference():
