@@ -13,8 +13,9 @@ The contract checks behaviour at structures M2 built, rather than building them 
 - backend/runs.py `Harness.record_background`, `Harness.start_local`, `Harness.record_in` and the answer's commit
   (`Harness._commit_answer`, its title and memory runs, M3 G1f): a run is held before its record commits (but one
   `record_in` records while the app is closing, which is recorded unheld: a resume's kick starts it if it reads it,
-  and if that transaction commits after the kick has read, a later kick or the next launch does); `Harness._ended`
-  marks it finished in the commit of its final record, but a background run whose stop write in `Harness._background`
+  and if that transaction commits after the kick has read, a later kick does, or the next launch, which ends an index
+  run so left interrupted and records a fresh one, backend/search.py `open_index`); `Harness._ended` marks it
+  finished in the commit of its final record, but a background run whose stop write in `Harness._background`
   records it cancelled is marked once that write has returned, while it is still held (one whose stop write left it
   running for a shutdown, and whose Cancel then came, is recorded through `_ended`, marked in that commit).
 - The four terminal writes, each writing the final status and the settled cost, with any effect, in one transaction:
