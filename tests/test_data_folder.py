@@ -7,6 +7,7 @@ file system type); no real sync folder or share is used.
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 import httpx
@@ -504,21 +505,35 @@ def test_a_chosen_folder_that_became_a_link_is_unsafe_whatever_it_leads_to(tmp_p
     assert seen[0]["data_folder_problem"] == "unsafe"  # the link is the problem, not what it leads to
 
 
-def test_the_log_is_read_in_place_through_read_only_descriptors_only(tmp_path, monkeypatch):
-    # Reading the log never exposes the database to another account, even under a permissive umask: nothing is
-    # copied or made (tests/test_identity_check.py runs the check where any file write kills it), and only the
-    # database and its log are open while it reads, each read-only
+_OPENS = None  # while a test records them (opens_recorded): the opens this process makes from Python, (path, flags)
+
+
+def _audit_opens(event, args):
+    if event == "open" and _OPENS is not None:
+        _OPENS.append((args[0], args[2]))
+
+
+sys.addaudithook(_audit_opens)  # once for the test process; it records nothing until a test asks
+
+
+def opens_recorded(monkeypatch):
+    """The opens this process makes from Python (os.open, open) from now to the test's end, recorded: (path, flags)."""
+    opens = []
+    monkeypatch.setattr(sys.modules[__name__], "_OPENS", opens)
+    return opens
+
+
+def read_only_descriptors_while_reading(monkeypatch, folder):
+    """The descriptors this process has open on files in folder while the identity check reads (its log is opened by
+    that read), recorded: (name, access mode). Shows an open made in C, which the audit hook does not."""
     import fcntl
     from backend.db import database
-    folder = tmp_path / "Other"
-    a_newer_scholia_database_in_its_log(folder)
-    before = sorted((p.name, p.read_bytes(), mode(p), p.stat().st_mtime_ns) for p in folder.iterdir())
     real, opened = database._usable_state, []
 
     def reading(conn, latest):
         try:
             return real(conn, latest)
-        finally:  # the log is opened by the read
+        finally:
             for fd in os.listdir("/dev/fd"):
                 try:
                     named = fcntl.fcntl(int(fd), fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0].decode()
@@ -529,24 +544,43 @@ def test_the_log_is_read_in_place_through_read_only_descriptors_only(tmp_path, m
                     opened.append((Path(named).name, access))
 
     monkeypatch.setattr(database, "_usable_state", reading)
+    return opened
+
+
+def test_the_log_is_read_in_place_through_read_only_descriptors_only(tmp_path, monkeypatch):
+    # Reading the log never exposes the database to another account, even under a permissive umask: nothing is
+    # copied or made (tests/test_identity_check.py runs the check where any file write kills it), every open the check
+    # makes is the database's or its log's, read-only, and only those two are open while it reads
+    import tempfile
+    (tmp_path / "temporary").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temporary"))  # never the system's, even for a copy
+    folder = tmp_path / "Other"
+    a_newer_scholia_database_in_its_log(folder)
+    before = sorted((p.name, p.read_bytes(), mode(p), p.stat().st_mtime_ns) for p in folder.iterdir())
+    opens, opened = opens_recorded(monkeypatch), read_only_descriptors_while_reading(monkeypatch, folder)
     umask = os.umask(0o022)  # permissive, so nothing the read made could be owner-only by chance
     try:
         assert data_folder.database_problem(folder)[0] == "newer"
     finally:
         os.umask(umask)
     assert sorted(opened) == [("scholia.sqlite3", os.O_RDONLY), ("scholia.sqlite3-wal", os.O_RDONLY)]  # no -shm
+    assert {Path(path).name for path, flags in opens} == {"scholia.sqlite3", "scholia.sqlite3-wal"}
+    assert all(flags & (os.O_ACCMODE | os.O_CREAT) == os.O_RDONLY for path, flags in opens)
     assert sorted((p.name, p.read_bytes(), mode(p), p.stat().st_mtime_ns) for p in folder.iterdir()) == before
 
 
 @pytest.mark.skipif(os.getuid() == 0, reason="root reads any file")
-def test_a_database_whose_check_fails_is_logged_and_not_opened(tmp_path, caplog):
+def test_a_database_whose_check_fails_is_logged_and_not_opened(tmp_path, monkeypatch, caplog):
+    import tempfile
+    (tmp_path / "temporary").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temporary"))  # never the system's, even for a copy
     folder = tmp_path / "Other"
     a_newer_scholia_database_in_its_log(folder)
     (folder / "scholia.sqlite3-wal").chmod(0)  # the log cannot be opened: neither a crash nor damage
     caplog.set_level("WARNING", logger=data_folder.log.name)
     assert data_folder.database_problem(folder)[0] == "unchecked"  # fails closed
     assert [r.getMessage() for r in caplog.records] == [
-        "the database in a chosen data folder could not be checked (OSError, errno 5)"]
+        "the database in a chosen data folder could not be checked (PermissionError, errno 13)"]  # as the copy's
     assert str(tmp_path) not in caplog.text  # no path
 
 

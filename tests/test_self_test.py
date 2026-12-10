@@ -62,6 +62,50 @@ def test_the_identity_check_fails_when_the_check_reads_a_copy_and_not_through_it
         st.check_identity_in_place()
 
 
+def test_the_identity_check_fails_when_the_check_changes_only_a_modification_time(tmp_path, monkeypatch):
+    import os
+    import tempfile
+
+    from backend import data_folder
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    real = data_folder.check_identity
+
+    def touching(path, *args):
+        try:
+            return real(path, *args)
+        finally:
+            os.utime(path, ns=(0, 0))  # no byte, name or mode changed
+
+    monkeypatch.setattr(data_folder, "check_identity", touching)
+    with pytest.raises(RuntimeError, match="changed the folder it read"):
+        st.check_identity_in_place()
+
+
+def test_the_identity_check_leaves_no_descriptor_when_a_file_cannot_be_measured_after_it_is_opened(tmp_path,
+                                                                                                   monkeypatch):
+    import errno
+    import fcntl
+    import os
+    import tempfile
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    real, measured = os.fstat, set()
+
+    def measuring(fd):  # a database's or a log's descriptor the check opened (non-blocking) fails its second measure
+        named = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0]
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK and named.endswith((b".sqlite3", b"-wal")):
+            if fd in measured:
+                raise OSError(errno.ENOMEM, "Cannot allocate memory")
+            measured.add(fd)
+        return real(fd)
+
+    descriptors = sorted(os.listdir("/dev/fd"))
+    monkeypatch.setattr(os, "fstat", measuring)
+    with pytest.raises(RuntimeError):
+        st.check_identity_in_place()
+    monkeypatch.undo()
+    assert sorted(os.listdir("/dev/fd")) == descriptors
+
+
 def test_the_backend_check_runs_a_turn_from_source():
     assert st.check_backend() == {"turn": "succeeded"}
 

@@ -5,12 +5,14 @@ own read-only files, and copies nothing.
 - A launch killed inside the check leaves no copy of the database anywhere, and the next launch opens the folder.
 - The check, run where the first attempted file write kills the process, still answers: it copies nothing by any means.
 - For each state a crash or another program can leave beside the database, the check answers as it did when it read a
-  copy, within a time limit, and changes nothing: no name, byte, mode, link count or time, and nothing made elsewhere.
-- A failure inside the read-only files is answered as "could not be checked" or "damaged", never as another error, and
-  a read a running instance wrote under is made again on a fresh connection.
+  copy, within a time limit, and changes nothing it is compared on: no name, kind, byte, mode, link count, or change or
+  modification time, and nothing made elsewhere. Access times are not compared: a read may update them.
+- A failure inside the read-only files is answered as "could not be checked" or "damaged", never as another error;
+  where the check that read a copy refused or could not check, this one does not accept; and a read a running
+  instance wrote under is made again on a fresh connection.
 
-Every child's temporary folder (TMPDIR), and this process's where the check runs here, is one the test owns, so the
-system's own temporary folder is never used.
+Every child's temporary folder (TMPDIR), and this process's in every test here, is one the test owns, so the system's
+own temporary folder is never used, even by a check that copied; no child writes bytecode.
 """
 
 import errno
@@ -36,6 +38,15 @@ from test_data_folder import _window, a_newer_scholia_database_in_its_log, apfs
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = "Night shift interviews, ward 7"  # a project's name: what a copy of the database would hold
+CHILDREN = {"PYTHONDONTWRITEBYTECODE": "1"}  # with TMPDIR, so that no child writes outside its test's folder
+
+
+@pytest.fixture(autouse=True)
+def _own_temporary_folder(tmp_path, monkeypatch):
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    return temporary
 
 CHILD = r"""
 import asyncio, os, signal, sys, time
@@ -91,7 +102,8 @@ sys.exit(3)  # 3: not killed, the kill point was never reached
 def run_child(default, data, temporary, scenario):
     with allow_subprocess(sys.executable):  # the child opens no connection: it calls no model
         child = subprocess.run([sys.executable, "-c", CHILD, str(default), str(data), scenario, MARKER], cwd=ROOT,
-                               env={**os.environ, "TMPDIR": str(temporary)}, capture_output=True, timeout=60)
+                               env={**os.environ, **CHILDREN, "TMPDIR": str(temporary)}, capture_output=True,
+                               timeout=60)
     assert child.returncode == -signal.SIGKILL, child.stderr.decode()[-3000:]  # killed at the point under test
 
 
@@ -113,7 +125,6 @@ def test_a_launch_killed_while_it_checks_a_chosen_folders_database_leaves_no_cop
     # One kill point: nothing is copied, so there is no copying to kill (no copy by any means: the sandbox test below)
     monkeypatch.setattr(data_folder, "file_system_type", apfs)
     default, data, temporary = tmp_path / "default", tmp_path / "Research", tmp_path / "temporary"
-    temporary.mkdir()
     data_folder.choose(default, str(data))  # chosen while empty
     run_child(default, data, temporary, "crash")
     assert (data / f"{DB_NAME}-wal").stat().st_size > 0  # the crash left its log beside the database
@@ -123,8 +134,7 @@ def test_a_launch_killed_while_it_checks_a_chosen_folders_database_leaves_no_cop
     assert tree(data) == before  # the check is made before the folder's lock: nothing there is written or removed
     left_by_the_kill = copies(tmp_path, data)
 
-    monkeypatch.setattr(tempfile, "tempdir", str(temporary))  # this process's own temporary folder: the children's
-    seen = []
+    seen = []  # this process's temporary folder is the children's
     launched = desktop.run(default, _window(seen, lambda http: seen.append(http.get("/api/projects").json())),
                            keyring_backend=FakeKeyring(), listening=register_server)
     assert launched == 0 and seen[0]["ok"] is True and "data_folder_problem" not in seen[0]  # opened, not refused
@@ -302,12 +312,12 @@ def in_time(call, seconds=10):
 
 def snapshot(root):
     """Everything under root, by path under it: its kind, mode, link count and change and modification times, and a
-    file's bytes or a link's target."""
+    file's bytes or a link's target. Not its access time, which a read may update."""
     found = {}
     for path in sorted(root.rglob("*")):
         info = path.lstat()
-        content = path.read_bytes() if stat.S_ISREG(info.st_mode) else \
-            os.readlink(path) if stat.S_ISLNK(info.st_mode) else None
+        content = (path.read_bytes() if os.access(path, os.R_OK) else "unreadable") if stat.S_ISREG(info.st_mode) \
+            else os.readlink(path) if stat.S_ISLNK(info.st_mode) else None
         found[path.relative_to(root).as_posix()] = (stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode),
                                                     info.st_nlink, info.st_ctime_ns, info.st_mtime_ns, content)
     return found
@@ -332,11 +342,8 @@ STATES = [  # what is left beside the database, and the answer the check gave wh
 
 
 @pytest.mark.parametrize("left, expected", STATES)
-def test_the_check_answers_what_is_left_beside_the_database_and_changes_nothing_anywhere(tmp_path, monkeypatch,
-                                                                                         left, expected):
-    temporary = tmp_path / "temporary"
-    temporary.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+def test_the_check_answers_what_is_left_beside_the_database_and_changes_nothing_but_access_times(tmp_path, left,
+                                                                                                   expected):
     folder = tmp_path / "Research"
     left(folder)
     before, descriptors = snapshot(tmp_path), _descriptors()
@@ -360,6 +367,7 @@ def test_the_check_s_own_files_open_only_a_regular_file_read_only_and_change_not
     (folder / "inside").mkdir()
     os.symlink(folder / DB_NAME, folder / "link")
     (folder / f"{DB_NAME}-journal").write_bytes(bytes.fromhex("d9d505f920a163d7"))  # a rollback journal's header
+    (folder / "one").write_bytes(b"\0")
     layer, asked = database._READ_ONLY_FILES, apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE
     before, descriptors = snapshot(tmp_path), _descriptors()
 
@@ -367,6 +375,8 @@ def test_the_check_s_own_files_open_only_a_regular_file_read_only_and_change_not
              for name in (DB_NAME, f"{DB_NAME}-wal", f"{DB_NAME}-journal", "fifo", "inside", "link", "missing")}
     assert there == {DB_NAME: True, f"{DB_NAME}-wal": False, f"{DB_NAME}-journal": False, "fifo": False,
                      "inside": False, "link": False, "missing": False}  # only a regular file with bytes, no journal
+    with pytest.raises(FileNotFoundError):  # the check uses this layer only once it found a log: one gone since
+        layer.xAccess(str(folder / f"gone{DB_NAME}-wal"), apsw.SQLITE_ACCESS_EXISTS)
     flags = [apsw.SQLITE_OPEN_WAL | asked, 0]  # a log emptied by a running instance after the check found it
     opened = layer.xOpen(str(log), flags)
     assert stat.S_IMODE(log.stat().st_mode) == 0o644  # its mode as it was
@@ -377,18 +387,37 @@ def test_the_check_s_own_files_open_only_a_regular_file_read_only_and_change_not
     with pytest.raises(apsw.ReadOnlyError):
         opened.xTruncate(0)
     opened.xClose()
+    one = layer.xOpen(str(folder / "one"), [apsw.SQLITE_OPEN_MAIN_DB | asked, 0])
+    assert one.xFileSize() == 0  # as SQLite's own layer measures a file of one byte
+    one.xClose()
 
-    refused = [(None, apsw.SQLITE_OPEN_MAIN_DB), (str(folder / "temp"), apsw.SQLITE_OPEN_TEMP_DB),
-               (str(folder / DB_NAME), apsw.SQLITE_OPEN_MAIN_DB | apsw.SQLITE_OPEN_DELETEONCLOSE),
-               (str(folder / f"{DB_NAME}-journal"), apsw.SQLITE_OPEN_MAIN_JOURNAL),  # never read: as the copy was
-               (str(folder / "missing-wal"), apsw.SQLITE_OPEN_WAL),  # never made
-               (str(folder / "fifo"), apsw.SQLITE_OPEN_WAL),  # never waited on
-               (str(folder / "inside"), apsw.SQLITE_OPEN_WAL), (str(folder / "link"), apsw.SQLITE_OPEN_MAIN_DB)]
-    for name, kind in refused:
-        assert isinstance(in_time(lambda: layer.xOpen(name, [kind | asked, 0])), apsw.CantOpenError), name
+    refused = [(None, apsw.SQLITE_OPEN_MAIN_DB, apsw.CantOpenError),
+               (str(folder / "temp"), apsw.SQLITE_OPEN_TEMP_DB, apsw.CantOpenError),
+               (str(folder / DB_NAME), apsw.SQLITE_OPEN_MAIN_DB | apsw.SQLITE_OPEN_DELETEONCLOSE, apsw.CantOpenError),
+               (str(folder / f"{DB_NAME}-journal"), apsw.SQLITE_OPEN_MAIN_JOURNAL, apsw.CantOpenError),  # never read
+               (str(folder / "missing-wal"), apsw.SQLITE_OPEN_WAL, FileNotFoundError),  # never made
+               (str(folder / "fifo"), apsw.SQLITE_OPEN_WAL, OSError),  # never waited on
+               (str(folder / "inside"), apsw.SQLITE_OPEN_WAL, OSError),
+               (str(folder / "link"), apsw.SQLITE_OPEN_MAIN_DB, OSError)]  # never followed
+    for name, kind, refusal in refused:
+        assert isinstance(in_time(lambda: layer.xOpen(name, [kind | asked, 0])), refusal), name
     with pytest.raises(apsw.ReadOnlyError):
         layer.xDelete(str(log), False)
     assert snapshot(tmp_path) == before and _descriptors() == descriptors  # changed nothing, left nothing open
+
+
+def test_a_file_of_the_check_s_that_fails_while_it_is_made_leaves_no_descriptor(tmp_path):
+    folder = tmp_path / "Research"
+    this_versions_database(folder)
+    descriptors = _descriptors()
+
+    class Failing(list):  # SQLite's flags, whose answer cannot be written: as any failure while the file is made
+        def __setitem__(self, index, value):
+            raise MemoryError
+
+    with pytest.raises(MemoryError):
+        database._READ_ONLY_FILES.xOpen(str(folder / DB_NAME), Failing([apsw.SQLITE_OPEN_MAIN_DB, 0]))
+    assert _descriptors() == descriptors
 
 
 # No copy by any means: the check run where any file write kills the process
@@ -414,7 +443,7 @@ def checked_where_a_write_kills(folder, mode="check"):
     command = [SANDBOX, "-p", FATAL_WRITE, sys.executable, "-c", CHECK, mode, str(folder)]
     with allow_command(*command):  # it fails, and is never skipped, where the sandbox cannot start
         return subprocess.run(command, cwd=ROOT, capture_output=True, timeout=60,
-                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(folder.parent)})
+                              env={**os.environ, **CHILDREN, "TMPDIR": str(folder.parent)})
 
 
 @pytest.mark.parametrize("left, expected", [(a_crash_with_its_shared_memory, "newer"),
@@ -438,13 +467,13 @@ def _logged(caplog):
     return [record.getMessage() for record in caplog.records if record.name == data_folder.log.name]
 
 
-@pytest.mark.parametrize("read, problem, logged", [
+@pytest.mark.parametrize("read, answered, logged", [
     ("raises", "unchecked", "OSError, errno 6"),  # an error of the file's own call keeps its type and errno
     ("returns_text", "unchecked", "OSError, errno 5"),  # a wrong return type: TypeError
-    ("returns_zeros", None, None),  # damage: accepted, and the app offers a restore there
+    ("returns_zeros", "damaged", None),  # damage: accepted, and the app offers a restore there
 ])
 def test_a_failure_inside_the_check_s_own_files_is_answered_and_never_raised(tmp_path, monkeypatch, caplog, read,
-                                                                             problem, logged):
+                                                                             answered, logged):
     folder = tmp_path / "Research"
     a_newer_scholia_database_in_its_log(folder)
 
@@ -454,21 +483,25 @@ def test_a_failure_inside_the_check_s_own_files_is_answered_and_never_raised(tmp
         return "text" if read == "returns_text" else bytes(amount)
 
     monkeypatch.setattr(database._ReadOnlyFile, "xRead", reading)
+    assert answer(folder / DB_NAME) == answered  # damaged told from sound inside the check
     caplog.set_level("WARNING", logger=data_folder.log.name)
     found = data_folder.database_problem(folder)
-    assert (found and found[0]) == problem
+    assert (found and found[0]) == ("unchecked" if answered == "unchecked" else None)
     assert _logged(caplog) == ([f"the database in a chosen data folder could not be checked ({logged})"]
                                if logged else [])
     assert str(tmp_path) not in caplog.text
 
 
-@pytest.mark.parametrize("raised, reads, problem", [
+@pytest.mark.parametrize("raised, reads, answered", [
     ([apsw.CorruptError], 2, "newer"),  # mixed once by a running instance, then read whole
-    ([apsw.CorruptError] * 3, 3, None),  # damaged at each of three reads: accepted as damaged
+    ([apsw.IOError], 2, "newer"),
+    ([apsw.CorruptError] * 3, 3, "damaged"),  # damaged at each of three reads: accepted as damaged
     ([apsw.IOError] * 3, 3, "unchecked"),
+    ([apsw.IOError, apsw.IOError, apsw.CorruptError], 3, "unchecked"),  # damage only if every read was damaged
+    ([apsw.CorruptError, apsw.CorruptError, apsw.IOError], 3, "unchecked"),
 ])
 def test_a_read_a_running_instance_wrote_under_is_made_again_on_a_fresh_connection(tmp_path, monkeypatch, raised,
-                                                                                   reads, problem):
+                                                                                   reads, answered):
     folder = tmp_path / "Research"
     a_newer_scholia_database_in_its_log(folder)
     real, connections = database._usable_state, []
@@ -480,16 +513,37 @@ def test_a_read_a_running_instance_wrote_under_is_made_again_on_a_fresh_connecti
         return real(conn, latest)
 
     monkeypatch.setattr(database, "_usable_state", mixed)
-    found = data_folder.database_problem(folder)
-    assert (found and found[0]) == problem
+    assert answer(folder / DB_NAME) == answered
     assert len(connections) == reads and len(set(map(id, connections))) == reads  # a new connection for each read
 
 
-def test_no_connection_hook_runs_before_the_check_s_exclusive_locking():
+def test_a_close_of_the_check_s_own_connection_that_fails_does_not_hold_the_process_s_file_replacement_off(
+        tmp_path, monkeypatch):
+    # Nothing was written or locked through it, so it is not one of the closes that mark the process (close_failed)
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    real, failed = database._ReadOnlyFile.xClose, []
+
+    def closing(self):
+        real(self)
+        if not failed:
+            failed.append(True)
+            raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(database._ReadOnlyFile, "xClose", closing)
+    assert answer(folder / DB_NAME) == "newer" and failed  # the failed close's read is made again
+    assert not database.close_failed()
+
+
+def test_no_connection_hook_runs_before_the_check_s_exclusive_locking_and_no_sqlite_log_callback_is_installed():
     # APSW runs its connection hooks inside the connection's constructor, before the check can make its reads keep the
-    # log's index in memory; a hook installed in the app would refuse every check (and change the search index's)
+    # log's index in memory; a hook installed in the app would refuse every check (and change the search index's).
+    # SQLite's notice of a log it recovered names the log's path, which a log callback would receive: none is installed.
+    import re
     import backend.app  # noqa: F401
     assert apsw.connection_hooks == []
+    sources = {path: path.read_text() for path in (ROOT / "backend").rglob("*.py")}
+    assert [path for path, text in sources.items() if re.search(r"SQLITE_CONFIG_LOG|log_sqlite", text)] == []
 
 
 RELOADED = r"""
@@ -500,22 +554,25 @@ from backend.db import database
 held = apsw.Connection(sys.argv[1], flags=apsw.SQLITE_OPEN_READONLY, vfs=database.READ_ONLY_VFS)  # open meanwhile
 importlib.reload(database)
 importlib.reload(database)
-try:
-    database.check_identity(sys.argv[1])
-except database.NewerDatabaseError:
-    print(apsw.vfs_names().count(database.READ_ONLY_VFS), "newer")
+print(apsw.vfs_names().count(database.READ_ONLY_VFS))
 """
 
 
-def test_the_check_s_file_layer_is_registered_once_and_serves_checks_at_once(tmp_path, monkeypatch):
+def test_the_check_s_file_layer_is_registered_once_per_process_also_when_its_module_is_imported_again(tmp_path):
+    # Only the registration: the app never reloads the module, and after a reload callers would hold the old error
+    # classes. Made in a child, where a reload cannot reach this process's modules.
     folder = tmp_path / "Research"
     a_newer_scholia_database_in_its_log(folder)
-    with allow_subprocess(sys.executable):  # a reload is made in a child: here it would replace the error classes
+    with allow_subprocess(sys.executable):
         child = subprocess.run([sys.executable, "-c", RELOADED, str(folder / DB_NAME)], cwd=ROOT, capture_output=True,
-                               timeout=60, env={**os.environ, "TMPDIR": str(tmp_path)})
-    assert child.stdout.decode().split() == ["1", "newer"], child.stderr.decode()[-2000:]
+                               timeout=60, env={**os.environ, **CHILDREN, "TMPDIR": str(tmp_path)})
+    assert (child.returncode, child.stdout.decode().split()) == (0, ["1"]), child.stderr.decode()[-2000:]
     assert apsw.vfs_names().count(database.READ_ONLY_VFS) == 1
 
+
+def test_two_checks_at_once_both_answer(tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
     together, real = threading.Barrier(2, timeout=10), database._usable_state
 
     def both_reading(conn, latest):
@@ -532,35 +589,21 @@ def test_the_check_s_file_layer_is_registered_once_and_serves_checks_at_once(tmp
     assert answers == ["newer", "newer"]
 
 
-def _read_only_files_opened_while_reading(monkeypatch, folder):
-    """Record, while the check reads, the descriptors this process has open on files in folder: (name, access mode)."""
-    import fcntl
-    real, opened = database._usable_state, []
-
-    def reading(conn, latest):
-        try:
-            return real(conn, latest)
-        finally:  # the log is opened by the read
-            for fd in os.listdir("/dev/fd"):
-                try:
-                    named = fcntl.fcntl(int(fd), fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0].decode()
-                    access = fcntl.fcntl(int(fd), fcntl.F_GETFL) & os.O_ACCMODE
-                except OSError:  # the listing's own descriptor, closed by now
-                    continue
-                if Path(named).is_relative_to(os.path.realpath(folder)):
-                    opened.append((Path(named).name, access))
-
-    monkeypatch.setattr(database, "_usable_state", reading)
-    return opened
+def opened_by_the_check(monkeypatch, folder):
+    """What the check opens, recorded: every open this process makes from Python while it runs (path and flags, by
+    the audit hook test_data_folder installs), and, while it reads, the descriptors this process has on files in
+    folder (name and access mode), which also shows an open SQLite makes in C. Returns (opens, descriptors)."""
+    from test_data_folder import opens_recorded, read_only_descriptors_while_reading
+    return opens_recorded(monkeypatch), read_only_descriptors_while_reading(monkeypatch, folder)
 
 
 HOLDER = r"""
 import sqlite3, sys
 conn = sqlite3.connect(sys.argv[1], isolation_level=None)
 conn.execute("PRAGMA wal_autocheckpoint = 0")
-conn.execute("PRAGMA user_version = 999")
+conn.execute("CREATE TABLE notes (text TEXT)")  # committed: this version's database with a log beside it
 conn.execute("BEGIN IMMEDIATE")  # a write in progress: its locks held, in the database and its shared-memory index
-conn.execute("PRAGMA user_version = 1000")
+conn.execute("PRAGMA user_version = 999")
 print("held", flush=True)
 sys.stdin.readline()
 conn.execute("COMMIT")
@@ -574,17 +617,21 @@ def test_a_database_another_process_holds_mid_write_is_read_without_its_shm_and_
     this_versions_database(folder)
     with allow_subprocess(sys.executable):  # the writer opens no connection but its database
         holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(folder / DB_NAME)], cwd=ROOT,
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**os.environ, "TMPDIR": str(tmp_path)})
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  env={**os.environ, **CHILDREN, "TMPDIR": str(tmp_path)})
     try:
-        assert holder.stdout.readline() == b"held\n"
-        assert (folder / f"{DB_NAME}-shm").exists()  # the writer's shared-memory index, in use
-        opened = _read_only_files_opened_while_reading(monkeypatch, folder)
-        assert in_time(lambda: answer(folder / DB_NAME)) == "newer"  # its committed 999; the write in progress unseen
+        assert in_time(holder.stdout.readline) == b"held\n"
+        assert (folder / f"{DB_NAME}-shm").exists() and (folder / f"{DB_NAME}-wal").stat().st_size
+        opens, descriptors = opened_by_the_check(monkeypatch, folder)
+        assert in_time(lambda: answer(folder / DB_NAME)) is None  # this version, as committed; the 999 not yet
         # Its own files only, read-only: the index the writer uses is neither opened nor locked by the check
-        assert sorted(opened) == [(DB_NAME, os.O_RDONLY), (f"{DB_NAME}-wal", os.O_RDONLY)]
+        assert sorted(descriptors) == [(DB_NAME, os.O_RDONLY), (f"{DB_NAME}-wal", os.O_RDONLY)]
+        assert {Path(path).name for path, flags in opens} == {DB_NAME, f"{DB_NAME}-wal"}
+        assert all(flags & (os.O_ACCMODE | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK) == os.O_RDONLY | os.O_NOFOLLOW
+                   | os.O_NONBLOCK for path, flags in opens)
         holder.stdin.write(b"commit\n")
         holder.stdin.flush()
-        assert holder.stdout.readline() == b"ok\n"  # the writer was not disturbed
+        assert in_time(holder.stdout.readline) == b"ok\n"  # the writer was not disturbed
     finally:
         holder.kill()
         holder.wait(10)
@@ -619,27 +666,192 @@ def test_a_file_the_check_opened_but_could_not_measure_is_closed(tmp_path, monke
     with monkeypatch.context() as patched:
         patched.setattr(database.os, "fstat", failing)
         found = answer(folder / DB_NAME)
-    assert found == "unchecked" and _descriptors() == descriptors  # at each of the three reads, nothing left open
+    assert found == "unchecked" and _descriptors() == descriptors  # nothing left open
 
 
-def test_a_database_path_over_512_bytes_beside_a_log_is_not_checked_and_a_launch_cannot_open_it_either(tmp_path):
-    # A known limit: SQLite's file layers take paths of up to 512 bytes. The copy the check once read had a short path
-    # in the temporary folder, so such a database was accepted; Python's sqlite3, which the app opens it with, refuses
-    # it as well, so no launch could open it.
-    source, folder = tmp_path / "source", tmp_path / ("a" * 200) / ("b" * 200)
-    this_versions_database(source)
-    writer = sqlite3.connect(source / DB_NAME)
-    writer.execute("PRAGMA wal_autocheckpoint = 0")
-    writer.execute("CREATE TABLE notes (text TEXT)")  # this version's database, with a write left in its log
-    writer.commit()
-    folder.mkdir(parents=True)
-    for name in (DB_NAME, f"{DB_NAME}-wal"):
-        shutil.copyfile(source / name, folder / name)  # copied while it is open, as a crash leaves them
-    writer.close()
-    path = (folder / DB_NAME).resolve()
-    assert len(os.fsencode(path)) > 512
+# Where the check that read a copy refused or could not check, this one does not accept
+
+
+def a_rollback_mode_database_whose_newer_version_is_only_in_its_log(folder):
+    """As a_newer_scholia_database_in_its_log, but the file's header says rollback mode: SQLite reads its log only
+    when it is told the log is there, and reads the file alone otherwise."""
+    a_newer_scholia_database_in_its_log(folder)
+    with open(folder / DB_NAME, "r+b") as file:
+        file.seek(18)
+        file.write(b"\x01\x01")  # the file format's read and write versions: 1, rollback; 2 is write-ahead log
+
+
+def _log_line(caplog):
+    return [record.getMessage() for record in caplog.records if record.name == data_folder.log.name]
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root reads any file")
+@pytest.mark.parametrize("size", [0, 1])
+def test_a_log_the_account_cannot_read_beside_a_database_of_one_byte_or_less_is_not_checked(tmp_path, caplog, size):
+    # SQLite takes such a log for stale, and the launch's own open would remove it: it is not taken for stale unread
+    folder = tmp_path / "Research"
+    an_empty_file_beside_a_log(folder)
+    (folder / DB_NAME).write_bytes(b"\0" * size)
+    (folder / f"{DB_NAME}-wal").chmod(0)
+    caplog.set_level("WARNING", logger=data_folder.log.name)
     before = snapshot(tmp_path)
-    assert answer(path) == "unchecked"
+    found = data_folder.database_problem(folder)
+    assert (found and found[0]) == "unchecked"
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (PermissionError, errno 13)"]
     assert snapshot(tmp_path) == before
+
+
+def _lstat_failing(monkeypatch, where):
+    """os.lstat (and os.stat) of a log, made to fail with an I/O error where the check looks: at the check's first
+    look, or in its file layer's existence check."""
+    import sys as interpreter
+    real_lstat, real_stat = os.lstat, os.stat
+
+    def looking(real):
+        def look(path, *args, **kwargs):
+            caller = interpreter._getframe(1).f_code.co_name
+            if str(path).endswith("-wal") and (where == "first look") != (caller == "xAccess"):
+                raise OSError(errno.EIO, "Input/output error")
+            return real(path, *args, **kwargs)
+        return look
+
+    monkeypatch.setattr(os, "lstat", looking(real_lstat))
+    if where == "first look":
+        monkeypatch.setattr(os, "stat", looking(real_stat))
+
+
+@pytest.mark.parametrize("left, where", [(a_newer_scholia_database_in_its_log, "first look"),
+                                         (a_rollback_mode_database_whose_newer_version_is_only_in_its_log, "layer")])
+def test_an_error_looking_at_the_log_is_not_taken_for_no_log(tmp_path, monkeypatch, left, where):
+    folder = tmp_path / "Research"
+    left(folder)
+    assert answer(folder / DB_NAME) == "newer"  # with nothing failing: its log is read
+    _lstat_failing(monkeypatch, where)
+    with pytest.raises(OSError) as raised:
+        database.check_identity(folder / DB_NAME)
+    assert raised.value.errno == errno.EIO
+
+
+def test_a_log_gone_between_the_check_s_first_look_and_its_read_is_not_taken_for_no_log(tmp_path, monkeypatch):
+    # The check that read a copy failed to copy it (FileNotFoundError): it could not be checked, and is not now
+    folder = tmp_path / "Research"
+    a_rollback_mode_database_whose_newer_version_is_only_in_its_log(folder)
+    real = database._read_with_log
+
+    def gone_first(path, latest):
+        Path(f"{path}-wal").unlink(missing_ok=True)
+        return real(path, latest)
+
+    monkeypatch.setattr(database, "_read_with_log", gone_first)
+    with pytest.raises(FileNotFoundError):
+        database.check_identity(folder / DB_NAME)
+
+
+@pytest.mark.parametrize("replaced", ["fifo", "link"])
+def test_the_database_file_replaced_after_the_caller_s_look_is_neither_waited_on_nor_followed(tmp_path, replaced):
+    # database_problem refuses a FIFO or a link at the database's name before the check: here one put there since
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    elsewhere = tmp_path / "elsewhere"
+    this_versions_database(elsewhere)
+    (folder / DB_NAME).unlink()
+    if replaced == "fifo":
+        os.mkfifo(folder / DB_NAME)
+    else:
+        os.symlink(elsewhere / DB_NAME, folder / DB_NAME)
+    found = in_time(lambda: database.check_identity(folder / DB_NAME))
+    assert isinstance(found, OSError) and found.errno == (errno.EFTYPE if replaced == "fifo" else errno.ELOOP)
+
+
+def _open_failing(monkeypatch, error, times):
+    """os.open of a log failing with error, the first times times (every time with None)."""
+    real, calls = os.open, []
+
+    def opening(path, flags, *args, **kwargs):
+        if str(path).endswith("-wal"):
+            calls.append(path)
+            if times is None or len(calls) <= times:
+                raise OSError(error, os.strerror(error))
+        return real(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+    return calls
+
+
+def test_an_io_error_opening_the_log_is_read_again(tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    calls = _open_failing(monkeypatch, errno.EIO, 1)
+    assert answer(folder / DB_NAME) == "newer" and len(calls) == 2
+
+
+def test_a_permission_error_opening_the_log_is_logged_as_it_is_and_not_read_again(tmp_path, monkeypatch, caplog):
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    calls = _open_failing(monkeypatch, errno.EACCES, None)
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    assert data_folder.database_problem(folder)[0] == "unchecked" and len(calls) == 1
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (PermissionError, errno 13)"]
+
+
+@pytest.mark.parametrize("size", [0, 1])
+def test_a_database_that_shrinks_to_one_byte_or_less_while_it_is_checked_is_not_read_by_its_stale_log(
+        tmp_path, monkeypatch, size):
+    # SQLite measures the file again as it opens it; a file of one byte measures as empty, as SQLite's own layer has it
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    real = database._read_with_log
+
+    def shrunk_first(path, latest):
+        os.truncate(path, size)
+        return real(path, latest)
+
+    monkeypatch.setattr(database, "_read_with_log", shrunk_first)
+    assert answer(folder / DB_NAME) == "unchecked"  # SQLite asks to remove the stale log, which the check refuses
+
+
+def _folder_for_a_database_path_of(root, length):
+    """A new folder under root in which the database's path is length bytes long, whatever root's own length."""
+    rest = length - len(os.fsencode(root.resolve())) - len(f"/{DB_NAME}")
+    assert rest >= 3, "the test's folder is too deep for this length"
+    parts = []
+    while rest:
+        part = min(200, rest - 1)
+        if rest - part - 1 in (1, 2):
+            part -= 2  # never leave less than a name and its slash
+        parts.append("d" * part)
+        rest -= part + 1
+    folder = root.resolve().joinpath(*parts)
+    folder.mkdir(parents=True)
+    assert len(os.fsencode(folder / DB_NAME)) == length
+    return folder
+
+
+def test_a_database_path_of_512_bytes_or_more_beside_a_log_is_not_checked_and_a_launch_cannot_open_it_either(
+        tmp_path):
+    # A known limit: SQLite's file layers take paths shorter than 512 bytes. The check that read a copy read it at a
+    # short path in the temporary folder, so such a database was accepted; Python's sqlite3, which the app opens it
+    # with, cannot open it, so no launch could.
+    made = tmp_path / "made"
+    a_newer_scholia_database_in_its_log(made)
+    answers = {}
+    for length in (511, 512):
+        folder = _folder_for_a_database_path_of(tmp_path / f"at{length}", length)
+        for name in (DB_NAME, f"{DB_NAME}-wal"):
+            shutil.copyfile(made / name, folder / name)
+        answers[length] = answer(folder / DB_NAME)
+    assert answers == {511: "newer", 512: "unchecked"}
     with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
-        sqlite3.connect(path).execute("SELECT 1 FROM sqlite_schema").fetchall()
+        sqlite3.connect((folder / DB_NAME).as_uri() + "?mode=ro", uri=True).execute("SELECT 1 FROM sqlite_schema")
+
+
+def test_a_database_name_apsw_cannot_encode_is_not_checked(tmp_path, monkeypatch):
+    # A name that is not valid text (a surrogate-escaped byte) cannot be made on APFS (EILSEQ); one that reached the
+    # check would be refused by APSW's own encoding, here by a stand-in that hands APSW such a name
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    real = apsw.Connection
+    monkeypatch.setattr(database.apsw, "Connection", lambda filename, **options: real(filename + "\udcff", **options))
+    with pytest.raises(OSError) as raised:
+        database.check_identity(folder / DB_NAME)
+    assert isinstance(raised.value.__cause__, UnicodeEncodeError)

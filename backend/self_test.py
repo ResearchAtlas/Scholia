@@ -91,21 +91,21 @@ def check_identity_in_place() -> dict:
     beside it in place through its own read-only files, here called by SQLite through APSW from this build's Python:
     on a database of this version whose version 999 is committed only in its log, with no -shm, the check answers
     newer, having opened the database and its log through those files (each open is recorded), and the folder is left
-    as it was."""
+    as it was: its names, bytes, modes and modification times."""
     import shutil
 
     from backend import data_folder
     from backend.db import Database, database
 
     def files(folder):
-        return sorted((p.name, p.read_bytes(), p.stat().st_mode) for p in folder.iterdir())
+        return sorted((p.name, p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in folder.iterdir())
 
     opened, real = [], database._ReadOnlyFile
 
-    class Recorded(real):  # each file the check opens through its own layer, by inode
+    class Recorded(real):  # each file the check asks its own layer to open, by name, before it is opened
         def __init__(self, name, flags):
+            opened.append(os.path.realpath(name.filename() if hasattr(name, "filename") else name))
             super().__init__(name, flags)
-            opened.append(os.fstat(self._fd).st_ino)
 
     with tempfile.TemporaryDirectory() as folder:
         source, checked = Path(folder) / "source", Path(folder) / "checked"
@@ -128,7 +128,7 @@ def check_identity_in_place() -> dict:
             database._ReadOnlyFile = real
         if not problem or problem[0] != "newer":
             raise RuntimeError(f"the check answered {problem}, not newer")
-        read = {(checked / name).stat().st_ino for name in (database.DB_NAME, f"{database.DB_NAME}-wal")}
+        read = {os.path.realpath(checked / name) for name in (database.DB_NAME, f"{database.DB_NAME}-wal")}
         if not read <= set(opened):
             raise RuntimeError("the check did not read the database and its log through its own read-only files")
         if files(checked) != before:
