@@ -960,26 +960,31 @@ async def _roll_back(state, restored, damaged, restore_id):
     """After a failed restore: close what it opened, put the previous files back as its journal
     says (however far the swap got; nothing moved if its journal, restore_id's, was never written,
     and an earlier restore's journal is left as it is), and run on the previous database again
-    unless it was damaged. Returns False when the files could not be put back (a close in this process
-    failed, close_failed, included): then nothing is started on them, the journal says what remains, and the
-    next launch finishes putting it back."""
+    unless it was damaged, or the put back left an earlier unfinished journal in place (the launch then
+    limits the app, so the app is limited now). Returns False when the files could not be put back (a close
+    in this process failed, close_failed, included): then nothing is started on them, the journal says what
+    remains, and the next launch finishes putting it back."""
     data_dir = state["data_dir"]
     if restored is not None:
         try:
             await asyncio.to_thread(restored.close)
         except Exception as error:
             log.warning("closing a restored database that failed to start failed (%s)", type(error).__name__)
+    earlier = None
     try:
         journal = await asyncio.to_thread(_read_journal, data_dir)
         if journal == {}:  # there but unreadable: what this restore moved cannot be told
             raise OSError("the restore journal cannot be read")
         if journal is not None and journal.get("id") == restore_id:
-            await asyncio.to_thread(_back_from_journal, data_dir)
+            earlier = await asyncio.to_thread(_back_from_journal, data_dir)
     except Exception as error:
         log.error("putting the previous state back after a failed restore failed (%s); the next launch finishes it",
                   type(error).__name__)
         return False
-    if not damaged:
+    if not damaged and earlier is not None and earlier.get("direction") != "done":
+        _limit(state, "restore_interrupted", "A restore interrupted by a crash could not be finished; restore a backup")
+        _forget(state)
+    elif not damaged:
         previous = None
         try:
             previous = await asyncio.to_thread(Database, data_dir)
@@ -1011,9 +1016,13 @@ def _refuse_after_a_failed_close():
 
 
 def _back_from_journal(data_dir, audit=False):
-    """Put the previous state back as the journal says; audit as for _back. Refused after a failed close."""
+    """Put the previous state back as the journal says (_read_journal); audit as for _back. Refused after a failed
+    close, and for a journal that is not whole, before anything is written."""
     _refuse_after_a_failed_close()
-    return _back(data_dir, json.loads((data_dir / "backups" / JOURNAL).read_bytes()), audit)
+    journal = _read_journal(data_dir)
+    if not journal:
+        raise RuntimeError("the restore journal cannot be read, or is not a whole journal")
+    return _back(data_dir, journal, audit)
 
 
 def _stage(data_dir, body, staging):
@@ -1129,9 +1138,11 @@ def _put_in_place(data_dir, staged, aside, restore_id, audits=(), listed=None, g
     # is this one's, with the backup this restore restores from (the amendment to rider T): one list for as long as a
     # journal is unfinished, changed only by the one write below, so whichever restore is put back, at once or at a
     # launch, removes what any of them added and never a backup one of them restores from (design review Y). Until
-    # that write this restore has changed nothing, the earlier journal included.
+    # that write this restore has changed nothing, the earlier journal included. One that cannot be read ({}) is kept
+    # as well: whatever it was doing is not known, so a put back writes {} back with the audit rows, which every reader
+    # takes as not a whole journal, and the app stays limited until a restore commits.
     replaced = _read_journal(data_dir)
-    replaced = replaced if replaced and replaced.get("direction") != "done" else None
+    replaced = None if replaced is None or replaced.get("direction") == "done" else replaced
     if replaced is not None and "listed" in replaced:
         listed = {*replaced["listed"], *([_generation_folder(data_dir, generation).name] if generation else [])}
     _sync_tree(staged)
@@ -1162,15 +1173,37 @@ def _commit_journal(data_dir, journal, audits):
     write_private(data_dir / "backups" / JOURNAL, json.dumps(committed).encode())
 
 
-def _read_journal(data_dir):
-    """The restore journal; None when there is none, {} when it cannot be read."""
+def _journal_file(data_dir):
+    """What is at the restore journal's path, parsed: None when nothing is there, {} when it cannot be read or parsed
+    (a link to nothing, a directory, a file that cannot be read, bytes the parser gives up on, deep nesting included).
+    The one place the journal is read: through _read_journal, and _audits_to_write."""
+    path = Path(data_dir) / "backups" / JOURNAL
     try:
-        journal = json.loads((data_dir / "backups" / JOURNAL).read_bytes())
+        return json.loads(path.read_bytes())
     except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
+        return {} if path.is_symlink() else None
+    except (OSError, ValueError, RecursionError):
         return {}
-    return journal if isinstance(journal, dict) else {}
+
+
+def _read_journal(data_dir):
+    """The restore journal; None when nothing is at its path, {} when what is there is not a whole journal (_whole)."""
+    journal = _journal_file(data_dir)
+    return journal if journal is None or _whole(journal) else {}
+
+
+def _whole(journal):
+    """A whole journal: an object whose direction is forward, back or done, and whose staged and aside name folders
+    under backups/. Anything else at the path is read as unreadable."""
+    if not isinstance(journal, dict) or journal.get("direction") not in ("forward", "back", "done"):
+        return False
+    for key in ("staged", "aside"):
+        if not isinstance(journal.get(key), str):
+            return False
+        folder = PurePosixPath(journal[key])
+        if folder.is_absolute() or ".." in folder.parts or folder.parts[:1] != ("backups",):
+            return False
+    return True
 
 
 def _empty_staging(backups):
@@ -1193,8 +1226,11 @@ def _replay_pending(data_dir):
 
 
 def _audits_to_write(data_dir):
-    """The audit rows the journal there carries and has not written yet."""
-    return (_read_journal(data_dir) or {}).get("audits", [])
+    """The audit rows the journal there carries and has not written yet: a whole journal's, or those a put back left
+    with the {} of a journal that could not be read (_back), so the restore that commits writes them."""
+    found = _journal_file(data_dir)
+    rows = found.get("audits") if isinstance(found, dict) else None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
 def _audit_restore(conn, record):
@@ -1340,18 +1376,15 @@ def finish_interrupted_restore(data_dir) -> dict | None:
     there was none. Forward keeps it: it is committed only once the restored database runs, and is
     what puts the previous state back if it cannot. Back commits it, with the audit row still to
     write. A committed one ("done": its restore's app ran) is never replayed or undone: it is
-    returned as it is. A journal that cannot be read, or that names folders outside backups/, is
-    left with staging as they are, and raises."""
+    returned as it is. Anything at its path that is not a whole journal (_read_journal) is left with
+    staging as they are, and raises."""
     data_dir = Path(data_dir)
-    path = data_dir / "backups" / JOURNAL
-    if not path.is_file():
+    journal = _read_journal(data_dir)
+    if journal is None:
         return None
     _refuse_after_a_failed_close()  # it runs first in a new process, where none has failed: said, not assumed
-    journal = json.loads(path.read_bytes())
-    for key in ("staged", "aside"):
-        folder = PurePosixPath(journal[key])
-        if folder.is_absolute() or ".." in folder.parts or folder.parts[0] != "backups":
-            raise RuntimeError("the restore journal names a folder outside backups/")
+    if journal == {}:
+        raise RuntimeError("the restore journal cannot be read, or is not a whole journal")
     if journal["direction"] == "done":
         return journal
     if journal["direction"] == "forward":

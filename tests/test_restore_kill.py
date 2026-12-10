@@ -21,7 +21,7 @@ pytestmark = pytest.mark.asyncio
 ROOT = Path(__file__).resolve().parents[1]
 
 CHILD = r"""
-import asyncio, os, signal, sys, time
+import asyncio, json, os, signal, sys, time
 import httpx
 import backend.backups as backups
 from backend.app import create_app
@@ -42,6 +42,16 @@ def replacing(source, target, *args, **kwargs):
         crash()  # the backup's database is in place; the live projects folder was about to go aside
     if scenario == "back" and "/replaced/" in source and source.endswith("/config.toml"):
         crash()  # putting the previous state back: the projects folder is back, config.toml not yet
+    # A restore over a journal that cannot be read (tests/test_restore_unreadable_journal.py): its own journal about to
+    # replace that one; its put back about to write back the {} it replaced; or, in its own swap, the folder's
+    # projects folder about to go aside into the damaged copy
+    if scenario == "second journal" and target.endswith("/backups/restore.json"):
+        crash()
+    if (scenario == "second put back" and target.endswith("/backups/restore.json")
+            and "direction" not in json.loads(open(source, "rb").read())):
+        crash()
+    if scenario == "second swap" and target.endswith("/projects") and "/damaged/" in target:
+        crash()
     return replace(source, target, *args, **kwargs)
 
 
@@ -77,7 +87,7 @@ app = create_app(data, origin="http://127.0.0.1:8765", keyring_backend=Keyring()
 async def main():
     inner = app.app
     async with inner.router.lifespan_context(inner):
-        if scenario == "back":  # the restored database cannot be opened, so the previous state goes back
+        if scenario in ("back", "second put back"):  # the restored database cannot open: the previous state goes back
             def failing(*args, **kwargs):
                 raise RuntimeError("the restored database cannot be opened")
             backups.Database = failing
