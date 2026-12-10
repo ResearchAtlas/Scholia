@@ -166,8 +166,9 @@ def database_problem(folder):
 
 
 def _inside_data_folder(folder):
-    """("inside", why) when a folder above folder holds a scholia.sqlite3, so folder lies inside another
-    data folder, whose upkeep can remove it; None otherwise. Each folder above is looked at in the file
+    """("inside", why) when a folder above folder holds a scholia.sqlite3 (any entry of that name, a link
+    included), so folder lies inside another data folder, whose upkeep can remove it; None otherwise.
+    Each folder above is looked at in the file
     system, for the path as written and with links followed; folder itself need not exist yet. A folder
     above that cannot be looked at raises, as the ancestor checks do."""
     for place in {Path(os.path.abspath(folder)), Path(os.path.realpath(folder))}:

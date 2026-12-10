@@ -35,11 +35,13 @@ def _apfs(monkeypatch):
 
 
 def contents(folder):
-    """The folder and everything under it, by relative path: mode, modification and change times, and a file's bytes.
-    An entry made and removed again, a write or a change of mode in it changes one of the times of what held it."""
+    """The folder and everything under it, by relative path: mode, modification time and a file's bytes. Whatever
+    the app could write there changes one of them: a file written changes its time, and an entry made or removed,
+    even made and removed again, changes the time of the folder that held it. Change times are not compared: the
+    system can move one without any write (adding an extended attribute)."""
     def state(path):
         info = os.lstat(path)
-        return info.st_mode, info.st_mtime_ns, info.st_ctime_ns, path.read_bytes() if path.is_file() else None
+        return info.st_mode, info.st_mtime_ns, path.read_bytes() if path.is_file() else None
     return {path.relative_to(folder).as_posix(): state(path) for path in [folder, *sorted(folder.rglob("*"))]}
 
 
@@ -265,6 +267,15 @@ def test_other_spellings_of_a_backup_are_refused_at_the_screen_and_at_a_launch(t
     returned, health = launch(default)
     assert returned == 1 and health["data_folder_problem"] == "inside"
     assert contents(generation) == before
+
+
+def test_a_folder_below_one_whose_database_is_a_dangling_link_is_refused(tmp_path):
+    # the name is what marks a data folder, not what it leads to
+    default, outer = tmp_path / "Scholia", tmp_path / "Outer"
+    outer.mkdir()
+    (outer / DB_NAME).symlink_to(tmp_path / "nowhere")
+    assert refused(default, outer / "New") == "data_folder_inside"
+    assert not (outer / "New").exists()
 
 
 def test_a_backup_named_through_its_data_folder_is_refused_when_the_backups_folder_leads_elsewhere(tmp_path):
