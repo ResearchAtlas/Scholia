@@ -412,7 +412,10 @@ async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_remov
             progress(done, total)
         return real(destination, prefix, *args, progress=progressed, **kwargs)
 
+    failed = []
+
     def failing(*args):  # the second restore fails once its journal is written
+        failed.append(True)
         raise OSError("I/O error")
 
     monkeypatch.setattr(backups_module, "_write_zip", writing)
@@ -438,6 +441,7 @@ async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_remov
                     patch.setattr(backups_module, "_commit_journal", failing)
                     retried = await two.post("/api/backups/restore", json={"file": other})
                     assert (retried.status_code, retried.json()["code"]) == (500, "restore_failed")
+                    assert failed == [True]  # refused at its commit, not by anything before it
             assert not journal.exists()  # put back, the first restore's database in place (not C's): nothing to finish
             async with started(second, setup=False) as two:  # the next launch opens it as its own and starts its runs
                 await run_finished(two, export)
