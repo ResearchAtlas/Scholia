@@ -13,6 +13,7 @@ screen, S2) and records another place for the next launch.
 """
 
 import ctypes
+import errno
 import json  # the record of the chosen folder's path round-trips the file system's bytes (tests/test_whole_json.py)
 import logging
 import os
@@ -127,7 +128,8 @@ def file_system_type(path) -> str | None:
 
 
 def database_problem(folder):
-    """("inside", why) when folder lies inside another data folder (see _inside_data_folder); ("foreign", "newer"
+    """("inside", why) when folder lies inside another data folder, or ("unchecked", why) when that cannot be told
+    (see _inside_data_folder); ("foreign", "newer"
     or "unchecked", why) when folder holds a scholia.sqlite3 that is another
     application's, Scholia's from a newer version, or one that could not be checked (it cannot be
     read, or no private copy of it and its log could be made; logged), read without writing
@@ -166,19 +168,40 @@ def database_problem(folder):
 
 
 def _inside_data_folder(folder):
-    """("inside", why) when a folder above folder holds a scholia.sqlite3 (any entry of that name, a link
-    included), so folder lies inside another data folder, whose upkeep can remove it; None otherwise.
-    Each folder above is looked at in the file
-    system, for the path as written and with links followed; folder itself need not exist yet. A folder
-    above that cannot be looked at raises, as the ancestor checks do."""
-    for place in {Path(os.path.abspath(folder)), Path(os.path.realpath(folder))}:
+    """("inside", why) when a folder above folder holds an entry named scholia.sqlite3 that is not a folder (a
+    file, a link, a dangling link), so folder lies inside another data folder, whose upkeep can remove it;
+    ("unchecked", why) when such an entry cannot be looked at for another reason than its absence (logged without
+    its path); None otherwise. Each folder above is looked at in the file system, for every form of the path in
+    turn (see _forms); folder itself need not exist yet."""
+    for place in _forms(folder):
         for above in place.parents:
             try:
-                os.lstat(above / DB_NAME)
+                info = os.lstat(above / DB_NAME)
             except FileNotFoundError:
                 continue
-            return "inside", "it is inside a folder that holds Scholia's data"
+            except OSError as error:  # whether a database is there cannot be told: not taken
+                log.warning("a folder above a chosen data folder could not be checked (%s, errno %s)",
+                            type(error).__name__, error.errno)
+                return "unchecked", "a folder above it could not be checked"
+            if not stat.S_ISDIR(info.st_mode):  # a folder of that name is not a database
+                return "inside", "it is inside a folder that holds Scholia's data"
     return None
+
+
+def _forms(folder):
+    """The path as written, then the path each time its first link is followed, until no link is left. More than
+    32 links, as in a loop, raise OSError (ELOOP), as a lookup of the path would."""
+    path, forms = Path(os.path.abspath(folder)), []
+    while len(forms) <= 32:
+        forms.append(path)
+        for end in range(2, len(path.parts) + 1):
+            link = Path(*path.parts[:end])
+            if os.path.islink(link):  # the parts before it are none: its target is joined to a real folder
+                path = Path(os.path.abspath(link.parent / os.readlink(link))) / path.relative_to(link)
+                break
+        else:
+            return forms
+    raise OSError(errno.ELOOP, "too many links")
 
 
 class FolderRefused(ValueError):
