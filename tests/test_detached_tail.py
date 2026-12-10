@@ -1146,8 +1146,7 @@ async def test_a_holder_taken_during_the_stops_write_whose_task_is_still_to_come
             cancel = asyncio.create_task(harness.cancel(run_id))
             await wait_for(lambda: run_id in harness.stopped)
             failing_starts(monkeypatch, 1)
-            with pytest.raises(RuntimeError):
-                await harness.kick_background()
+            await harness.kick_background()  # it logs the start that failed and goes on (each run on its own)
             held = harness.registry.runs[run_id]
             assert held.task is None
             go.set()
