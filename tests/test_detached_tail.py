@@ -1645,6 +1645,7 @@ async def test_a_run_the_answers_commit_cannot_start_stays_held_and_the_answer_i
         kicking.set()
         await harness.kick_background()
         await send(client, other)  # another turn ends, and its end kicks
+        await wait_for(lambda: all(task.done() for task in harness._tasks))  # that kick has read, the title at its call
         titled.set()
         await wait_for(lambda: all(task.done() for task in harness._tasks))
         await wait_for(lambda: [run for run in harness.registry.runs if run not in runs.values()] == [])
