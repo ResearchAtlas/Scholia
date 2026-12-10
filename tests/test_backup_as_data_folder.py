@@ -347,15 +347,22 @@ def test_a_folder_named_like_the_database_is_taken_and_does_not_refuse_the_folde
     assert returned == 0 and health["data_folder"] == str(named) and locked == [named]
 
 
-def test_a_link_that_passes_through_another_data_folder_at_one_step_is_refused(tmp_path, locked):
-    # neither the path as written nor the path with every link followed passes through Owner; following the first link
-    # does
+@pytest.mark.parametrize("step", ["the first link", "a later link"])
+def test_a_link_that_passes_through_another_data_folder_at_one_step_is_refused(tmp_path, locked, step):
+    # neither the path as written nor the path with every link followed passes through Owner; the path does at the step
+    # where the link into Owner's backups is followed
     default, owner, store = tmp_path / "Scholia", tmp_path / "Owner", tmp_path / "Store"
     generation = generation_of(owner, "daily")
     (owner / "backups").rename(store)
     (owner / "backups").symlink_to(store)
-    (tmp_path / "Daily").symlink_to(owner / "backups" / "daily")
-    path = tmp_path / "Daily" / generation.name
+    if step == "the first link":
+        (tmp_path / "Daily").symlink_to(owner / "backups" / "daily")
+        path = tmp_path / "Daily" / generation.name
+    else:  # a link to a plain folder first, and in it the link into Owner's backups
+        (tmp_path / "Plain").mkdir()
+        (tmp_path / "Plain" / "daily").symlink_to(owner / "backups" / "daily")
+        (tmp_path / "Hop").symlink_to(tmp_path / "Plain")
+        path = tmp_path / "Hop" / "daily" / generation.name
     before = contents(store)
     assert refused(default, path) == "data_folder_inside" and record_of(default) is None
     write_record(default, path)
@@ -375,6 +382,16 @@ def test_a_backup_named_through_its_data_folder_is_refused_when_the_backups_fold
     write_record(default, path)
     returned, health = launch(default)
     assert returned == 1 and health["data_folder_problem"] == "inside" and locked == []
+
+
+def test_a_chosen_folder_that_is_a_loop_of_links_ends_as_an_error_and_nothing_is_made(tmp_path):
+    # the error a lookup of the path gives (too many links), which the screen's route answers data_folder_invalid
+    default, first, second = tmp_path / "Scholia", tmp_path / "First", tmp_path / "Second"
+    first.symlink_to(second)
+    second.symlink_to(first)
+    with pytest.raises(OSError) as raised:
+        data_folder.choose(default, str(first))
+    assert raised.value.errno == errno.ELOOP and first.is_symlink() and record_of(default) is None
 
 
 # A folder above that cannot be looked at
