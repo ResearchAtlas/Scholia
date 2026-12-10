@@ -574,7 +574,8 @@ def register(harness, state):
             async with state["backups_lock"]:
                 db = _db(state)
                 stop = lambda: db.closed or active.cancel_requested.is_set()  # noqa: E731
-                destination = Path(inputs["destination"])
+                # checked again before anything is written: the folder may have changed while the run waited
+                destination = await asyncio.to_thread(_destination, inputs["destination"], state["data_dir"])
                 if inputs.get("project_id"):  # an export; else a full backup
                     write = lambda: _export(db, inputs["project_id"], destination, passphrase,  # noqa: E731
                                             inputs.get("language", "en"), state["archives"], stop, progress,
@@ -1795,16 +1796,34 @@ def _pyzipper():
 
 
 def _destination(text, data_dir):
-    """The folder a full backup or export goes to: absolute, existing, and outside the data folder."""
+    """The folder a full backup or export goes to: absolute, existing, and outside every folder the app's own clean-up
+    could empty. First this data folder, told by identity (device and inode) of the destination and of each folder
+    above it, so every spelling the file system takes for it is refused (another case or Unicode form, a firmlink, a
+    link); then any other folder that holds a file named scholia.sqlite3, another data folder (in that order, since an
+    automatic backup inside this one holds that file too). What the check cannot read refuses it, never admits it.
+    The request checks, and the run again once it holds backups_lock."""
     path = Path(text)
     if not path.is_absolute():
         raise BackupError(400, "invalid_destination", "Choose a folder by its full path")
-    if not path.is_dir():
-        raise BackupError(400, "destination_not_found", "The destination folder does not exist")
-    resolved = path.resolve()
-    if resolved.is_relative_to(Path(data_dir).resolve()):
-        raise BackupError(400, "destination_in_data_folder", "Choose a folder outside Scholia's data folder")
+    with _file_errors(400, "destination_not_writable", "Scholia cannot write to that folder"):
+        if not path.is_dir():
+            raise BackupError(400, "destination_not_found", "The destination folder does not exist")
+        resolved = path.resolve(strict=True)  # a link it cannot read raises, never left unresolved
+        folders, data = (resolved, *resolved.parents), os.stat(data_dir)
+        if any(os.path.samestat(os.stat(folder), data) for folder in folders):
+            raise BackupError(400, "destination_in_data_folder", "Choose a folder outside Scholia's data folder")
+        if any(_holds_database(folder) for folder in folders):
+            raise BackupError(400, "destination_in_other_data_folder",
+                              "That folder is, or is inside, a folder that holds a file named scholia.sqlite3")
     return resolved
+
+
+def _holds_database(folder):
+    """Whether folder holds a file named scholia.sqlite3: false only when there is none; any other error raises."""
+    try:
+        return stat.S_ISREG(os.stat(folder / DB_NAME).st_mode)
+    except FileNotFoundError:
+        return False
 
 
 def _staging(data_dir):

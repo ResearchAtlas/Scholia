@@ -172,6 +172,7 @@
   "errors.destination_not_writable": "Scholia 无法写入该文件夹。请选择其他文件夹。",
   "errors.destination_not_found": "该文件夹不存在。",
   "errors.destination_in_data_folder": "请选择 Scholia 数据文件夹以外的文件夹。",
+  "errors.destination_in_other_data_folder": "该文件夹本身或其上级文件夹中有名为 scholia.sqlite3 的文件，Scholia 将这样的文件夹视为数据文件夹。请选择其外的文件夹。",
   "errors.invalid_destination": "请填写文件夹的完整路径。",
   "errors.not_a_backup": "该文件不是 Scholia 备份。",
   "errors.backup_damaged": "该备份已损坏。",
