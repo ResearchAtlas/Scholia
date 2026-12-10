@@ -455,7 +455,8 @@ def answer_runs_wait_for_the_close(start=True):
 
         async def later():
             await closing.setdefault(self, asyncio.Event()).wait()
-            await real_start(self, claim)
+            if started := await real_start(self, claim):  # the turn's wait for them (Harness._turn), here
+                await asyncio.wait(started)
         self._detach(later())  # a detached task: the shutdown waits for it
 
     async def shutdown(self, *args, **kwargs):
