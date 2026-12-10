@@ -1900,6 +1900,46 @@ async def test_while_the_turn_waits_for_its_runs_to_stop_as_the_app_closes_and_r
         assert (len(provider.titles), len(provider.extractions)) == (1, 2)
 
 
+async def test_a_turn_that_waited_for_its_runs_through_a_resume_kicks_at_its_end(tmp_path):
+    """The app closes once the answer has committed and before its runs start; they start stopped for the shutdown and
+    the turn waits for their stop writes, held up on the event loop (the writer free); the shutdown gives up and the
+    harness resumes (a refused restore). A background run recorded running after the resume's kick read (a merge of the
+    General project with nothing to merge, which ends failed at once) is started by the turn's own end once the writes
+    land, as when the turn waited inside its answer's start: it kicks after its wait, with the harness open again."""
+    async with started(tmp_path / "data") as client:
+        harness = client.state["harness"]
+        reached, go = paused_after_the_answers_commit(harness)
+        conversation_id = await new_conversation(client)
+        sending = asyncio.create_task(send(client, conversation_id))
+        await asyncio.wait_for(reached.wait(), 10)
+        stopping, stopped, write = asyncio.Event(), asyncio.Event(), harness._write
+
+        async def held_write(fn):  # the runs' stop writes wait before they reach the writer, until `stopped`
+            if fn.__qualname__.endswith("_background.<locals>.stop"):
+                stopping.set()
+                await stopped.wait()
+            return await write(fn)
+        harness._write = held_write
+        closing = asyncio.create_task(harness.shutdown(timeout=0.5))
+        await wait_for(lambda: harness.registry.closed)
+        go.set()  # its runs start stopped, and the turn waits for them
+        await asyncio.wait_for(stopping.wait(), 10)
+        assert await closing == 1  # the turn is still waiting
+        await harness.resume()  # as a refused restore does; its kick has read
+        [(general,)] = await rows(client, "SELECT id FROM projects WHERE kind = 'general'")
+        merge = new_id()
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.execute(
+            "INSERT INTO runs (id, project_id, kind, workflow, inputs) VALUES (?, ?, 'background', 'merge', '{}')",
+            (merge, general)))
+        assert saved(await sending)
+        stopped.set()
+        deadline = asyncio.get_running_loop().time() + 10
+        while await rows(client, "SELECT status FROM runs WHERE id = ?", merge) != [("failed",)]:
+            assert asyncio.get_running_loop().time() < deadline, "nothing started the run recorded after the kick"
+            await asyncio.sleep(0.02)
+        await background_idle(client)
+
+
 KICK_READ = "SELECT id FROM runs WHERE kind = 'background' AND status = 'running'"  # kick_background's read
 
 

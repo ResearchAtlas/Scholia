@@ -1240,10 +1240,10 @@ class Harness:
         finally:
             self.registry.release(claim)
             claim.events.put_nowait(None)
+            if waiting:  # its kick comes after: a resume meanwhile opens the harness again, and the kick reads then
+                await asyncio.wait(waiting)
             if not self.registry.closed:
                 self._detach(self.kick_background())
-            if waiting:
-                await asyncio.wait(waiting)
 
     async def _start_answer_runs(self, claim):
         """Start the runs the answer's commit recorded, held from inside it (_hold), once it has committed: as the
