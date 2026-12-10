@@ -2,7 +2,8 @@
 
 The app runs it with `--self-test --model <embedding model>`. It checks, inside the frozen
 build, the native pieces the app ships: SQLite, FTS5 secure-delete, extension loading and
-sqlite-vec through APSW, the backend with one turn against an in-process provider, an
+sqlite-vec through APSW, the check of a chosen data folder's database reading a log in place through
+its own read-only files on APSW, the backend with one turn against an in-process provider, an
 AES-encrypted zip file as backups and exports write them (pyzipper and pycryptodomex's native
 code, imported only when first used), one embedding through the llama.cpp helper, whose binary and libraries are first checked against
 the build's SHA-256 manifest as the app checks them before every launch, and materials read as the
@@ -83,6 +84,52 @@ def check_index() -> dict:
     if found["sqlite_vec"] != SQLITE_VEC_VERSION:
         raise RuntimeError(f"sqlite-vec {found['sqlite_vec']}, expected {SQLITE_VEC_VERSION}")
     return found
+
+
+def check_identity_in_place() -> dict:
+    """The check of a chosen data folder's database (backend/db/database.py check_identity), which reads a log left
+    beside it in place through its own read-only files, here called by SQLite through APSW from this build's Python:
+    on a database of this version whose version 999 is committed only in its log, with no -shm, the files read 999,
+    the check answers newer, and the folder is left as it was."""
+    import shutil
+
+    import apsw
+
+    from backend import data_folder
+    from backend.db import Database, database
+
+    def files(folder):
+        return sorted((p.name, p.read_bytes(), p.stat().st_mode) for p in folder.iterdir())
+
+    with tempfile.TemporaryDirectory() as folder:
+        source, checked = Path(folder) / "source", Path(folder) / "checked"
+        Database(source).close()
+        writer = sqlite3.connect(source / database.DB_NAME)
+        try:
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            writer.execute("PRAGMA user_version = 999")
+            writer.commit()
+            checked.mkdir(mode=0o700)
+            for name in (database.DB_NAME, f"{database.DB_NAME}-wal"):
+                shutil.copyfile(source / name, checked / name)  # copied while it is open, as a crash leaves them
+        finally:
+            writer.close()
+        before = files(checked)
+        conn = apsw.Connection(str(checked / database.DB_NAME), flags=apsw.SQLITE_OPEN_READONLY,
+                               vfs=database.READ_ONLY_VFS)
+        try:
+            conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+            (version,) = conn.execute("PRAGMA user_version").fetchone()
+        finally:
+            conn.close()
+        if version != 999:  # only the log holds 999: the check's own files read it
+            raise RuntimeError(f"the check's read-only files read version {version}, not the log's 999")
+        problem = data_folder.database_problem(checked)
+        if not problem or problem[0] != "newer":
+            raise RuntimeError(f"the check answered {problem}, not newer")
+        if files(checked) != before:
+            raise RuntimeError("the check changed the folder it read")
+    return {"answer": "newer"}
 
 
 def verify_model(path: Path) -> None:
@@ -528,6 +575,7 @@ def run(helper: Path, model: Path) -> dict:
         "reading_ceiling": check_reading_ceiling,
         "references": check_references,  # S1-14
         "skills": check_skills,  # S1-19c
+        "identity_in_place": check_identity_in_place,
         "embedding": lambda: check_embedding(helper, model),
         "ocr": check_ocr,
     }

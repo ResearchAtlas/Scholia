@@ -504,38 +504,50 @@ def test_a_chosen_folder_that_became_a_link_is_unsafe_whatever_it_leads_to(tmp_p
     assert seen[0]["data_folder_problem"] == "unsafe"  # the link is the problem, not what it leads to
 
 
-def test_the_log_is_read_from_an_owner_only_copy(tmp_path, monkeypatch):
-    import shutil
+def test_the_log_is_read_in_place_through_read_only_descriptors_only(tmp_path, monkeypatch):
+    # Reading the log never exposes the database to another account, even under a permissive umask: nothing is
+    # copied or made (tests/test_identity_check.py runs the check where any file write kills it), and only the
+    # database and its log are open while it reads, each read-only
+    import fcntl
     from backend.db import database
-    a_newer_scholia_database_in_its_log(tmp_path / "Other")
-    real_copy, modes = shutil.copyfile, []
+    folder = tmp_path / "Other"
+    a_newer_scholia_database_in_its_log(folder)
+    before = sorted((p.name, p.read_bytes(), mode(p), p.stat().st_mtime_ns) for p in folder.iterdir())
+    real, opened = database._usable_state, []
 
-    def copyfile(source, target):
-        real_copy(source, target)
-        modes.append(mode(Path(target)))
+    def reading(conn, latest):
+        try:
+            return real(conn, latest)
+        finally:  # the log is opened by the read
+            for fd in os.listdir("/dev/fd"):
+                try:
+                    named = fcntl.fcntl(int(fd), fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0].decode()
+                    access = fcntl.fcntl(int(fd), fcntl.F_GETFL) & os.O_ACCMODE
+                except OSError:  # the listing's own descriptor, closed by now
+                    continue
+                if Path(named).is_relative_to(os.path.realpath(folder)):
+                    opened.append((Path(named).name, access))
 
-    monkeypatch.setattr(database.shutil, "copyfile", copyfile)
-    umask = os.umask(0o022)  # permissive, so owner-only modes must come from the code
+    monkeypatch.setattr(database, "_usable_state", reading)
+    umask = os.umask(0o022)  # permissive, so nothing the read made could be owner-only by chance
     try:
-        assert data_folder.database_problem(tmp_path / "Other")[0] == "newer"
+        assert data_folder.database_problem(folder)[0] == "newer"
     finally:
         os.umask(umask)
-    assert modes == [0o600, 0o600]
+    assert sorted(opened) == [("scholia.sqlite3", os.O_RDONLY), ("scholia.sqlite3-wal", os.O_RDONLY)]  # no -shm
+    assert sorted((p.name, p.read_bytes(), mode(p), p.stat().st_mtime_ns) for p in folder.iterdir()) == before
 
 
-def test_a_database_whose_check_fails_is_logged_and_not_opened(tmp_path, monkeypatch, caplog):
-    import errno
-    from backend.db import database
-    a_newer_scholia_database_in_its_log(tmp_path / "Other")
-
-    def full(source, target):
-        raise OSError(errno.ENOSPC, f"No space left on device: {target}")
-
-    monkeypatch.setattr(database.shutil, "copyfile", full)
+@pytest.mark.skipif(os.getuid() == 0, reason="root reads any file")
+def test_a_database_whose_check_fails_is_logged_and_not_opened(tmp_path, caplog):
+    folder = tmp_path / "Other"
+    a_newer_scholia_database_in_its_log(folder)
+    (folder / "scholia.sqlite3-wal").chmod(0)  # the log cannot be opened: neither a crash nor damage
     caplog.set_level("WARNING", logger=data_folder.log.name)
-    assert data_folder.database_problem(tmp_path / "Other")[0] == "unchecked"  # fails closed
+    assert data_folder.database_problem(folder)[0] == "unchecked"  # fails closed
     assert [r.getMessage() for r in caplog.records] == [
-        f"the database in a chosen data folder could not be checked (OSError, errno {errno.ENOSPC})"]  # no path
+        "the database in a chosen data folder could not be checked (OSError, errno 5)"]
+    assert str(tmp_path) not in caplog.text  # no path
 
 
 @pytest.mark.asyncio

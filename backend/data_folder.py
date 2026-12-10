@@ -127,7 +127,7 @@ def file_system_type(path) -> str | None:
 def database_problem(folder):
     """("foreign", "newer" or "unchecked", why) when folder holds a scholia.sqlite3 that is another
     application's, Scholia's from a newer version, or one that could not be checked (it cannot be
-    read, or no private copy of it and its log could be made; logged), read without writing
+    read, or SQLite could not read it or its log for another reason; logged), read without writing
     anything there; None otherwise (none there, or a damaged one, which the app opens in its
     damaged-database mode, offering restore). The existing folder is checked first, as taking its
     lock would (UnsafeDataFolderError when another account could change it, or it, the database or

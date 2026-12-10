@@ -16,6 +16,32 @@ def test_sqlite_and_index_checks_pass_from_source():
     assert st.check_index()["sqlite_vec"] == st.SQLITE_VEC_VERSION
 
 
+def test_the_identity_check_reads_a_version_only_in_the_log_in_place_from_source(tmp_path, monkeypatch):
+    import tempfile
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # not the system's own temporary folder
+    assert st.check_identity_in_place() == {"answer": "newer"}
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_identity_check_fails_when_the_check_s_own_files_cannot_read_the_log(tmp_path, monkeypatch):
+    import tempfile
+
+    import apsw
+
+    from backend.db import database
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    opening = database._ReadOnlyFile.__init__
+
+    def without_the_log(self, name, flags):
+        if flags[0] & apsw.SQLITE_OPEN_WAL:
+            raise apsw.CantOpenError("as a build whose file objects fail would")
+        opening(self, name, flags)
+
+    monkeypatch.setattr(database._ReadOnlyFile, "__init__", without_the_log)
+    with pytest.raises(apsw.CantOpenError):
+        st.check_identity_in_place()
+
+
 def test_the_backend_check_runs_a_turn_from_source():
     assert st.check_backend() == {"turn": "succeeded"}
 
@@ -180,7 +206,8 @@ def test_every_check_runs_and_any_failure_fails_the_self_test(monkeypatch, tmp_p
         raise RuntimeError("no helper")
 
     for name in ("check_sqlite", "check_index", "check_backend", "check_interface", "check_encrypted_zip",
-                 "check_materials", "check_reading_ceiling", "check_ocr", "check_references", "check_skills"):
+                 "check_materials", "check_reading_ceiling", "check_ocr", "check_references", "check_skills",
+                 "check_identity_in_place"):
         monkeypatch.setattr(st, name, passing(name))
     monkeypatch.setattr(st, "check_embedding", failing)
     argv = ["--self-test", "--model", str(tmp_path / "m.gguf")]
@@ -189,7 +216,8 @@ def test_every_check_runs_and_any_failure_fails_the_self_test(monkeypatch, tmp_p
     assert result["ok"] is False
     assert result["checks"]["embedding"] == {"ok": False, "error": "RuntimeError: no helper"}
     assert result["checks"]["ocr"] == {"ok": True}
-    assert len(calls) == 11
+    assert result["checks"]["identity_in_place"] == {"ok": True}
+    assert len(calls) == 12
     monkeypatch.setattr(st, "check_embedding", passing("embedding"))
     assert st.main(argv) == 0
 

@@ -11,7 +11,7 @@ import logging
 import os
 import shutil
 import sqlite3
-import tempfile
+import stat
 import threading
 import time
 import uuid
@@ -19,6 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+import apsw
 
 from backend import whole_json as json
 from backend import APP_VERSION
@@ -40,6 +42,8 @@ BUSY_TIMEOUT_MS = 5000  # how long a connection waits for another's lock
 COPY_ATTEMPTS = 3  # a copy that settings or projects changed under is taken again, at most this often in all
 STOP_SECONDS = 3  # how long closing waits for a running backup to stop
 _PROGRESS_STEPS = 1000  # SQLite instructions between checks for a stop
+_LOG_READS = 3  # check_identity reads a database and its log at most this often before it answers
+READ_ONLY_VFS = "scholia-read-only"  # the check's file layer (_ReadOnlyFiles), by the name SQLite knows it
 
 _PRAGMAS = (
     "foreign_keys = ON",
@@ -702,26 +706,134 @@ def _is_damage(error):
 
 def check_identity(path, latest=len(MIGRATIONS)):
     """Check the database file at path as opening it would (see _usable_state), writing nothing
-    beside it: no lock, WAL or shared-memory file is made there. A write-ahead log left beside it
-    (after a crash) is read too, from an owner-only copy of both in a private temporary folder,
-    since it may hold the newest schema.
+    beside it: no lock, WAL or shared-memory file is made there, and nothing is copied anywhere. A
+    write-ahead log left beside it (after a crash) is read too, in place, through the check's own
+    read-only files (_ReadOnlyFiles), since it may hold the newest schema.
     Raises ForeignDatabaseError for another application's file, NewerDatabaseError for a newer
     schema, DatabaseDamagedError for a file SQLite reads as corrupt or not a database, and OSError
-    when it could not be checked: the file cannot be read, the copy cannot be made, or SQLite
-    failed for another reason (such as an I/O error)."""
+    when it could not be checked: the file cannot be read, or SQLite or the read-only files failed
+    for another reason (such as an I/O error)."""
     _refuse_event_loop()
     path = Path(path).resolve()
     path.open("rb").close()  # one this account cannot read is not checked, rather than taken for damaged
     wal = path.with_name(path.name + "-wal")
-    if wal.is_symlink() or not wal.is_file() or not wal.stat().st_size:
+    # SQLite takes a log beside a database file of one byte or less for stale, and reads the file alone
+    if wal.is_symlink() or not wal.is_file() or not wal.stat().st_size or path.stat().st_size <= 1:
         return _check_identity(path.as_uri() + "?mode=ro&immutable=1", latest)  # immutable: no log is read
-    # ponytail: copies the whole database (only when a crash left a log); link instead if that is too slow
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-        copy = Path(folder) / path.name
-        for source, target in ((path, copy), (wal, copy.with_name(copy.name + "-wal"))):
-            _create_private(target)  # owner-only, as the database it copies; copyfile keeps that mode
-            shutil.copyfile(source, target)
-        return _check_identity(copy.as_uri() + "?mode=ro", latest)
+    for read in range(1, _LOG_READS + 1):
+        try:
+            return _read_with_log(path, latest)
+        except (ForeignDatabaseError, NewerDatabaseError):
+            raise
+        except (apsw.CorruptError, apsw.NotADBError, apsw.IOError, OSError) as error:
+            if read < _LOG_READS:
+                continue  # a running instance may have written under this read: it is made again
+            if isinstance(error, OSError):  # raised by the read-only files' own calls: its type and errno kept
+                raise
+            if isinstance(error, apsw.IOError):
+                raise OSError(errno.EIO, "the database could not be checked") from error
+            raise DatabaseDamagedError(f"the file cannot be read as a database: {error}") from error
+        except Exception as error:  # any other failure, of SQLite's or of the read-only files' own code
+            raise OSError(errno.EIO, "the database could not be checked") from error
+
+
+def _read_with_log(path, latest):
+    """One read of the database at path and its log, in place, on a new connection through _ReadOnlyFiles."""
+    conn = apsw.Connection(str(path), flags=apsw.SQLITE_OPEN_READONLY, vfs=READ_ONLY_VFS)
+    try:
+        conn.execute("PRAGMA locking_mode = EXCLUSIVE")  # before the first read: the log's index in memory, no -shm
+        _usable_state(conn, latest)
+    finally:
+        close_connection(conn)
+
+
+class _ReadOnlyFile:
+    """A file the identity check reads: opened by this code read-only, never made, never followed through a link
+    and never waited on, a regular file only; then only read and measured. A write and a truncation are refused, no
+    file control is carried out, and locks and syncs do nothing."""
+
+    def __init__(self, name, flags):
+        if name is None or not flags[0] & (apsw.SQLITE_OPEN_MAIN_DB | apsw.SQLITE_OPEN_WAL) \
+                or flags[0] & apsw.SQLITE_OPEN_DELETEONCLOSE:
+            raise apsw.CantOpenError("the check opens the database and its log, and nothing else")
+        name = name.filename() if isinstance(name, apsw.URIFilename) else name
+        try:
+            self._fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as error:
+            raise apsw.CantOpenError(f"not opened (errno {error.errno})") from None
+        if not stat.S_ISREG(os.fstat(self._fd).st_mode):
+            os.close(self._fd)
+            raise apsw.CantOpenError("not a regular file")
+        flags[1] = flags[0] & ~(apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE) | apsw.SQLITE_OPEN_READONLY
+
+    def xRead(self, amount, offset):
+        data = os.pread(self._fd, amount, offset)
+        while len(data) < amount and (more := os.pread(self._fd, amount - len(data), offset + len(data))):
+            data += more
+        return data  # short only at the end of the file: APSW fills the rest with zeros and tells SQLite, as its own
+
+    def xFileSize(self):
+        return os.fstat(self._fd).st_size
+
+    def xClose(self):
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def xLock(self, level):
+        pass
+
+    def xUnlock(self, level):
+        pass
+
+    def xCheckReservedLock(self):
+        return False
+
+    def xSync(self, flags):
+        pass
+
+    def xFileControl(self, op, ptr):
+        return False  # not carried out: SQLite takes its defaults
+
+    def xSectorSize(self):
+        return 4096
+
+    def xDeviceCharacteristics(self):
+        return 0
+
+    def xWrite(self, data, offset):
+        raise apsw.ReadOnlyError("the check writes nothing")
+
+    def xTruncate(self, size):
+        raise apsw.ReadOnlyError("the check writes nothing")
+
+
+class _ReadOnlyFiles(apsw.VFS):
+    """The identity check's file layer: SQLite's unix-none layer (which takes no lock) with _ReadOnlyFile for its
+    files, every removal refused and no rollback journal ever there. Every system call on the folder's files is
+    then this module's own: os.open (read-only), os.fstat, os.pread, os.close and os.lstat."""
+
+    def __init__(self):
+        super().__init__(READ_ONLY_VFS, "unix-none")
+
+    def xOpen(self, name, flags):
+        return _ReadOnlyFile(name, flags)
+
+    def xDelete(self, name, syncdir):
+        raise apsw.ReadOnlyError("the check removes nothing")
+
+    def xAccess(self, name, flags):
+        if name.endswith("-journal"):
+            return False  # as the copy the check once read: a rollback journal beside the database is not read
+        try:
+            found = os.lstat(name)
+        except OSError:
+            return False
+        return stat.S_ISREG(found.st_mode) and found.st_size > 0  # as SQLite's own: an empty file is not there
+
+
+if READ_ONLY_VFS not in apsw.vfs_names():  # once for the process, a reload of this module included
+    _READ_ONLY_FILES = _ReadOnlyFiles()  # kept alive here: SQLite holds the layer only by a pointer
 
 
 def _check_identity(uri, latest):
