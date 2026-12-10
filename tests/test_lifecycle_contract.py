@@ -824,6 +824,35 @@ async def test_a_stop_in_its_record_that_it_has_not_heard_leaves_its_final_write
     held_or_finished(watches)
 
 
+async def test_a_stop_committed_as_the_offer_asks_its_question_ends_it_cancelled_for_the_stop(tmp_path):
+    """L2: a Stop that commits just before the model offer writes its question, so the question is refused
+    (asks.raise_ask asks for no run with a reason recorded): the offer ends cancelled, researcher, never failed. The
+    offer takes a refused question for its revoked ending, which its final write reads as the Stop's
+    (Harness._finish_local)."""
+    driver, watches = driver_of("model_offer"), []
+    async with launched(driver, tmp_path, watches) as (client, watch):
+        await driver.setup(client)
+        db = client.state["db"]
+        real = db.write
+
+        def write(fn, committed=None):  # the Stop commits just before the offer's question is written
+            if fn.__qualname__.endswith("_offer_run.<locals>.again"):
+                real(lambda conn: conn.execute("UPDATE runs SET cancel_reason = 'researcher' WHERE workflow ="
+                                               " 'model_offer' AND status = 'running' AND cancel_reason IS NULL"))
+            return real(fn, committed)
+        db.write = write
+        await lifecycle_drivers.added(client, driver.project, lifecycle_drivers.WAGES)
+        deadline = asyncio.get_running_loop().time() + 15
+        while not (found := await rows(client, "SELECT id FROM runs WHERE workflow = 'model_offer'")):
+            assert asyncio.get_running_loop().time() < deadline, "no offer was recorded"
+            await asyncio.sleep(0.02)
+        [(run_id,)] = found
+        await ended(client, run_id)
+        assert await record(client, run_id) == [("cancelled", "researcher")]
+        await through(client, watch, "model_offer", run_id)
+    held_or_finished(watches)
+
+
 async def gone(client, owner):
     table, _ = KINDS[owner.kind]
     return await rows(client, f"SELECT count(*) FROM {table} WHERE id = ?", owner.object_id) == [(0,)]
