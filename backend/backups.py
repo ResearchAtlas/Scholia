@@ -1805,7 +1805,7 @@ def _destination(text, data_dir):
     path = Path(text)
     if not path.is_absolute():
         raise BackupError(400, "invalid_destination", "Choose a folder by its full path")
-    with _file_errors(400, "destination_not_writable", "Scholia cannot write to that folder"):
+    try:
         if not path.is_dir():
             raise BackupError(400, "destination_not_found", "The destination folder does not exist")
         resolved = path.resolve(strict=True)  # a link it cannot read raises, never left unresolved
@@ -1815,6 +1815,9 @@ def _destination(text, data_dir):
         if any(_holds_database(folder) for folder in folders):
             raise BackupError(400, "destination_in_other_data_folder",
                               "That folder is, or is inside, a folder that holds a file named scholia.sqlite3")
+    except OSError as error:  # every one, a full disk's errno too (not _file_errors' disk_full): one answer
+        log.warning("a destination could not be checked (%s, errno %s)", type(error).__name__, error.errno)
+        raise BackupError(400, "destination_not_writable", "Scholia cannot write to that folder") from None
     return resolved
 
 

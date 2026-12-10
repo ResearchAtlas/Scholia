@@ -5,6 +5,7 @@ said it was saved. What the check cannot read is refused, never admitted, and th
 backups lock."""
 
 import asyncio
+import errno
 import json
 import os
 import unicodedata
@@ -154,13 +155,14 @@ def test_what_the_rule_for_other_data_folders_cannot_see_is_admitted(tmp_path):
     assert answer(named / DB_NAME / "sub", data) is None
 
 
-def failing(monkeypatch, name, fails):
-    """os.<name> raising PermissionError for each path fails(path) is true for; every other call as it was."""
+def failing(monkeypatch, name, fails, code=errno.EACCES):
+    """os.<name> raising OSError code (PermissionError by default) for each path fails(path) is true for; every other
+    call as it was."""
     real = getattr(os, name)
 
     def call(path, *args, **kwargs):
         if fails(os.fspath(path)):
-            raise PermissionError(13, "Permission denied", os.fspath(path))
+            raise OSError(code, os.strerror(code), os.fspath(path))
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(os, name, call)
@@ -177,6 +179,38 @@ def test_a_check_that_cannot_stat_refuses_an_otherwise_admissible_folder(tmp_pat
                                   "the data folder": lambda path: path == str(data),
                                   "the database's name": lambda path: os.path.basename(path) == DB_NAME}[where])
     assert answer(outside, data) == UNREADABLE
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT], ids=["ENOSPC", "EDQUOT"])
+def test_a_full_disks_errno_inside_the_check_is_its_own_refusal_not_disk_full(tmp_path, monkeypatch, code):
+    data, outside = tmp_path / "data", tmp_path / "chosen"
+    a_data_folder(data)
+    outside.mkdir()
+    above = tmp_path.resolve()
+    failing(monkeypatch, "stat", lambda path: path == str(above), code)  # injected: no stat is known to give these
+    assert answer(outside, data) == UNREADABLE
+
+
+def test_a_folder_above_reporting_the_data_folders_inode_on_another_device_is_admitted(tmp_path, monkeypatch):
+    """Injected stat results: inode numbers repeat across volumes, so only device and inode together are the data
+    folder."""
+    data, outside = tmp_path / "data", tmp_path / "chosen"
+    a_data_folder(data)
+    outside.mkdir()
+    above, real = tmp_path.resolve(), os.stat
+    own = real(data)
+
+    def stat(path, *args, **kwargs):
+        info = real(path, *args, **kwargs)
+        if os.fspath(path) != str(above):
+            return info
+        fields = list(info)
+        fields[1], fields[2] = own.st_ino, own.st_dev + 1  # st_ino, st_dev
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "stat", stat)
+    assert os.stat(above).st_ino == own.st_ino and os.stat(above).st_dev != own.st_dev
+    assert answer(outside, data) is None
 
 
 def test_a_link_on_the_way_that_cannot_be_read_refuses(tmp_path, monkeypatch):
