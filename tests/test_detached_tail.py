@@ -1525,14 +1525,14 @@ async def test_a_restore_refused_while_the_answers_commit_records_its_runs_leave
 
 def failing_starts(monkeypatch, *numbers):
     """asyncio.create_task fails for the background runs' tasks numbered in numbers (1 for the first asked for from
-    here on), its coroutine closed so none is left unawaited: the run ids asked for, in order."""
+    here on), as a real failure does, its coroutine left to the caller: one the product does not close is reported
+    never awaited, an error under -W error. The run ids asked for, in order."""
     real, asked = asyncio.create_task, []
 
     def create_task(coro, *args, **kwargs):
         if getattr(coro, "cr_code", None) is not None and coro.cr_code.co_name == "_background":
             asked.append(coro.cr_frame.f_locals["active"].run_id)
             if len(asked) in numbers:
-                coro.close()
                 raise RuntimeError("its task could not be created")
         return real(coro, *args, **kwargs)
     monkeypatch.setattr(asyncio, "create_task", create_task)

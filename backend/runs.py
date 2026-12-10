@@ -1259,9 +1259,11 @@ class Harness:
             for active in held:
                 self._request_cancel(active, "shutdown")  # one held after the shutdown asked its runs to stop too
         for active in held:  # not start_follows: one failure there leaves the runs after it unasked
+            background = self._background(active)
             try:
-                active.task = asyncio.create_task(self._background(active))
+                active.task = asyncio.create_task(background)
             except Exception as error:  # the answer is saved, whatever starting this run raised
+                background.close()  # it will never run: closed, so it is not left unawaited
                 log.error("a run the answer recorded did not start (%s at %s)", type(error).__name__, _where(error))
         started = [active.task for active in held if active.task is not None]
         if closing and started:
@@ -2735,9 +2737,11 @@ class Harness:
         for (run_id,) in rows:
             active = self.registry.add_background(run_id)
             if active is not None:
+                background = self._background(active)
                 try:
-                    active.task = asyncio.create_task(self._background(active))
+                    active.task = asyncio.create_task(background)
                 except Exception as error:  # the runs after it still start
+                    background.close()  # it will never run: closed, so it is not left unawaited
                     log.error("a background run did not start (%s at %s)", type(error).__name__, _where(error))
         asks, self.asks_after_kick = self.asks_after_kick, {}  # taken after its runs: each asked again, detached
         for ask in asks.values():
