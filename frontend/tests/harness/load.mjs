@@ -55,18 +55,23 @@ const stubs = {
   },
 };
 
-export async function loader() {
+// extra: one more Vite plugin, for a test of the loading itself (tests/harness_load.test.mjs delays a transform)
+export async function loader(extra) {
   const server = await createServer({
-    root, configFile: false, appType: 'custom', logLevel: 'silent', plugins: [stubs],
+    root, configFile: false, appType: 'custom', logLevel: 'silent', plugins: [stubs, extra],
     esbuild: { jsx: 'automatic' }, ssr: { noExternal: true },
     server: { middlewareMode: true, ws: false, watch: null, hmr: false }, optimizeDeps: { noDiscovery: true, include: [] },
   });
   return {
     async fresh() {
       server.moduleGraph.invalidateAll();
-      const [{ Library }, library, { mount, jsx }] = await Promise.all([
-        server.ssrLoadModule('/src/components/Library.jsx'), server.ssrLoadModule('/src/library.js'),
-        server.ssrLoadModule(standin)]);
+      // One after the other: a module whose transform was still running when a second import of it under another URL
+      // reached it was evaluated twice (the stand-in, imported here by its path and by Library.jsx as react), mount from
+      // one copy and the components' hooks from the other. Once Library.jsx has loaded, library.js and the stand-in are
+      // transformed in this graph, so the two loads after it are given the instances it imported (tests/harness_load.test.mjs).
+      const { Library } = await server.ssrLoadModule('/src/components/Library.jsx');
+      const library = await server.ssrLoadModule('/src/library.js');
+      const { mount, jsx } = await server.ssrLoadModule(standin);
       return { Library, library, mount, jsx };
     },
     // another component's module, in the graph fresh() made: its stores are that graph's
