@@ -174,7 +174,8 @@ def test_a_backup_an_earlier_build_ran_in_is_refused_untouched_and_a_copy_of_it_
 # Folders inside another data folder that are not finished backups
 
 
-@pytest.mark.parametrize("where", ["backups/New", "backups/.staging/New", "backups/damaged/New", "projects/<id>/New"])
+@pytest.mark.parametrize("where", ["New", "backups/New", "backups/.staging/New", "backups/damaged/New",
+                                   "projects/<id>/New"])
 def test_a_folder_not_made_yet_inside_another_data_folder_is_refused_and_never_made(tmp_path, where):
     default, owner = tmp_path / "Scholia", tmp_path / "Owner"
     generation_of(owner, "daily")
