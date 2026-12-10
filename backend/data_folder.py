@@ -6,6 +6,8 @@ the desktop entry reads it before it opens anything else. It is never inside the
 which may be the refused one (synced, or a link). A data folder inside iCloud Drive, a File Provider sync folder
 (~/Library/CloudStorage: OneDrive, Dropbox, Google Drive and others), ~/Dropbox, or on a network
 file system is refused (synced): syncing copies a live database file by file and can corrupt it.
+So is a folder inside another data folder (inside), whose upkeep (its backups' retention and purge, a
+project's deletion, a restore) can remove it with the work in it.
 The desktop entry then serves only limited_app, which says why (the interface's data-folder
 screen, S2) and records another place for the next launch.
 """
@@ -125,7 +127,8 @@ def file_system_type(path) -> str | None:
 
 
 def database_problem(folder):
-    """("foreign", "newer" or "unchecked", why) when folder holds a scholia.sqlite3 that is another
+    """("inside", why) when folder lies inside another data folder (see _inside_data_folder); ("foreign", "newer"
+    or "unchecked", why) when folder holds a scholia.sqlite3 that is another
     application's, Scholia's from a newer version, or one that could not be checked (it cannot be
     read, or no private copy of it and its log could be made; logged), read without writing
     anything there; None otherwise (none there, or a damaged one, which the app opens in its
@@ -137,6 +140,9 @@ def database_problem(folder):
     if os.path.islink(folder):
         raise UnsafeDataFolderError("Scholia will not open its data folder: the folder itself is a link")
     _check_folder(folder, os.getuid())
+    held = _inside_data_folder(folder)
+    if held:
+        return held
     path = folder / DB_NAME
     if path.is_symlink() or path.with_name(DB_NAME + "-wal").is_symlink():
         raise UnsafeDataFolderError("Scholia will not open its data folder: its database or its log is a link")
@@ -159,6 +165,21 @@ def database_problem(folder):
     return None
 
 
+def _inside_data_folder(folder):
+    """("inside", why) when a folder above folder holds a scholia.sqlite3, so folder lies inside another
+    data folder, whose upkeep can remove it; None otherwise. Each folder above is looked at in the file
+    system, for the path as written and with links followed; folder itself need not exist yet. A folder
+    above that cannot be looked at raises, as the ancestor checks do."""
+    for place in {Path(os.path.abspath(folder)), Path(os.path.realpath(folder))}:
+        for above in place.parents:
+            try:
+                os.lstat(above / DB_NAME)
+            except FileNotFoundError:
+                continue
+            return "inside", "it is inside a folder that holds Scholia's data"
+    return None
+
+
 class FolderRefused(ValueError):
     """A place that cannot hold the data folder; code is stable for the interface."""
 
@@ -169,7 +190,8 @@ class FolderRefused(ValueError):
 
 def choose(default, path, *, home=None, fs_type=None) -> Path:
     """Record path as the data folder for the next launch, after checking it as the desktop entry
-    will: an absolute path, not synced or on a network, a folder (made here, owner-only, under an
+    will: an absolute path, not synced or on a network, not inside another data folder (checked before
+    it is made), a folder (made here, owner-only, under an
     existing one) of this account's that it can write in and no other account can change, and empty
     or holding Scholia's data already
     (the next launch narrows everything in it to owner-only). Choosing the default removes the record.
@@ -185,6 +207,9 @@ def choose(default, path, *, home=None, fs_type=None) -> Path:
     _check_ancestors(path)
     if not path.parent.is_dir():
         raise FolderRefused("data_folder_not_found", "The folder above it does not exist")
+    held = _inside_data_folder(path)  # before the folder is made: one inside another data folder is never made
+    if held:
+        raise FolderRefused(f"data_folder_{held[0]}", f"Scholia cannot use that folder: {held[1]}")
     existing = path.is_dir() and not path.is_symlink()
     # A default folder that is a link is refused at launch, so the folder it leads to is recorded instead.
     is_default = not default.is_symlink() and (
@@ -258,7 +283,7 @@ class Chosen(BaseModel):
 
 def limited_app(default, data_dir, problem, reason, *, origin, session, frontend_dir=None):
     """The app the desktop entry serves when it will not open the data folder: the interface,
-    /api/health saying why (data_folder_problem: "synced", "unsafe", "missing", "foreign",
+    /api/health saying why (data_folder_problem: "synced", "unsafe", "missing", "inside", "foreign",
     "newer" or "unchecked"), and
     POST /api/data-folder to choose another place, used from the next launch. It opens nothing
     in the data folder. The interface's first reads of setup and settings get neutral answers
