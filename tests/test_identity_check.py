@@ -282,13 +282,21 @@ def answer(path):
     return None
 
 
-def answered_in_time(path, seconds=10):
-    """answer(path) from a thread that may never end (a check that waits on a FIFO), waited for seconds."""
+def in_time(call, seconds=10):
+    """call() from a thread that may never end (an open that waits on a FIFO), waited for seconds: its result, or
+    the exception it raised."""
     found = []
-    checking = threading.Thread(target=lambda: found.append(answer(path)), daemon=True)
-    checking.start()
-    checking.join(seconds)
-    assert not checking.is_alive(), f"the check did not answer within {seconds} s"
+
+    def calling():
+        try:
+            found.append(call())
+        except Exception as error:
+            found.append(error)
+
+    thread = threading.Thread(target=calling, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert not thread.is_alive(), f"no answer within {seconds} s"
     return found[0]
 
 
@@ -331,9 +339,10 @@ def test_the_check_answers_what_is_left_beside_the_database_and_changes_nothing_
     monkeypatch.setattr(tempfile, "tempdir", str(temporary))
     folder = tmp_path / "Research"
     left(folder)
-    before = snapshot(tmp_path)
-    assert answered_in_time(folder / DB_NAME) == expected
+    before, descriptors = snapshot(tmp_path), _descriptors()
+    assert in_time(lambda: answer(folder / DB_NAME)) == expected
     assert snapshot(tmp_path) == before  # nothing there changed, and nothing was made anywhere under the test's folder
+    assert _descriptors() == descriptors  # nothing left open
 
 
 def _descriptors():
@@ -370,8 +379,7 @@ def test_the_check_s_own_files_open_only_a_regular_file_read_only_and_change_not
                (str(folder / "fifo"), apsw.SQLITE_OPEN_WAL),  # never waited on
                (str(folder / "inside"), apsw.SQLITE_OPEN_WAL), (str(folder / "link"), apsw.SQLITE_OPEN_MAIN_DB)]
     for name, kind in refused:
-        with pytest.raises(apsw.CantOpenError):
-            database._ReadOnlyFile(name, [kind | asked, 0])
+        assert isinstance(in_time(lambda: database._ReadOnlyFile(name, [kind | asked, 0])), apsw.CantOpenError), name
     with pytest.raises(apsw.ReadOnlyError):
         database._READ_ONLY_FILES.xDelete(str(log), False)
     assert snapshot(tmp_path) == before and _descriptors() == descriptors  # changed nothing, left nothing open
