@@ -1523,6 +1523,28 @@ async def test_every_ending_of_a_background_run_settles_what_it_left_open(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_an_ending_settles_every_reservation_its_run_left_open(tmp_path):
+    # Two reservations a title run left open (steps 6 and 7), as two endings that failed earlier in this launch leave
+    # them: the run's own ending (rule 4, its attempts used up) settles both at their estimates, not one.
+    from scholia_app import background_idle, send
+    from test_detached_tail import seed_title_run
+    async with await _app(tmp_path) as client:
+        harness = client.state["harness"]
+        conversation, project = await _conversation(client)
+        await send(client, conversation)
+        await background_idle(client)
+        run_id = await seed_title_run(client, conversation, attempts=2)
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.executemany(
+            "INSERT INTO budget_reservations (id, run_id, step_seq, project_id, estimate_usd) VALUES (?, ?, ?, ?, 0.05)",
+            [(new_id(), run_id, step, project) for step in (6, 7)]))
+        await harness.kick_background()
+        await _ended_run(harness, run_id)
+        assert await _rows(client, "SELECT step_seq, status, basis, settled_usd FROM budget_reservations WHERE run_id = ?"
+                                   " ORDER BY step_seq", run_id) == [(6, "settled", "estimated", 0.05),
+                                                                     (7, "settled", "estimated", 0.05)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sent", [False, True], ids=["unsent", "sent"])
 async def test_a_cancel_during_a_call_closes_it_as_it_went_and_settles_what_was_left_open_at_its_estimate(tmp_path, sent):
     # A title run at its call, with a $0.05 reservation an earlier ending left open. A Cancel's ending closes the call in
