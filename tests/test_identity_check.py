@@ -530,3 +530,116 @@ def test_the_check_s_file_layer_is_registered_once_and_serves_checks_at_once(tmp
     for thread in threads:
         thread.join(20)
     assert answers == ["newer", "newer"]
+
+
+def _read_only_files_opened_while_reading(monkeypatch, folder):
+    """Record, while the check reads, the descriptors this process has open on files in folder: (name, access mode)."""
+    import fcntl
+    real, opened = database._usable_state, []
+
+    def reading(conn, latest):
+        try:
+            return real(conn, latest)
+        finally:  # the log is opened by the read
+            for fd in os.listdir("/dev/fd"):
+                try:
+                    named = fcntl.fcntl(int(fd), fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0].decode()
+                    access = fcntl.fcntl(int(fd), fcntl.F_GETFL) & os.O_ACCMODE
+                except OSError:  # the listing's own descriptor, closed by now
+                    continue
+                if Path(named).is_relative_to(os.path.realpath(folder)):
+                    opened.append((Path(named).name, access))
+
+    monkeypatch.setattr(database, "_usable_state", reading)
+    return opened
+
+
+HOLDER = r"""
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("PRAGMA wal_autocheckpoint = 0")
+conn.execute("PRAGMA user_version = 999")
+conn.execute("BEGIN IMMEDIATE")  # a write in progress: its locks held, in the database and its shared-memory index
+conn.execute("PRAGMA user_version = 1000")
+print("held", flush=True)
+sys.stdin.readline()
+conn.execute("COMMIT")
+print(conn.execute("PRAGMA integrity_check").fetchone()[0], flush=True)
+"""
+
+
+def test_a_database_another_process_holds_mid_write_is_read_without_its_shm_and_the_writer_commits_after(
+        tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    this_versions_database(folder)
+    with allow_subprocess(sys.executable):  # the writer opens no connection but its database
+        holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(folder / DB_NAME)], cwd=ROOT,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**os.environ, "TMPDIR": str(tmp_path)})
+    try:
+        assert holder.stdout.readline() == b"held\n"
+        assert (folder / f"{DB_NAME}-shm").exists()  # the writer's shared-memory index, in use
+        opened = _read_only_files_opened_while_reading(monkeypatch, folder)
+        assert in_time(lambda: answer(folder / DB_NAME)) == "newer"  # its committed 999; the write in progress unseen
+        # Its own files only, read-only: the index the writer uses is neither opened nor locked by the check
+        assert sorted(opened) == [(DB_NAME, os.O_RDONLY), (f"{DB_NAME}-wal", os.O_RDONLY)]
+        holder.stdin.write(b"commit\n")
+        holder.stdin.flush()
+        assert holder.stdout.readline() == b"ok\n"  # the writer was not disturbed
+    finally:
+        holder.kill()
+        holder.wait(10)
+
+
+def test_the_check_asks_sqlite_for_a_read_only_connection(tmp_path, monkeypatch):
+    # Each file also tells SQLite it is read-only (see the file layer's own test); this pins the connection's request
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    asked, real = [], database._ReadOnlyFile
+
+    class Asked(real):
+        def __init__(self, name, flags):
+            asked.append(flags[0])
+            super().__init__(name, flags)
+
+    monkeypatch.setattr(database, "_ReadOnlyFile", Asked)
+    assert answer(folder / DB_NAME) == "newer"
+    main = [flags for flags in asked if flags & apsw.SQLITE_OPEN_MAIN_DB]
+    assert main and all(flags & apsw.SQLITE_OPEN_READONLY
+                        and not flags & (apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE) for flags in main)
+
+
+def test_a_file_the_check_opened_but_could_not_measure_is_closed(tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    descriptors = _descriptors()
+
+    def failing(fd):
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(database.os, "fstat", failing)
+        found = answer(folder / DB_NAME)
+    assert found == "unchecked" and _descriptors() == descriptors  # at each of the three reads, nothing left open
+
+
+def test_a_database_path_over_512_bytes_beside_a_log_is_not_checked_and_a_launch_cannot_open_it_either(tmp_path):
+    # A known limit: SQLite's file layers take paths of up to 512 bytes. The copy the check once read had a short path
+    # in the temporary folder, so such a database was accepted; Python's sqlite3, which the app opens it with, refuses
+    # it as well, so no launch could open it.
+    source, folder = tmp_path / "source", tmp_path / ("a" * 200) / ("b" * 200)
+    this_versions_database(source)
+    writer = sqlite3.connect(source / DB_NAME)
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    writer.execute("CREATE TABLE notes (text TEXT)")  # this version's database, with a write left in its log
+    writer.commit()
+    folder.mkdir(parents=True)
+    for name in (DB_NAME, f"{DB_NAME}-wal"):
+        shutil.copyfile(source / name, folder / name)  # copied while it is open, as a crash leaves them
+    writer.close()
+    path = (folder / DB_NAME).resolve()
+    assert len(os.fsencode(path)) > 512
+    before = snapshot(tmp_path)
+    assert answer(path) == "unchecked"
+    assert snapshot(tmp_path) == before
+    with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
+        sqlite3.connect(path).execute("SELECT 1 FROM sqlite_schema").fetchall()
