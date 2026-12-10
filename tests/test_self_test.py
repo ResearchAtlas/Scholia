@@ -88,7 +88,7 @@ def test_the_identity_check_leaves_no_descriptor_when_a_file_cannot_be_measured_
     import os
     import tempfile
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    real, measured = os.fstat, set()
+    real, real_close, measured = os.fstat, os.close, set()
 
     def measuring(fd):  # a database's or a log's descriptor the check opened (non-blocking) fails its second measure
         named = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0]
@@ -98,8 +98,13 @@ def test_the_identity_check_leaves_no_descriptor_when_a_file_cannot_be_measured_
             measured.add(fd)
         return real(fd)
 
+    def closing(fd):  # a number closed and opened again is another descriptor
+        measured.discard(fd)
+        return real_close(fd)
+
     descriptors = sorted(os.listdir("/dev/fd"))
     monkeypatch.setattr(os, "fstat", measuring)
+    monkeypatch.setattr(os, "close", closing)
     with pytest.raises(RuntimeError):
         st.check_identity_in_place()
     monkeypatch.undo()
