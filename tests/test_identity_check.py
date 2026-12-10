@@ -359,11 +359,16 @@ def test_the_check_s_own_files_open_only_a_regular_file_read_only_and_change_not
     os.mkfifo(folder / "fifo")
     (folder / "inside").mkdir()
     os.symlink(folder / DB_NAME, folder / "link")
-    asked = apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE
+    (folder / f"{DB_NAME}-journal").write_bytes(bytes.fromhex("d9d505f920a163d7"))  # a rollback journal's header
+    layer, asked = database._READ_ONLY_FILES, apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE
     before, descriptors = snapshot(tmp_path), _descriptors()
 
+    there = {name: layer.xAccess(str(folder / name), apsw.SQLITE_ACCESS_EXISTS)
+             for name in (DB_NAME, f"{DB_NAME}-wal", f"{DB_NAME}-journal", "fifo", "inside", "link", "missing")}
+    assert there == {DB_NAME: True, f"{DB_NAME}-wal": False, f"{DB_NAME}-journal": False, "fifo": False,
+                     "inside": False, "link": False, "missing": False}  # only a regular file with bytes, no journal
     flags = [apsw.SQLITE_OPEN_WAL | asked, 0]  # a log emptied by a running instance after the check found it
-    opened = database._ReadOnlyFile(str(log), flags)
+    opened = layer.xOpen(str(log), flags)
     assert (opened.xRead(100, 0), opened.xFileSize()) == (b"", 0)
     assert flags[1] & apsw.SQLITE_OPEN_READONLY and not flags[1] & asked  # SQLite is told it is read-only
     with pytest.raises(apsw.ReadOnlyError):
@@ -379,9 +384,9 @@ def test_the_check_s_own_files_open_only_a_regular_file_read_only_and_change_not
                (str(folder / "fifo"), apsw.SQLITE_OPEN_WAL),  # never waited on
                (str(folder / "inside"), apsw.SQLITE_OPEN_WAL), (str(folder / "link"), apsw.SQLITE_OPEN_MAIN_DB)]
     for name, kind in refused:
-        assert isinstance(in_time(lambda: database._ReadOnlyFile(name, [kind | asked, 0])), apsw.CantOpenError), name
+        assert isinstance(in_time(lambda: layer.xOpen(name, [kind | asked, 0])), apsw.CantOpenError), name
     with pytest.raises(apsw.ReadOnlyError):
-        database._READ_ONLY_FILES.xDelete(str(log), False)
+        layer.xDelete(str(log), False)
     assert snapshot(tmp_path) == before and _descriptors() == descriptors  # changed nothing, left nothing open
 
 
@@ -491,6 +496,7 @@ import importlib, sys
 import apsw
 from backend.db import database
 
+held = apsw.Connection(sys.argv[1], flags=apsw.SQLITE_OPEN_READONLY, vfs=database.READ_ONLY_VFS)  # open meanwhile
 importlib.reload(database)
 importlib.reload(database)
 try:
