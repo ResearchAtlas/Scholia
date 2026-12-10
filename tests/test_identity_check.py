@@ -369,6 +369,7 @@ def test_the_check_s_own_files_open_only_a_regular_file_read_only_and_change_not
                      "inside": False, "link": False, "missing": False}  # only a regular file with bytes, no journal
     flags = [apsw.SQLITE_OPEN_WAL | asked, 0]  # a log emptied by a running instance after the check found it
     opened = layer.xOpen(str(log), flags)
+    assert stat.S_IMODE(log.stat().st_mode) == 0o644  # its mode as it was
     assert (opened.xRead(100, 0), opened.xFileSize()) == (b"", 0)
     assert flags[1] & apsw.SQLITE_OPEN_READONLY and not flags[1] & asked  # SQLite is told it is read-only
     with pytest.raises(apsw.ReadOnlyError):
