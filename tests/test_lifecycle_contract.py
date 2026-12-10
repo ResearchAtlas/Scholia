@@ -1240,8 +1240,9 @@ async def test_between_the_commit_and_the_start(name, event, tmp_path):
     """Once the answer's commit has recorded the run and before its task exists, the turn waiting on the event loop with
     the writer free: it reads running (L1); then its conversation is deleted (its row goes, nothing is recreated, L3),
     the project is made Local only or review-locked (cancelled, revoked, L4), or the project's budget is lowered to just
-    above what it has spent (the title fails; the extraction is cancelled at its limit). It sends nothing and applies
-    nothing, and a run left ends through its entry's path."""
+    above what it has spent (the title fails; the extraction is cancelled at its limit). It makes no model request (what
+    driver.calls counts: with the budget lowered, a cold extractor still lists its provider's endpoints, one GET with no
+    project text, before it is refused) and applies nothing, and a run left ends through its entry's path."""
     driver, watches = driver_of(name), []
     async with launched(driver, tmp_path, watches) as (client, watch):
         harness = client.state["harness"]
