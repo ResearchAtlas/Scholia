@@ -69,6 +69,8 @@ export async function loader(extra) {
       // reached it was evaluated twice (the stand-in, imported here by its path and by Library.jsx as react), mount from
       // one copy and the components' hooks from the other. Once Library.jsx has loaded, library.js and the stand-in are
       // transformed in this graph, so the two loads after it are given the instances it imported (tests/harness_load.test.mjs).
+      // Calls of fresh() on one loader must not overlap either: a second call's invalidation between the first's loads
+      // would give the first the exports of two evaluations. Every caller awaits it before the next.
       const { Library } = await server.ssrLoadModule('/src/components/Library.jsx');
       const library = await server.ssrLoadModule('/src/library.js');
       const { mount, jsx } = await server.ssrLoadModule(standin);

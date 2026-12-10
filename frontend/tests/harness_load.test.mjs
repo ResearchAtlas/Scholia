@@ -1,7 +1,9 @@
 // The harness's fresh() (harness/load.mjs) when a transform is slow: a stand-in for React still being transformed when
 // the Library's own import of react reached it was evaluated twice, the test's mount from one copy and the Library's hooks
 // from the other (in CI: "Cannot read properties of null (reading 'index')"). The stand-in and library.js are each one
-// module per fresh(), and the Library draws.
+// module per fresh(), and the Library draws. The overlap is forced by a 200 ms transform, not by an event (no plugin hook
+// sees the second request for a module), so the test is one-sided: it cannot fail on the loader as it is, and a machine
+// slow enough to reach Library.jsx's import of react after 200 ms would let the earlier loader pass it.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +14,7 @@ const load = await loader({
   name: 'slow-transform',
   async transform(code, id) {
     if (!slow.includes(id)) return null;
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => setTimeout(resolve, 200));
     return `${code}\nglobalThis.evaluated.push(${JSON.stringify(id)});`;
   },
 });
