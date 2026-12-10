@@ -1177,11 +1177,21 @@ async def test_a_cancel_dropped_during_its_read_or_write_still_records_the_stop_
                 await read.wait()
             return await real_read(fn)
 
+        order, request_cancel = [], harness._request_cancel
+
         def write(fn, committed=None):  # the Cancel's write, as it is queued (behind the long write)
-            if "Harness.cancel" in fn.__qualname__:
-                writing.set()
-            return real_write(fn, committed)
-        harness._read, client.state["db"].write = held_read, write
+            if "Harness.cancel" not in fn.__qualname__:
+                return real_write(fn, committed)
+            writing.set()
+            written = real_write(fn, committed)
+            order.append("written")
+            return written
+
+        def asked(active, reason):  # the holder asked to stop, in order with the Cancel's write
+            if active.run_id == run_id:
+                order.append("asked")
+            request_cancel(active, reason)
+        harness._read, client.state["db"].write, harness._request_cancel = held_read, write, asked
         async with writer_busy(client) as go:
             cancel = asyncio.create_task(harness.cancel(run_id))
             if during == "its read":
@@ -1190,14 +1200,13 @@ async def test_a_cancel_dropped_during_its_read_or_write_still_records_the_stop_
                 assert await asyncio.to_thread(writing.wait, 10)
             await harness.kick_background()
             await wait_for(lambda: getattr(harness.registry.runs.get(run_id), "provider", None))
-            cancel.cancel()  # the request is dropped
-            await asyncio.sleep(0.05)
             held = harness.registry.runs[run_id]
-            assert not held.cancel_requested.is_set()  # the second look is still to come, after the write
+            cancel.cancel()  # the request is dropped
             read.set()
             go.set()
             with pytest.raises(asyncio.CancelledError):
                 await cancel
+            assert order == ["written", "asked"]  # the second look came after the write, not as the request dropped
             assert held.cancel_requested.is_set() and held.cancel_reason == "researcher"
         await background_idle(client)
         assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", run_id) == [
@@ -1274,7 +1283,7 @@ async def test_a_cancel_dropped_while_its_failing_write_waits_ends_cancelled_onc
     async with started(tmp_path / "data", MockProvider()) as client:
         harness = client.state["harness"]
         _, run_id = await unheld_title_run(client, attempts=0)
-        real, entered, go = harness._write, asyncio.Event(), asyncio.Event()
+        real, entered, go, refused = harness._write, asyncio.Event(), asyncio.Event(), []
 
         async def failing(fn):  # A's write of the Stop: held, then refused
             if "Harness.cancel" not in fn.__qualname__:
@@ -1282,6 +1291,7 @@ async def test_a_cancel_dropped_while_its_failing_write_waits_ends_cancelled_onc
             harness._write = real
             entered.set()
             await go.wait()
+            refused.append(True)
             raise sqlite3.OperationalError("disk I/O error")
         harness._write = failing
         a = asyncio.create_task(harness.cancel(run_id))
@@ -1293,6 +1303,7 @@ async def test_a_cancel_dropped_while_its_failing_write_waits_ends_cancelled_onc
         go.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(a, 10)
+        assert refused == [True]  # A waited for its write, which failed, rather than ending at once as it was dropped
         assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", run_id) == [
             ("running", "researcher")]
 
