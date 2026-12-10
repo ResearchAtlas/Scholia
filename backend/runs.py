@@ -2723,7 +2723,9 @@ class Harness:
 
     async def kick_background(self) -> None:
         """Start every background run that is running in the record but not in this process, but for
-        one tried again already (materials.retry_run): its retry does its work."""
+        one tried again already (materials.retry_run): its retry does its work. Each is started on its own, so one
+        whose task cannot be made costs that run alone: it stays held, with no task and with what it carries, and the
+        others start (as at the answer's commit, _start_answer_runs)."""
         if self.registry.closed:
             return
         self.kicked = True
@@ -2733,7 +2735,10 @@ class Harness:
         for (run_id,) in rows:
             active = self.registry.add_background(run_id)
             if active is not None:
-                active.task = asyncio.create_task(self._background(active))
+                try:
+                    active.task = asyncio.create_task(self._background(active))
+                except Exception as error:  # the runs after it still start
+                    log.error("a background run did not start (%s at %s)", type(error).__name__, _where(error))
         asks, self.asks_after_kick = self.asks_after_kick, {}  # taken after its runs: each asked again, detached
         for ask in asks.values():
             self._detach(ask())

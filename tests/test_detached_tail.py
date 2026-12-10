@@ -1690,6 +1690,37 @@ async def test_a_close_between_the_answers_commit_and_a_start_that_fails_sends_n
         assert (len(provider.titles), len(provider.extractions)) == (0, 1)
 
 
+@pytest.mark.parametrize("kick", ["resume", "launch"])
+async def test_a_kick_whose_first_start_fails_still_starts_the_other_run_once(tmp_path, monkeypatch, kick):
+    """A kick reads two background runs recorded running and held by nothing (merges of the General project with
+    nothing to merge, so each that starts ends failed at once), and the first one's task cannot be made: that run stays
+    held with no task, as it is left, and the other is still started, once (Harness.kick_background, each run on its
+    own), at a resume's kick and at a launch's."""
+    data, ids = tmp_path / "data", [new_id(), new_id()]
+
+    async def started_once(client, asked):
+        registry = client.state["harness"].registry
+        await wait_for(lambda: len(asked) == 2 and not registry.is_active(asked[1]))  # it ended, and was let go
+        assert sorted(asked) == sorted(ids)  # each asked for once
+        await held_with_no_task(client, asked[:1])
+        assert await rows(client, "SELECT status FROM runs WHERE id = ?", asked[1]) == [("failed",)]
+    async with started(data) as client:
+        harness = client.state["harness"]
+        assert await harness.shutdown() == 0  # none of them is held, as the resume or the next launch finds them
+        [(general,)] = await rows(client, "SELECT id FROM projects WHERE kind = 'general'")
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.executemany(
+            "INSERT INTO runs (id, project_id, kind, workflow, inputs) VALUES (?, ?, 'background', 'merge', '{}')",
+            [(run_id, general) for run_id in ids]))
+        if kick == "resume":
+            asked = failing_starts(monkeypatch, 1)
+            await harness.resume()
+            await started_once(client, asked)
+    if kick == "launch":
+        asked = failing_starts(monkeypatch, 1)
+        async with started(data, setup=False) as client:
+            await started_once(client, asked)
+
+
 async def test_a_cancel_whose_run_has_not_ended_within_the_wait_is_answered_cancelling(tmp_path, monkeypatch):
     """A Cancel of a title run at its call whose cancelled record is held up past the (shortened) wait: the record
     still says running, so the reply is cancelling; then it ends cancelled. Its cancelled write is held on the event
