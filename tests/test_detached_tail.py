@@ -1344,11 +1344,11 @@ async def test_a_cancel_whose_caller_caught_a_cancellation_before_is_not_dropped
         assert a.cancelling() == 1  # the earlier cancellation, still counted
 
 
-@pytest.mark.parametrize("meanwhile", ["another Cancel recorded the Stop", "the run ended"])
+@pytest.mark.parametrize("meanwhile", ["another Cancel recorded the Stop", "the run ended", "a tightening revoked it"])
 async def test_a_stop_whose_write_fails_once_it_needs_none_is_answered_as_the_run_reads(tmp_path, meanwhile):
-    """Between a Cancel's read (the Stop still to record) and its write, which fails, another Cancel records the Stop
-    or the run ends: the Stop needs no write of this Cancel's by then, so the reply is how the run reads, never
-    stop_not_recorded."""
+    """Between a Cancel's read (the Stop still to record) and its write, which fails, another Cancel records the Stop,
+    the run ends, or a tightening revokes it: the Stop needs no write of this Cancel's by then, so the reply is how the
+    run reads, never stop_not_recorded."""
     provider = MockProvider()
     async with started(tmp_path / "data", provider) as client:
         db = client.state["db"]
@@ -1357,9 +1357,11 @@ async def test_a_stop_whose_write_fails_once_it_needs_none_is_answered_as_the_ru
 
         def write(fn, committed=None):  # this Cancel's write: what came meanwhile commits first, then it fails
             if "Harness.cancel" in fn.__qualname__:
-                real(lambda conn: conn.execute(
-                    "UPDATE runs SET cancel_reason = 'researcher' WHERE id = ?" if meanwhile.startswith("another") else
-                    "UPDATE runs SET status = 'failed', finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                real(lambda conn: conn.execute({
+                    "another Cancel recorded the Stop": "UPDATE runs SET cancel_reason = 'researcher' WHERE id = ?",
+                    "the run ended": "UPDATE runs SET status = 'failed',"
+                                     " finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                    "a tightening revoked it": "UPDATE runs SET cancel_reason = 'revoked' WHERE id = ?"}[meanwhile],
                     (run_id,)))
 
                 def failing(conn):
@@ -1368,15 +1370,33 @@ async def test_a_stop_whose_write_fails_once_it_needs_none_is_answered_as_the_ru
             return real(fn, committed)
         db.write = write
         reply = await client.post(f"/api/runs/{run_id}/cancel")
-        assert (reply.status_code, reply.json()) == (200, {"run_id": run_id, "status": "interrupted" if meanwhile.startswith(
-            "another") else "failed"})
+        assert (reply.status_code, reply.json()) == (200, {"run_id": run_id, "status": "failed" if meanwhile.startswith(
+            "the run") else "interrupted"})
+
+
+async def test_a_tightening_between_a_stops_read_and_its_write_keeps_the_revocation(tmp_path):
+    """Between a Cancel's read (the Stop still to record) and its write, a tightening revokes the run: the write, whose
+    predicate wants no reason recorded yet, changes nothing, so the record keeps the revocation."""
+    async with started(tmp_path / "data", MockProvider()) as client:
+        db = client.state["db"]
+        _, run_id = await unheld_title_run(client, attempts=0)
+        real = db.write
+
+        def write(fn, committed=None):  # the tightening commits just before this Cancel's write
+            if "Harness.cancel" in fn.__qualname__:
+                real(lambda conn: conn.execute("UPDATE runs SET cancel_reason = 'revoked' WHERE id = ?", (run_id,)))
+            return real(fn, committed)
+        db.write = write
+        assert (await client.post(f"/api/runs/{run_id}/cancel")).json() == {"run_id": run_id, "status": "interrupted"}
+        assert await rows(client, "SELECT status, cancel_reason FROM runs WHERE id = ?", run_id) == [
+            ("running", "revoked")]
 
 
 @pytest.mark.parametrize("case", ["a turn held by nothing", "a child run held by nothing", "a run that has ended",
-                                  "no such run"])
+                                  "a run that ended interrupted", "no such run"])
 async def test_a_stop_with_nothing_to_record_takes_no_write_and_never_answers_that_it_could_not(tmp_path, case):
     """The recorded Stop is read first and written only for a run it is for. On a turn or a child run recorded running
-    and held by nothing, a run that has ended, or no such run, a Cancel takes no write: with the Stop's write set to
+    and held by nothing, a run that has ended (succeeded, or interrupted), or no such run, a Cancel takes no write: with the Stop's write set to
     fail and a long write holding the writer it is answered at once with how the run reads (a write would wait there,
     then fail as stop_not_recorded), and nothing is written in the run's record. A child run is written as S1-27 would
     write one (no backend module does yet), under its turn's workflow."""
@@ -1387,11 +1407,15 @@ async def test_a_stop_with_nothing_to_record_takes_no_write_and_never_answers_th
         await background_idle(client)
         run_id, reply = {"a turn held by nothing": (turn, "interrupted"), "a child run held by nothing": (new_id(),
                          "interrupted"), "a run that has ended": (await title_run(client), "succeeded"),
+                         "a run that ended interrupted": (await title_run(client), "interrupted"),
                          "no such run": (new_id(), None)}[case]
         if case == "a turn held by nothing":  # as a lost claim leaves it
             await asyncio.to_thread(db.write, lambda conn: conn.execute(
                 "UPDATE runs SET status = 'running', finished_at = NULL WHERE id = ?", (turn,)))
             harness.registry.finished.discard(turn)
+        elif case == "a run that ended interrupted":  # as a launch ends a run it does not start again
+            await asyncio.to_thread(db.write, lambda conn: conn.execute(
+                "UPDATE runs SET status = 'interrupted' WHERE id = ?", (run_id,)))
         elif case == "a child run held by nothing":
             await asyncio.to_thread(db.write, lambda conn: conn.execute(
                 "INSERT INTO runs (id, project_id, conversation_id, parent_run_id, kind, workflow)"
