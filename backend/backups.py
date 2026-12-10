@@ -1798,33 +1798,48 @@ def _pyzipper():
 def _destination(text, data_dir):
     """The folder a full backup or export goes to: absolute, existing, and outside every folder the app's own clean-up
     could empty. First this data folder, told by identity (device and inode) of the destination and of each folder
-    above it, so every spelling the file system takes for it is refused (another case or Unicode form, a firmlink, a
-    link); then any other folder that holds a file named scholia.sqlite3, another data folder (in that order, since an
-    automatic backup inside this one holds that file too). What the check cannot read refuses it, never admits it.
-    The request checks, and the run again once it holds backups_lock."""
+    above it, as resolved and as given, so every spelling the file system takes for it is refused (another case or
+    Unicode form, a firmlink, a link to it or a link inside it on the way); then any other folder that holds an entry
+    named scholia.sqlite3, another data folder (in that order, since an automatic backup inside this one holds that
+    file too). Last the destination is looked at again: one that changed while it was checked is refused. What the check
+    cannot read refuses it, never admits it. The request checks, and the run again once it holds backups_lock."""
     path = Path(text)
     if not path.is_absolute():
         raise BackupError(400, "invalid_destination", "Choose a folder by its full path")
     try:
-        if not path.is_dir():
-            raise BackupError(400, "destination_not_found", "The destination folder does not exist")
+        first = _folder(path)
         resolved = path.resolve(strict=True)  # a link it cannot read raises, never left unresolved
-        folders, data = (resolved, *resolved.parents), os.stat(data_dir)
+        folders, data = (resolved, *resolved.parents, path, *path.parents), os.stat(data_dir)
         if any(os.path.samestat(os.stat(folder), data) for folder in folders):
             raise BackupError(400, "destination_in_data_folder", "Choose a folder outside Scholia's data folder")
         if any(_holds_database(folder) for folder in folders):
             raise BackupError(400, "destination_in_other_data_folder",
                               "That folder is, or is inside, a folder that holds a file named scholia.sqlite3")
+        if not os.path.samestat(_folder(path), first) or path.resolve(strict=True) != resolved:
+            raise BackupError(400, "destination_not_writable", "Scholia cannot write to that folder")
     except OSError as error:  # every one, a full disk's errno too (not _file_errors' disk_full): one answer
         log.warning("a destination could not be checked (%s, errno %s)", type(error).__name__, error.errno)
         raise BackupError(400, "destination_not_writable", "Scholia cannot write to that folder") from None
     return resolved
 
 
-def _holds_database(folder):
-    """Whether folder holds a file named scholia.sqlite3: false only when there is none; any other error raises."""
+def _folder(path):
+    """The stat of the folder at path, or destination_not_found when nothing is there or it is not a folder (as a NUL
+    in the text always read); any other error raises."""
     try:
-        return stat.S_ISREG(os.stat(folder / DB_NAME).st_mode)
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        info = None
+    if info is None or not stat.S_ISDIR(info.st_mode):
+        raise BackupError(400, "destination_not_found", "The destination folder does not exist")
+    return info
+
+
+def _holds_database(folder):
+    """Whether folder holds an entry named scholia.sqlite3 that is not a folder (a file, a link to anything, a FIFO),
+    looked up without following a link: false only when there is none; any other error raises."""
+    try:
+        return not stat.S_ISDIR(os.lstat(folder / DB_NAME).st_mode)
     except FileNotFoundError:
         return False
 
