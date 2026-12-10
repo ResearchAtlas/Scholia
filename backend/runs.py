@@ -86,10 +86,11 @@ MODEL_CALL_SECONDS = 120  # one call's total bound, both attempts included
 MAX_MESSAGE_CHARS = 100_000
 BACKGROUND_ATTEMPTS = 2
 CANCEL_WAIT_SECONDS = 10  # how long a cancel request waits to report how the run ended
-# The background workflows whose Stop is not written into their record (Harness.cancel): no launch starts their work
-# again (an archive ends interrupted; an index run ends interrupted and its project gets a fresh run, or, when the index
-# cannot be opened, is started again only to end failed), so their Stop stays in memory, as before. Every other
-# workflow's is recorded, a new one's too (tests/test_lifecycle_census.py pins this to the contract).
+# The background workflows whose Stop is not written into their record (Harness.cancel): no launch carries such a run
+# on. A launch ends an index run left running interrupted and records a fresh run for its project (one whose index
+# cannot be opened is started again, only to end failed), and starts an archive again only to end it interrupted, its
+# passphrase having been held in memory only; so their Stop stays in memory, as before. Every other workflow's is
+# recorded, a new one's too (tests/test_lifecycle_census.py pins this to the contract).
 STOP_NOT_RECORDED = ("index", "full_backup", "project_export")
 # The run a Stop is recorded on (Harness.cancel): a background run still running whose record stops it for nothing yet, of
 # a kind a launch would start again. A row this does not match never comes to: no writer sets a run running again, takes
