@@ -1123,6 +1123,7 @@ class Harness:
             await claim.wanted.wait()
 
         ctx["turn_began"], ctx["waited"] = _clock(), 0.0  # its time limit runs from here, waiting left out (_reserve)
+        waiting = None  # the answer's runs started while the app closes: waited for once the stream has ended
         try:
             if claim.cancel_requested.is_set():  # stopped before it began
                 raise asyncio.CancelledError()
@@ -1192,7 +1193,7 @@ class Harness:
                     final, _ = await _through(self._ended(
                         claim, lambda conn: self._commit_answer(conn, claim, answer, ctx)))
                 finally:  # before any other write of the turn, which would mark it finished too
-                    await self._start_answer_runs(claim)
+                    waiting = await self._start_answer_runs(claim)
             except _Cancelled:  # the Stop came first: no answer is published
                 raise asyncio.CancelledError() from None
             except Exception as error:  # the answer could not be saved: it is still shown, marked unsaved
@@ -1239,16 +1240,19 @@ class Harness:
             claim.events.put_nowait(None)
             if not self.registry.closed:
                 self._detach(self.kick_background())
+            if waiting:
+                await asyncio.wait(waiting)
 
     async def _start_answer_runs(self, claim):
         """Start the runs the answer's commit recorded, held from inside it (_hold), once it has committed: as the
         database says, by its finished mark (_ended), whatever the await of it raised; or release them if it did not, as
         nothing of them was written. While the app is closing each starts stopped for the shutdown (a Cancel that came
-        first stays its reason) and the turn, its conversation let go, waits for them, so shutdown, which waits for the
-        turn, waits for their writes: one cancelled ends so before the database closes, the others stay running for a
-        resume or the next launch, with nothing sent. Each is started on its own, so one whose task cannot be made
-        costs that run alone: it stays held, with no task and with what it carries (a Cancel), and the others start; the
-        answer stays saved (M3 G1f)."""
+        first stays its reason) and their tasks are returned: the turn, its conversation let go, waits for them once its
+        stream has ended (_turn), so the stream says the answer is saved without waiting for their writes, and shutdown,
+        which waits for the turn, waits for them: one cancelled ends so before the database closes, the others stay
+        running for a resume or the next launch, with nothing sent. Each is started on its own, so one whose task cannot
+        be made costs that run alone: it stays held, with no task and with what it carries (a Cancel), and the others
+        start; the answer stays saved (M3 G1f)."""
         held = list(claim.follows)
         if claim.run_id not in self.registry.finished:
             for active in held:
@@ -1268,7 +1272,7 @@ class Harness:
         started = [active.task for active in held if active.task is not None]
         if closing and started:
             self.registry.free_conversation(claim)  # the turn ended at its commit: the next message is taken now
-            await asyncio.wait(started)
+            return started
 
     async def _end_turn(self, claim, fn):
         """A turn's terminal write fn(conn) -> its final state, to its end whatever cancellations arrive meanwhile: the

@@ -1766,8 +1766,10 @@ async def test_while_the_turn_waits_for_its_runs_to_stop_as_the_app_closes_and_r
         tmp_path, monkeypatch):
     """The app closes once the answer has committed and before its runs start; they start stopped for the shutdown and
     the turn waits for their stops, whose write is held up; the shutdown gives up and the harness resumes (a refused
-    restore). Meanwhile the conversation takes the next message (spec 6.1: the turn ended at its commit), and a Stop on
-    the turn, whose wait is shortened, is told it succeeded, as its record says. Then each run runs once."""
+    restore). The turn waits only once its stream has ended, so the stream has said the answer is saved and its
+    provider is not kept busy. Meanwhile the conversation takes the next message (spec 6.1: the turn ended at its
+    commit), and a Stop on the turn, whose wait is shortened, is told it succeeded, as its record says. Then each run
+    runs once."""
     from backend import runs as runs_module
     provider = MockProvider()
     async with started(tmp_path / "data", provider) as client:
@@ -1791,6 +1793,10 @@ async def test_while_the_turn_waits_for_its_runs_to_stop_as_the_app_closes_and_r
         assert await asyncio.to_thread(stopping.wait, 10)
         assert await closing == 1  # the turn is still waiting
         await harness.resume()  # as a refused restore does
+        # The turn waits for its runs only once its stream has ended: the stream has said the answer is saved while the
+        # turn still waits for their held stop writes, and the finished turn keeps its provider busy no longer.
+        assert saved(await asyncio.wait_for(sending, 10)) and not first.task.done()
+        assert not harness.provider_busy(first.provider)
         monkeypatch.setattr(runs_module, "CANCEL_WAIT_SECONDS", 0.2)
         stop = await client.post(f"/api/runs/{first.run_id}/cancel")
         assert stop.json() == {"run_id": first.run_id, "status": "succeeded"}
