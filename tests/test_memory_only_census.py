@@ -25,12 +25,14 @@ to name something its module still binds, and its claims as above, but a new one
 not to be about a run: the database's and the content store's own state; the search index file's own state, but for
 the two entries here; the outbound gate's revocation counts, which order requests against a revocation the record
 holds; the provider listings, negotiated fields and salts the process caches; the lookups' pacing; the restore,
-maintenance and limited state; and the local helpers' processes.
+maintenance and limited state; the local helpers' processes; and the app's state the window's quit question reads
+(backend/desktop.py `_open_app`), the app's wiring, set once at its start.
 
 What it cannot see:
 - an attribute stored through any other name (`held.task`) or with setattr; a store through `call` in another module is
   taken for _Call's;
 - a name runs.py binds at module level inside an `if` or a `try`, or with `global`;
+- a name in LEFT_OUT that comes to hold something about a run: it is left out by name, and what it holds is not read;
 - a key added inside a fact that is a dict or a set (`context`, `progress`, `said`): the fact is declared, its keys are
   not;
 - a run's working state in its task's frames (locals, closures, agent.Turn), which every run loses with its task, as
