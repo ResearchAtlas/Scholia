@@ -89,11 +89,9 @@ def check_index() -> dict:
 def check_identity_in_place() -> dict:
     """The check of a chosen data folder's database (backend/db/database.py check_identity), which reads a log left
     beside it in place through its own read-only files, here called by SQLite through APSW from this build's Python:
-    on a database of this version whose version 999 is committed only in its log, with no -shm, the files read 999,
-    the check answers newer, and the folder is left as it was."""
+    on a database of this version whose version 999 is committed only in its log, with no -shm, its read in place
+    finds 999, the check answers newer, and the folder is left as it was."""
     import shutil
-
-    import apsw
 
     from backend import data_folder
     from backend.db import Database, database
@@ -115,15 +113,12 @@ def check_identity_in_place() -> dict:
         finally:
             writer.close()
         before = files(checked)
-        conn = apsw.Connection(str(checked / database.DB_NAME), flags=apsw.SQLITE_OPEN_READONLY,
-                               vfs=database.READ_ONLY_VFS)
-        try:
-            conn.execute("PRAGMA locking_mode = EXCLUSIVE")
-            (version,) = conn.execute("PRAGMA user_version").fetchone()
-        finally:
-            conn.close()
-        if version != 999:  # only the log holds 999: the check's own files read it
-            raise RuntimeError(f"the check's read-only files read version {version}, not the log's 999")
+        try:  # the read in place alone, through the check's own files: only the log holds 999
+            database._read_with_log(checked / database.DB_NAME, 998)
+        except database.NewerDatabaseError:
+            pass
+        else:
+            raise RuntimeError("the check's read in place did not find the log's version 999")
         problem = data_folder.database_problem(checked)
         if not problem or problem[0] != "newer":
             raise RuntimeError(f"the check answered {problem}, not newer")
