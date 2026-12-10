@@ -710,6 +710,15 @@ async def test_shutdown_waits_for_detached_work_before_the_database_closes(tmp_p
             harness = client.state["harness"]
             detached = set(harness._tasks)
             answer_runs = list(harness.registry.runs.values())  # its title and memory runs, started at the close
+            real_shutdown, at_return = harness.shutdown, []
+
+            async def shutdown(*args, **kwargs):  # as shutdown returns, before the database closes: all of it done
+                running = await real_shutdown(*args, **kwargs)
+                at_return.append(all(task.done() for task in harness._tasks) and all(
+                    active.task is not None and active.task.done() for active in answer_runs))
+                return running
+            harness.shutdown = shutdown
+    assert at_return == [True]  # shutdown itself waited for them, not the database's close
     assert detached and all(task.done() for task in detached)
     assert all(task.done() for task in harness._tasks)
     assert not harness.registry.runs
