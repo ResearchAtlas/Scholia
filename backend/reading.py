@@ -44,14 +44,18 @@ process start; it writes its frames to a copy of its stdout and points stdout an
 dies and whatever the child is doing, save in the two windows named below: it runs in a process
 group of its own beside a stopped sentinel (_sentinel), so the parent's death leaves the group
 orphaned and the kernel sends it SIGHUP, whose default action ends the child even in native code
-holding the GIL; and its stdin's end ends it too. The child starts only with its sentinel stopped,
-and the app's watch ends the child at its next tick if the sentinel is lost once it has stopped
-(killed, or continued and so ended), before ready or after, as the app's death would then no longer
-end it. What stays open: a sentinel lost and the app's death within one tick of each other (longer
-while other threads of the app hold the GIL), and the app's death just as the sentinel stops, before
-the kernel shows the child its new parent, when the child ends only at its stdin's end (_orphaned),
-which needs the GIL. Its environment is HOME and TMPDIR only. It never imports the database, the
-server or the window. Logs carry codes, counts and MiB, never a path, a name, a hash or text.
+holding the GIL; and the end of one of its pipes, which only the app's death brings while the child
+lives, ends it too, its sentinel first (_gone), whether or not that SIGHUP comes. The child starts
+only with its sentinel stopped, and the app's watch ends the child at its next tick if the sentinel
+is lost once it has stopped (killed, or continued and so ended), before ready or after, as the app's
+death would then no longer end it. What stays open: a sentinel lost and the app's death within one
+tick of each other (longer while other threads of the app hold the GIL), and the app's death just as
+the sentinel stops, before the kernel shows the child its new parent, when the child ends only at its
+stdin's end (_orphaned), which needs the GIL. And a child that ends for another reason in the instant
+its app is taken down (its normal end after its last frame, main) can leave its sentinel stopped for
+good: no pipe of its had ended, so it did not end the sentinel itself. Its environment is HOME and
+TMPDIR only. It never imports the database, the server or the window. Logs carry codes, counts and
+MiB, never a path, a name, a hash or text.
 """
 
 import contextlib
@@ -799,11 +803,28 @@ def _request():
     return request, bytes(payload)
 
 
-def _orphaned():
-    """Read stdin to its end, which comes when the parent closes it or dies, then exit at once."""
+def _orphaned(sentinel):
+    """Read stdin to its end, which comes when the app dies (it never closes it while the child lives), then end the
+    child's sentinel and the child (_gone)."""
     while os.read(0, 4096):
         pass
-    os._exit(0)
+    _gone(sentinel, 0)
+
+
+def _gone(sentinel, status):
+    """A pipe of the child's has ended, which only the app's death brings while the child lives: end its sentinel, then
+    the child, with status, in two consecutive calls. A child that exited alone here could leave its sentinel stopped
+    for good wherever no SIGHUP follows: as its app is taken down (its exit can come before the kernel finds its group
+    orphaned, and then nothing does), and in the window the module's docstring names. The sentinel is signalled by its
+    own pid, which is no other process's while the child has not waited for it (_sentinel); no group is signalled, so
+    nothing else is reached, however the child was started. Between the two calls the child is without its sentinel:
+    another thread of its that took the GIL there into native code would keep it alive until that code returned. The
+    child ends without Python's exit, so its exit handlers do not run: nothing of its own runs once its sentinel is
+    gone."""
+    try:
+        os.kill(sentinel, signal.SIGKILL)
+    finally:
+        os._exit(status)
 
 
 def _file(path, sha256):
@@ -819,12 +840,20 @@ def main():
     """The child: one request, one reading or page image, its frames on stdout. Its sentinel ends with
     it: the child's own end leaves its group orphaned with the stopped sentinel, which the kernel's
     SIGHUP ends (and launchd reaps). It is not ended here first: the app takes a sentinel gone while
-    the child still runs for one lost (_run)."""
-    _sentinel()  # before the audit hook, which refuses a fork, and before any thread
-    return _child()
+    the child still runs for one lost (_run). Only where a pipe of the child's ends does the child end
+    its sentinel itself (_gone): at its stdin's end (_orphaned), and here where the end comes under its
+    own thread (its request or a reference file's payload cut short, before the stdin watch exists; a
+    frame the app no longer takes), with the status the exception gave before. Not covered: a child
+    that ends for another reason in the instant its app is taken down, above all its normal end after
+    its last frame, can still leave its sentinel."""
+    sentinel = _sentinel()  # before the audit hook, which refuses a fork, and before any thread
+    try:
+        return _child(sentinel)
+    except (EOFError, BrokenPipeError):  # its stdin ended early, or its stdout is closed
+        _gone(sentinel, 1)
 
 
-def _child():
+def _child(sentinel):
     sys.addaudithook(_refuse)
     out = _Out(os.dup(1))
     quiet = os.open(os.devnull, os.O_WRONLY)
@@ -832,7 +861,7 @@ def _child():
     os.dup2(quiet, 2)
     os.close(quiet)
     request, payload = _request()  # read whole before _orphaned reads on
-    threading.Thread(target=_orphaned, daemon=True).start()
+    threading.Thread(target=_orphaned, args=(sentinel,), daemon=True).start()
     try:
         if request["op"] == "references":  # a reference file, its bytes sent with the request (S1-14)
             out.send("ready", list(reference_files.PARSER))
