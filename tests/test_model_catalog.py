@@ -253,7 +253,7 @@ class World:
     def __init__(self, provider=OPENROUTER, serve=listed):
         self.provider, self.serve = provider, serve
         self.entered, self.at_gate, self.gate, self.hold, self.consume, self.timeout = [], [], {}, {}, set(), set()
-        self.ending = {}
+        self.ending, self.takes = {}, 1
         self.arrived, self.calling, self.left, self.order = asyncio.Event(), {}, {}, []
         self.inflight = self.peak = 0
 
@@ -286,7 +286,7 @@ class World:
                             await world.hold[path].wait()
                     response = await httpx.MockTransport(streaming(world.serve)).handle_async_request(request)
                     if path in world.ending:
-                        response.stream = Ending(response.stream, world.ending[path], world.arrived)
+                        response.stream = Ending(response.stream, world.ending[path], world.arrived, world.takes)
                     return response
                 finally:
                     world.inflight -= 1
@@ -347,20 +347,23 @@ class World:
 
 
 class Ending(httpx.AsyncByteStream):
-    """An answer's body, then a wait at its end, until `ended` is set, that takes one cancellation and goes on;
+    """An answer's body, then a wait at its end, until `ended` is set, that takes `takes` cancellations and goes on;
     `arrived` is set as the wait begins."""
 
-    def __init__(self, stream, ended, arrived):
-        self.stream, self.ended, self.arrived = stream, ended, arrived
+    def __init__(self, stream, ended, arrived, takes=1):
+        self.stream, self.ended, self.arrived, self.takes = stream, ended, arrived, takes
 
     async def __aiter__(self):
         async for chunk in self.stream:
             yield chunk
         self.arrived.set()
-        try:
-            await self.ended.wait()
-        except asyncio.CancelledError:
-            await self.ended.wait()
+        for left in range(self.takes, -1, -1):
+            try:
+                await self.ended.wait()
+                break
+            except asyncio.CancelledError:
+                if not left:
+                    raise
 
     async def aclose(self):
         await self.stream.aclose()
@@ -635,7 +638,7 @@ async def test_a_refresh_that_goes_on_past_its_cancellation_has_ended_before_the
         world.ending["models"].set()
         await ended_cancelled(starter)
         assert left_after_its_refresh_ended(world, "starter")
-        assert world.entered[:world.left["starter"]] == [("starter", "models", "open")]  # no second request of its own
+        assert world.own("starter") == [("starter", "models", "open")]  # no second request of its own
         got = await joiner
         state = world.state()
         assert state["error"] is None and sorted(got) == ["a"]
@@ -666,7 +669,8 @@ async def test_a_refresh_that_goes_on_past_its_cancellation_on_a_first_page_requ
 
 
 @pytest.mark.asyncio
-async def test_a_starter_cancelled_again_while_it_waits_for_its_refresh_leaves_at_once():
+async def test_a_starter_cancelled_again_while_it_waits_for_its_refresh_leaves_at_once(monkeypatch):
+    monkeypatch.setattr(catalog, "GIVE_UP_AGAIN_SECONDS", 60)  # so it is not the pause that ends its wait
     world = World()
     world.held("models@transport")
     world.consume.add("models")
@@ -677,11 +681,29 @@ async def test_a_starter_cancelled_again_while_it_waits_for_its_refresh_leaves_a
         starter.cancel()
         await turns()
         assert not starter.done()  # it stays while the refresh goes on past its cancellation
-        await stop(starter)  # the second cancellation
-        assert not refresh.done()
-        await world.release()
-        assert refresh.cancelled() and world.after("starter") == []  # it started nothing more after
+        await stop(starter)  # the second cancellation: it leaves at once, and cancels the refresh once more as it goes
+        await asyncio.wait({refresh}, timeout=1)  # nothing is released: only that cancellation can have ended it
+        assert refresh.cancelled() and world.after("starter") == []
         assert (world.state()["error"], world.state()["last_attempt"]) == (None, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_starter_cancelled_again_leaves_at_once_even_if_its_refresh_takes_that_cancellation_too(monkeypatch):
+    monkeypatch.setattr(catalog, "GIVE_UP_AGAIN_SECONDS", 60)
+    world = World()
+    world.held("models@end")
+    world.takes = 2
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        refresh = world.refresh()
+        starter.cancel()
+        await turns()
+        await stop(starter)  # the second cancellation
+        await turns()
+        assert not refresh.done()  # the stated limit: here it outlives the starter
+        await world.release()
+        assert refresh.cancelled() and world.after("starter") == []  # and still starts nothing more
 
 
 @pytest.mark.asyncio
@@ -708,15 +730,20 @@ async def test_a_caller_that_comes_as_a_given_up_refresh_ends_starts_its_own():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancellations", [1, 2], ids=["stopped once", "stopped twice"])
 async def test_an_error_of_a_refresh_whose_starter_was_stopped_is_read(monkeypatch, cancellations):
+    raised = []
+
     def broken(rows):
+        raised.append(rows)
         raise KeyError("boom")
     monkeypatch.setattr(catalog, "zdr_endpoints", broken)
+    monkeypatch.setattr(catalog, "GIVE_UP_AGAIN_SECONDS", 60)
     loop = asyncio.get_running_loop()
     reported, before = [], loop.get_exception_handler()
     loop.set_exception_handler(lambda loop, context: reported.append(context["message"]))
     try:
         world = World()
-        world.held("zdr@end")  # its last answer is whole and takes the cancellation at its end; the refresh then fails
+        world.held("zdr@end")  # its last answer is whole and takes each cancellation at its end; the refresh then fails
+        world.takes = cancellations
         async with asyncio.timeout(5):
             starter = world.caller("starter")
             await world.arrived.wait()
@@ -728,7 +755,7 @@ async def test_an_error_of_a_refresh_whose_starter_was_stopped_is_read(monkeypat
             world.ending["zdr"].set()
             await asyncio.wait({refresh})
             await ended_cancelled(starter)
-        assert refresh.done() and not refresh.cancelled()  # it failed; reading its error here would hide the case
+        assert raised and refresh.done() and not refresh.cancelled()  # it failed; reading its error here would hide it
         catalog.clear_cache()  # nothing else holds the refresh now
         del starter, world, refresh
         gc.collect()
@@ -739,12 +766,12 @@ async def test_an_error_of_a_refresh_whose_starter_was_stopped_is_read(monkeypat
 
 @pytest.mark.asyncio
 async def test_a_refresh_started_again_for_an_entry_dropped_before_its_first_step_sends_nothing(monkeypatch):
-    real, started = catalog._refresh, []
+    real, started, replaced = catalog._refresh, [], []
 
     async def refresh(*args):
         started.append(args)
         if len(started) == 2:  # the joiner's own refresh, at its first step: the provider's key changed just before
-            catalog.clear_cache()
+            replaced.append(catalog._cache_state(OPENROUTER, "new-key"))
         return await real(*args)
     monkeypatch.setattr(catalog, "_refresh", refresh)
     world = World()
@@ -758,7 +785,7 @@ async def test_a_refresh_started_again_for_an_entry_dropped_before_its_first_ste
         await world.release()
         assert await joiner is None
         assert len(started) == 2 and world.own("joiner") == []  # nothing with the old key
-        assert catalog._caches == {}
+        assert list(catalog._caches.values()) == replaced  # the new key's entry, untouched
 
 
 @pytest.mark.asyncio
@@ -806,25 +833,136 @@ class Pieces(httpx.AsyncByteStream):
 
 
 @pytest.mark.asyncio
-async def test_a_refresh_that_goes_on_past_its_cancellation_reads_no_further_piece_of_an_answer():
-    """A library takes the cancellation and the answer then comes in slow pieces: the refresh stops at the first."""
-    body = b'{"data": [{"id": "a"}]}'
+@pytest.mark.parametrize("path", ["models", "zdr"])
+async def test_a_refresh_that_goes_on_past_its_cancellation_reads_no_further_piece_of_an_answer(monkeypatch, path):
+    """A library takes the cancellation and the answer then comes in slow pieces: the refresh reads no piece after
+    the first, on either list."""
+    monkeypatch.setattr(catalog, "GIVE_UP_AGAIN_SECONDS", 60)  # so only the check between pieces can end it in time
+    zdr = b'{"data": [{"model_id": "a", "tag": "t", "context_length": 32768}]}'
+    body = zdr if path == "zdr" else b'{"data": [{"id": "a"}]}'
     pieces = Pieces(body[:5], body[5:12], body[12:])
-    world = World(serve=lambda request: httpx.Response(200, stream=pieces))
-    world.held("models@transport")
-    world.consume.add("models")
+    world = World(serve=lambda request: httpx.Response(200, stream=pieces) if request.url.path.endswith(path)
+                  else listed(request))
+    world.held(f"{path}@transport")
+    world.consume.add(path)
+    try:
+        async with asyncio.timeout(5):
+            one = world.caller("one")
+            await world.arrived.wait()
+            refresh = world.refresh()
+            one.cancel()
+            await turns()
+            world.hold[path].set()  # the answer begins
+            pieces.pieces[0][0].set()
+            await ended_cancelled(one)  # without waiting for the other two pieces
+            assert left_after_its_refresh_ended(world, "one") and refresh.cancelled() and pieces.sent <= 1
+            state = world.state()
+            assert (state["error"], state["models"], state["last_attempt"]) == (None, None, 0)
+    finally:  # released also when an assertion fails, so nothing is left waiting
+        for ready, _ in pieces.pieces:
+            ready.set()
+        await world.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["models", "zdr"])
+async def test_a_refresh_nobody_stopped_whose_deadline_was_taken_by_a_library_reads_its_answer(monkeypatch, held):
+    """The fetch's own deadline fires while the request waits, and the wait takes that cancellation and goes on.
+    Nobody stopped the refresh: it reads the answer, as it did before this change."""
+    monkeypatch.setattr(catalog, "CATALOG_SECONDS", 0.05)
+    world = World()
+    world.held(f"{held}@transport")
+    world.consume.add(held)
     async with asyncio.timeout(5):
         one = world.caller("one")
         await world.arrived.wait()
         refresh = world.refresh()
-        one.cancel()
+        while not refresh.cancelling():  # the deadline has fired, and the wait took its cancellation
+            await asyncio.sleep(0.01)
         await turns()
-        world.hold["models"].set()  # the answer begins
-        pieces.pieces[0][0].set()
-        await ended_cancelled(one)  # without waiting for the other two pieces
-        assert left_after_its_refresh_ended(world, "one") and refresh.cancelled() and pieces.sent == 1
+        assert not refresh.done()
+        world.hold[held].set()
+        got = await one
+        assert got["a"]["supports_zdr"] is True and world.state()["error"] is None
+        assert world.entered == [("one", "models", "open"), ("one", "zdr", "open")]
+
+
+def a_body_cut_short(request):
+    """The first piece of an answer, whose rest never comes."""
+    return httpx.Response(200, content=listed(request).content[:5])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider, position, serve", [
+    (OPENROUTER, "models@transport", listed), (OPENROUTER, "zdr@transport", listed),
+    (OPENROUTER, "models@end", a_body_cut_short), (OPENROUTER, "models@end", listed),
+    (GENERIC, "models@transport", listed)],
+    ids=["the head of the first answer", "the head of the second", "the rest of a body",
+         "the end of a whole answer", "the head of an answer from a compatible provider"])
+async def test_a_given_up_refresh_that_goes_on_is_cancelled_again_whatever_it_waits_for(
+        monkeypatch, provider, position, serve):
+    """The refresh takes its cancellation and then waits on something that never comes. The starter cancels it again
+    after the pause and leaves once it has ended; it does not wait for what the refresh was waiting for."""
+    monkeypatch.setattr(catalog, "GIVE_UP_AGAIN_SECONDS", 0.05)
+    world = World(provider, serve=serve)
+    path = world.held(position)
+    world.consume.add(path)
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        refresh = world.refresh()
+        sent = len(world.entered)
+        starter.cancel()
+        await turns()
+        assert not starter.done() and not refresh.done()  # the first cancellation was taken
+        await ended_cancelled(starter)  # nothing is released: only a later cancellation can end the wait
+        assert refresh.cancelled() and left_after_its_refresh_ended(world, "starter")
+        assert world.entered[sent:] == []
         state = world.state()
         assert (state["error"], state["models"], state["last_attempt"]) == (None, None, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_given_up_refresh_that_takes_two_cancellations_is_cancelled_a_third_time(monkeypatch):
+    monkeypatch.setattr(catalog, "GIVE_UP_AGAIN_SECONDS", 0.05)
+    taken, arrived, never = [], asyncio.Event(), asyncio.Event()
+
+    class Twice(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            arrived.set()
+            while True:
+                try:
+                    await never.wait()
+                except asyncio.CancelledError:
+                    taken.append(1)
+                    if len(taken) > 2:
+                        raise
+
+    async def call():
+        async with httpx.AsyncClient(transport=Twice()) as client:
+            return await catalog.models(client, OPENROUTER, KEY)
+    async with asyncio.timeout(5):
+        starter = asyncio.create_task(call())
+        await arrived.wait()
+        refresh = state()["task"]
+        starter.cancel()
+        await ended_cancelled(starter)
+        assert len(taken) == 3 and refresh.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_a_given_up_refresh_is_not_cancelled_again_while_it_ends_in_time(monkeypatch):
+    """The second cancellation comes only after the pause: a refresh that ends at once gets one."""
+    monkeypatch.setattr(catalog, "GIVE_UP_AGAIN_SECONDS", 0.05)
+    world = World(serve=paged)
+    world.held("models:a@transport")
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        refresh = world.refresh()
+        starter.cancel()
+        await ended_cancelled(starter)
+        assert refresh.cancelled() and refresh.cancelling() == 1
 
 
 @pytest.mark.asyncio

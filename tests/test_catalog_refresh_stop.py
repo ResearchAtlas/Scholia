@@ -92,8 +92,8 @@ async def test_a_run_stopped_while_it_reads_a_cold_catalog_leaves_nothing_of_the
         elif where == "decision":
             deciding, decide, decided = hold_the_decision(monkeypatch, path)
 
-        await harness.kick_background()  # the run starts, as at a launch, and reads the cold catalog
         try:
+            await harness.kick_background()  # the run starts, as at a launch, and reads the cold catalog
             async with asyncio.timeout(10):
                 if where == "gate":
                     while not gate._waiters:
