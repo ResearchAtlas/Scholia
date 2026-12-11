@@ -305,7 +305,7 @@ async def test_a_replay_that_can_be_neither_run_nor_undone_keeps_its_journal_and
         from backend.db import DatabaseDamagedError
         raise DatabaseDamagedError("quick_check failed")
 
-    def cannot_undo(data_dir, audit=False):
+    def cannot_undo(data_dir, audit=False, journal=None):
         raise OSError("I/O error")
 
     monkeypatch.setattr(backups_module, "Database", damaged)

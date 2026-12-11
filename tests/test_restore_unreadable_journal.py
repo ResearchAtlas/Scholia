@@ -204,7 +204,7 @@ async def test_the_one_reader_takes_only_a_whole_journal_as_one_and_only_an_empt
                 with pytest.raises(RuntimeError):  # the launch is limited, and leaves everything as it is
                     backups_module.finish_interrupted_restore(data)
             with pytest.raises(RuntimeError):  # nothing to put back from: refused before anything is written
-                backups_module._back_from_journal(data, True)
+                backups_module._back_from_journal(data, True, backups_module._read_journal(data))
             assert at(path) == found
     finally:
         if kind == "a file that cannot be read":

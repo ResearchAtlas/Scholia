@@ -1017,11 +1017,9 @@ def _refuse_after_a_failed_close():
 
 
 def _back_from_journal(data_dir, audit=False, journal=None):
-    """Put the previous state back as the journal says: journal, as its caller read it, or else _read_journal; audit as
-    for _back. Refused after a failed close, and for a journal that is not whole, before anything is written."""
+    """Put the previous state back as journal says, the journal its caller read (_read_journal); audit as for _back.
+    Refused after a failed close, and for no journal or one that is not whole, before anything is written."""
     _refuse_after_a_failed_close()
-    if journal is None:
-        journal = _read_journal(data_dir)
     if not journal:
         raise RuntimeError("the restore journal cannot be read, or is not a whole journal")
     return _back(data_dir, journal, audit)
