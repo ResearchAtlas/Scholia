@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import shutil
 import signal
 import sqlite3
@@ -194,8 +195,8 @@ BYSTANDERS = {"notes.txt": b"a person's notes", ".other.tmp": b"another program'
 
 def run_child(data, destination, scenario, code=-signal.SIGKILL):
     with allow_subprocess(sys.executable):  # the child opens no socket: it calls no model
-        child = subprocess.run([sys.executable, "-c", CHILD, str(data), str(destination), scenario],
-                               cwd=ROOT, capture_output=True, timeout=60)
+        child = subprocess.run([sys.executable, "-c", CHILD, str(data), str(destination), scenario], cwd=ROOT,
+                               capture_output=True, timeout=60, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     assert child.returncode == code, child.stderr.decode()[-3000:]
 
 

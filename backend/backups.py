@@ -748,18 +748,20 @@ async def restore(body: Restore, request: Request):
 
 
 async def _asked(state, body):
-    # The one read of the journal for this restore: its admission, the rows it carries and the journal it replaces
-    pending, found = await asyncio.to_thread(_replay_pending, state["data_dir"])
     if state["restore_lock"].locked():  # nothing awaited from here to taking it: one restore at a time
         raise BackupError(409, "restoring", "A backup is being restored")
-    # A journal left by a restore that could be neither finished nor undone: the app is limited,
-    # and a new restore, which treats the folder as damaged and writes its own journal, is the way out.
-    # A committed one only waits for its audit rows, which the new restore carries with its own.
-    if pending and "damaged" not in state:
-        raise BackupError(409, "restore_interrupted", "Open Scholia again to finish the last restore")
-    if close_failed():  # what that close left may be open: nothing replaces files until a restart
-        raise BackupError(409, "restart_required", "Close Scholia and open it again before restoring a backup")
     async with state["restore_lock"]:
+        # The one read of the journal for this restore: its admission, the rows it carries and the journal it replaces.
+        # Under the lock: every write of the journal in a running app is a restore's, under this lock, so nothing in
+        # this process changes the journal between this read and the restore's own journal.
+        pending, found = await asyncio.to_thread(_replay_pending, state["data_dir"])
+        # A journal left by a restore that could be neither finished nor undone: the app is limited,
+        # and a new restore, which treats the folder as damaged and writes its own journal, is the way out.
+        # A committed one only waits for its audit rows, which the new restore carries with its own.
+        if pending and "damaged" not in state:
+            raise BackupError(409, "restore_interrupted", "Open Scholia again to finish the last restore")
+        if close_failed():  # what that close left may be open: nothing replaces files until a restart
+            raise BackupError(409, "restart_required", "Close Scholia and open it again before restoring a backup")
         return await _to_end(_restore(state, body, found))
 
 
@@ -1176,18 +1178,21 @@ def _commit_journal(data_dir, journal, audits):
 
 
 def _journal_file(data_dir):
-    """What is at the restore journal's path, parsed: None only when the file system finds nothing there (a part of
-    the path not a folder included); {} when what is there cannot be read or parsed (a link to nothing, a directory, a
-    file that cannot be read, bytes the parser gives up on, deep nesting, JSON null), or the look at the path fails.
-    The one place the journal is read."""
+    """What is at the restore journal's path, parsed: None only when the read and a look at the path itself (os.lstat)
+    both find nothing there (a part of the path not a folder included); {} when what is there cannot be read or parsed
+    (a link to nothing, a directory, a file that cannot be read, bytes the parser gives up on, deep nesting, JSON null),
+    or the look fails. The one place the journal is read."""
     path = Path(data_dir) / "backups" / JOURNAL
     try:
         found = json.loads(path.read_bytes())
     except (FileNotFoundError, NotADirectoryError):
         try:
-            return {} if path.is_symlink() else None
+            os.lstat(path)  # not Path.is_symlink, which passes over some errors (a loop, a bad descriptor)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
         except OSError:  # what is there cannot be told
-            return {}
+            pass
+        return {}
     except (OSError, ValueError, RecursionError):
         return {}
     return {} if found is None else found
@@ -1203,17 +1208,38 @@ def _shaped(found):
     return found if found is None or _whole(found) else {}
 
 
+_PLACES = {  # where a restore's two folders are, as every build has written them (_staging, _replace); None: any name
+    "staged": (("backups", STAGING, None, RESTORING),),
+    "aside": (("backups", STAGING, None, "replaced"), ("backups", DAMAGED, None)),
+}
+
+
 def _whole(journal):
-    """A whole journal: an object whose direction is forward, back or done, and whose staged and aside each name a
-    folder below backups/ (relative, no empty, . or .. part, no NUL). Anything else at the path is unreadable."""
+    """A whole journal: an object such as the writers write (_put_in_place, _commit_journal, _back), in every field a
+    replay, a put back, a purge or the audit relies on. Its direction is forward, back or done; its id is a string;
+    staged is a restore's folder in staging and aside its set-aside folder there or a damaged copy, read as a path reads
+    them (a doubled or closing slash and . parts count for nothing, as every earlier build read them), with no .. and
+    no NUL; live_database is true or false; live and backup are lists; listed, when there, is a list of names; replaced,
+    when there, is an object (an earlier journal, checked here when it is read or walked to, or the {} of one that could
+    not be read). Anything else at the path is unreadable, for every caller. The audit rows are _rows's."""
     if not isinstance(journal, dict) or journal.get("direction") not in ("forward", "back", "done"):
         return False
-    for key in ("staged", "aside"):
+    if not isinstance(journal.get("id"), str) or not isinstance(journal.get("live_database"), bool):
+        return False
+    if not isinstance(journal.get("live"), list) or not isinstance(journal.get("backup"), list):
+        return False
+    listed = journal.get("listed", [])
+    if not isinstance(listed, list) or not all(isinstance(name, str) for name in listed):
+        return False
+    if not isinstance(journal.get("replaced", {}), dict):
+        return False
+    for key, places in _PLACES.items():
         folder = journal.get(key)
         if not isinstance(folder, str) or "\0" in folder:
             return False
-        parts = folder.split("/")
-        if len(parts) < 2 or parts[0] != "backups" or any(part in ("", ".", "..") for part in parts[1:]):
+        parts = PurePosixPath(folder).parts
+        if ".." in parts or not any(len(parts) == len(place) and all(
+                wanted in (None, part) for wanted, part in zip(place, parts)) for place in places):
             return False
     return True
 

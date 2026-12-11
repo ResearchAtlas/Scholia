@@ -54,14 +54,15 @@ async def test_health_says_a_restore_is_under_way_while_its_backup_is_staged(tmp
         assert "restoring" not in (await client.get("/api/health")).json()
 
 
-# Before it takes its lock: the journal check runs in a worker thread first (backups.py:750).
-async def test_health_says_a_restore_is_under_way_before_it_takes_its_lock(tmp_path, monkeypatch):
+# From its first await: the journal is read in a worker thread, under the restore lock, which is taken with nothing
+# awaited before it (backups.py _asked), so no reading is ever carried across another restore.
+async def test_health_says_a_restore_is_under_way_while_it_reads_the_journal_under_its_lock(tmp_path, monkeypatch):
     async with started(tmp_path / "data") as client:
         backup = await a_backup_then_a_project(client)
         checking, release = hold(monkeypatch, backups_module, "_replay_pending")
         restore = asyncio.create_task(client.post("/api/backups/restore", json={"generation": backup}))
         await asyncio.to_thread(checking.wait, 10)
-        assert not client.state["restore_lock"].locked()
+        assert client.state["restore_lock"].locked()
         assert (await client.get("/api/health")).json().get("restoring") is True
         assert await names(client) == (200, {"General", "Made after the backup"})
         release.set()

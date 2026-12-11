@@ -15,6 +15,7 @@ import errno
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -347,6 +348,7 @@ async def test_a_restore_that_fails_after_one_that_committed_with_its_row_unwrit
 
 EARLIER = {  # what the second restore's unfinished journal says it replaced
     "one that cannot be read": {},
+    "null": None,
     "a list": [],
     "a number": 5,
     "a string": "a",
@@ -372,24 +374,29 @@ async def test_delete_everywhere_keeps_what_an_unfinished_journal_and_the_ones_i
         assert (removed, left) == (3, 0) and not any(staging.iterdir())
 
 
+@pytest.mark.parametrize("code", ["EIO", "EACCES", "ELOOP", "EBADF"])  # the last two, pathlib's own look passes over
 async def test_a_restore_that_committed_is_answered_as_one_when_the_look_at_the_journals_path_fails(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, code):
     data = tmp_path / "data"
     backup, kept, later = await prepare(data)
-    real_is_symlink, real_end, ended = Path.is_symlink, backups_module.end_journal, []
+    real_lstat, real_stat, real_end, ended = os.lstat, os.stat, backups_module.end_journal, []
 
     def end(data_dir):
         real_end(data_dir)
         ended.append(True)
 
-    def is_symlink(self):  # once the journal has ended, the look at its path fails
-        if ended and self.name == backups_module.JOURNAL:
-            raise OSError(errno.EIO, "I/O error")
-        return real_is_symlink(self)
+    def failing(real):  # once the journal has ended, the look at its path fails
+        def look(path, *args, **kwargs):
+            if ended and Path(os.fspath(path)).name == backups_module.JOURNAL and (
+                    real is real_lstat or kwargs.get("follow_symlinks") is False):
+                raise OSError(getattr(errno, code), "the look fails")
+            return real(path, *args, **kwargs)
+        return look
 
     async with started(data, setup=False) as client:
         monkeypatch.setattr(backups_module, "end_journal", end)
-        monkeypatch.setattr(Path, "is_symlink", is_symlink)
+        monkeypatch.setattr(os, "lstat", failing(real_lstat))
+        monkeypatch.setattr(os, "stat", failing(real_stat))  # pathlib's own look is os.stat without following links
         answer = await client.post("/api/backups/restore", json={"generation": backup})
         assert answer.status_code == 200, answer.text
         assert {p["name"] for p in (await client.get("/api/projects")).json()["projects"]} == {"General", "Kept"}
@@ -557,3 +564,231 @@ async def test_a_launch_writes_only_the_rows_of_a_journal_it_can_write(tmp_path,
     async with started(data, setup=False) as client:
         assert [row["id"] for row in await restore_audits(client)] == ["row", *([replayed] if replayed else [])]
     assert not path.exists()  # ended: no row left that can never be written
+
+
+def held_after_its_first_read(patch):
+    """The first restore request's reading of the journal returns only when released: (read, release). The request has
+    its reading and is delayed before it resumes."""
+    real, read, release, calls = backups_module._replay_pending, threading.Event(), threading.Event(), []
+
+    def pending(data_dir):
+        calls.append(True)
+        found = real(data_dir)
+        if len(calls) == 1:
+            read.set()
+            assert release.wait(30)
+        return found
+
+    patch.setattr(backups_module, "_replay_pending", pending)
+    return read, release
+
+
+def only_for(patch, generation):
+    """True while the restore of generation is the one putting its backup in place or back."""
+    real, now = backups_module._put_in_place, {}
+
+    def put(data_dir, staged, aside, restore_id, audits=(), listed=None, generation_=None, **more):
+        now["generation"] = generation_
+        return real(data_dir, staged, aside, restore_id, audits, listed, generation_, **more)
+
+    patch.setattr(backups_module, "_put_in_place", put)
+    return lambda: now.get("generation") == generation
+
+
+async def test_a_restore_delayed_at_its_reading_holds_the_lock_while_another_would_be_interrupted(tmp_path):
+    # B has read the journal and is delayed; A is asked meanwhile, and would fail before the projects folder goes aside
+    # with its put back unpublished. A reading taken before the lock let A run, then B act on a journal it no longer had
+    data = tmp_path / "data"
+    backup, kept, later = await prepare(data)
+    names = {kept: "Kept", later: "Later"}
+    other = next(f"daily/{p.name}" for p in (data / "backups" / "daily").iterdir() if f"daily/{p.name}" != backup)
+    with pytest.MonkeyPatch.context() as patch:
+        async with started(data, setup=False) as client:
+            read, release = held_after_its_first_read(patch)
+            for_a = only_for(patch, backup)
+            real_move, real_write = backups_module._move, backups_module.write_private
+
+            def move(source, target):  # A fails before the live projects folder goes aside
+                if for_a() and source == data / "projects":
+                    raise OSError(errno.EIO, "I/O error")
+                return real_move(source, target)
+
+            def write(path, payload):  # and A's put back cannot be published
+                if for_a() and Path(path).name == backups_module.JOURNAL and b'"direction": "back"' in payload:
+                    raise OSError(errno.EIO, "I/O error")
+                return real_write(path, payload)
+
+            patch.setattr(backups_module, "_move", move)
+            patch.setattr(backups_module, "write_private", write)
+            b = asyncio.create_task(client.post("/api/backups/restore", json={"generation": other}))
+            try:
+                assert await asyncio.to_thread(read.wait, 10)  # B has its reading
+                a = await client.post("/api/backups/restore", json={"generation": backup})
+            finally:
+                patch.setattr(backups_module, "Database", cannot_open)  # B's restored database cannot be opened
+                release.set()
+            b = await b
+    assert (a.status_code, a.json().get("code")) == (409, "restoring")  # B held the lock: A never ran
+    assert (b.status_code, b.json()["code"]) == (500, "restore_failed")
+    for _ in range(2):  # no launch runs projects beside folders that are not theirs
+        async with started(data, setup=False) as client:
+            assert await launched(client, data, names) == {"limited": "normal", "projects served": [
+                "General", "Kept", "Later"], "project folders": ["Kept", "Later"]}
+
+
+async def test_a_restore_delayed_at_its_reading_holds_the_lock_while_another_would_commit_without_its_row(tmp_path):
+    data = tmp_path / "data"
+    backup, kept, later = await prepare(data)
+    other = next(f"daily/{p.name}" for p in (data / "backups" / "daily").iterdir() if f"daily/{p.name}" != backup)
+    with pytest.MonkeyPatch.context() as patch:
+        async with started(data, setup=False) as client:
+            read, release = held_after_its_first_read(patch)
+            for_a, real_audit = only_for(patch, backup), backups_module._audit_restore
+
+            def audit(conn, record):  # A's audit row cannot be written
+                if for_a():
+                    raise OSError(errno.EIO, "I/O error")
+                return real_audit(conn, record)
+
+            patch.setattr(backups_module, "_audit_restore", audit)
+            b = asyncio.create_task(client.post("/api/backups/restore", json={"generation": other}))
+            try:
+                assert await asyncio.to_thread(read.wait, 10)
+                a = await client.post("/api/backups/restore", json={"generation": backup})
+            finally:
+                release.set()
+            b = await b
+    async with started(data, setup=False) as client:
+        rows = [row["id"] for row in await restore_audits(client)]
+    assert (a.status_code, a.json().get("code")) == (409, "restoring") and b.status_code == 200, b.text
+    assert rows == [b.json()["id"]]  # every restore answered as done has its audit row
+
+
+async def test_two_restores_asked_at_once_one_delayed_at_its_reading_are_answered_200_and_409(tmp_path):
+    data = tmp_path / "data"
+    backup, kept, later = await prepare(data)
+    with pytest.MonkeyPatch.context() as patch:
+        async with started(data, setup=False) as client:
+            read, release = held_after_its_first_read(patch)
+            first = asyncio.create_task(client.post("/api/backups/restore", json={"generation": backup}))
+            try:
+                assert await asyncio.to_thread(read.wait, 10) and client.state["restore_lock"].locked()
+                second = await client.post("/api/backups/restore", json={"generation": backup})
+            finally:
+                release.set()
+            first = await first
+    assert sorted((r.status_code, r.json().get("code")) for r in (first, second)) == [(200, None), (409, "restoring")]
+
+
+X = "backups/.staging/x"
+AS_WRITTEN = {  # whole: a journal the writers write, in any spelling of its folders an earlier build replayed
+    "as written": WHOLE,
+    "a . part": {**WHOLE, "staged": f"{X}/./restore"},
+    "a doubled slash": {**WHOLE, "staged": "backups//.staging/x/restore"},
+    "a closing slash": {**WHOLE, "aside": f"{X}/replaced/"},
+    "./ before backups": {**WHOLE, "staged": f"./{X}/restore"},
+    "a damaged copy set aside": {**WHOLE, "aside": "backups/damaged/20261211T000000000000Z"},
+    "the backups listed before it": {**WHOLE, "listed": ["20261211T000000000000Z"], "generation": None},
+    "an earlier journal": {**WHOLE, "replaced": {**WHOLE, "id": "a"}},
+    "an earlier one that could not be read": {**WHOLE, "replaced": {}},
+    "an earlier record an older build kept": {**WHOLE, "replaced": {"audits": [{"id": "row"}]}},
+}
+NEVER_WRITTEN = {  # unreadable: no writer writes it, and a replay, a put back or a purge would act on it
+    "the staging root as its folder": {**WHOLE, "staged": "backups/.staging"},
+    "an automatic backup as its folder": {**WHOLE, "staged": "backups/daily/20261211T000000000000Z"},
+    "the automatic backups as its set-aside folder": {**WHOLE, "aside": "backups/daily"},
+    "a .. in its folder": {**WHOLE, "aside": "backups/.staging/../replaced"},
+    "an earlier journal that is null": {**WHOLE, "replaced": None},
+    "an earlier journal that is a list": {**WHOLE, "replaced": []},
+    "no id": {key: value for key, value in WHOLE.items() if key != "id"},
+    "an id that is a list": {**WHOLE, "id": []},
+    "an id that is a number": {**WHOLE, "id": 7},
+    "no live_database": {key: value for key, value in WHOLE.items() if key != "live_database"},
+    "a live_database that is a string": {**WHOLE, "live_database": "no"},
+    "no live": {key: value for key, value in WHOLE.items() if key != "live"},
+    "a live that is a string": {**WHOLE, "live": "projects"},
+    "no backup": {key: value for key, value in WHOLE.items() if key != "backup"},
+    "a listed that is a string": {**WHOLE, "listed": "abc"},
+    "a listed that is null": {**WHOLE, "listed": None},
+    "a listed of numbers": {**WHOLE, "listed": [1]},
+}
+
+
+@pytest.mark.parametrize("kind", [*AS_WRITTEN, *NEVER_WRITTEN])
+@pytest.mark.parametrize("direction", ["forward", "back", "done"])
+async def test_a_whole_journal_is_one_the_writers_write_in_every_field_a_caller_relies_on(tmp_path, kind, direction):
+    data = tmp_path / "data"
+    staging = data / "backups" / backups_module.STAGING
+    for folder in ("x", "left"):
+        (staging / folder / "restore").mkdir(parents=True)
+    said = {**(AS_WRITTEN.get(kind) or NEVER_WRITTEN[kind]), "direction": direction}
+    path = data / "backups" / backups_module.JOURNAL
+    path.write_text(json.dumps(said))
+    if kind in AS_WRITTEN:
+        assert backups_module._read_journal(data) == said
+        assert backups_module._replay_pending(data)[0] == (direction != "done")
+    else:  # for every caller: the launch is limited, a put back refused, a purge removes nothing
+        found = at(path)
+        assert backups_module._read_journal(data) == {} and backups_module._replay_pending(data)[0]
+        with pytest.raises(RuntimeError):
+            backups_module.finish_interrupted_restore(data)
+        with pytest.raises(RuntimeError):
+            backups_module._back_from_journal(data, True, backups_module._journal_file(data))
+        assert backups_module._purge_staging(data) == (0, 2) and at(path) == found
+        assert sorted(p.name for p in staging.iterdir()) == ["left", "x"]
+
+
+WRONG_KIND = {  # one field of a real journal changed to a kind no writer writes
+    "no id": lambda j: {k: v for k, v in j.items() if k != "id"},
+    "id a list": lambda j: {**j, "id": []},
+    "id a number": lambda j: {**j, "id": 7},
+    "live a string": lambda j: {**j, "live": "projects"},
+    "no live": lambda j: {k: v for k, v in j.items() if k != "live"},
+    "no backup": lambda j: {k: v for k, v in j.items() if k != "backup"},
+    "no live_database": lambda j: {k: v for k, v in j.items() if k != "live_database"},
+    "live_database a string": lambda j: {**j, "live_database": ""},
+    "listed a string": lambda j: {**j, "listed": "abc"},
+    "listed null": lambda j: {**j, "listed": None},
+    "replaced null": lambda j: {**j, "replaced": None},
+    "replaced a list": lambda j: {**j, "replaced": []},
+    "aside the automatic backups": lambda j: {**j, "aside": "backups/daily"},
+    "staged an automatic backup": lambda j: {**j, "staged": "backups/daily/" + j["generation"].split("/")[1]},
+}
+
+
+@pytest.mark.parametrize("field", list(WRONG_KIND))
+@pytest.mark.parametrize("killed", ["in its swap", "in its put back"])
+async def test_a_launch_over_a_journal_with_a_field_of_a_kind_no_writer_writes_is_limited_and_moves_nothing(
+        tmp_path, killed, field):
+    data = tmp_path / "data"
+    backup, kept, later = await prepare(data)
+    await asyncio.to_thread(run_child, data, "forward" if killed == "in its swap" else "back", backup)
+    path = data / "backups" / backups_module.JOURNAL
+    path.write_text(json.dumps(WRONG_KIND[field](json.loads(path.read_bytes()))))
+    before = files(data)
+    async with started(data, setup=False) as client:
+        assert (await client.get("/api/projects")).json()["code"] == "restore_interrupted"
+    assert files(data) == before  # nothing moved, nothing removed
+
+
+SPELT = {  # the folders as earlier builds read them: a path's own spelling
+    "a . part": lambda j: {**j, "staged": j["staged"].replace("/restore", "/./restore")},
+    "a doubled slash": lambda j: {**j, "aside": j["aside"].replace("backups/", "backups//")},
+    "a closing slash": lambda j: {**j, "staged": j["staged"] + "/"},
+    "./ before backups": lambda j: {**j, "staged": "./" + j["staged"]},
+}
+
+
+@pytest.mark.parametrize("spelling", list(SPELT))
+async def test_a_launch_replays_a_journal_whose_folders_are_spelt_as_earlier_builds_replayed_them(tmp_path, spelling):
+    data = tmp_path / "data"
+    backup, kept, later = await prepare(data)
+    await asyncio.to_thread(run_child, data, "forward", backup)
+    path = data / "backups" / backups_module.JOURNAL
+    journal = SPELT[spelling](json.loads(path.read_bytes()))
+    path.write_text(json.dumps(journal))
+    async with started(data, setup=False) as client:
+        assert await launched(client, data, {kept: "Kept"}) == {
+            "limited": "normal", "projects served": ["General", "Kept"], "project folders": ["Kept"]}
+        assert [(row["id"], row["finished"]) for row in await restore_audits(client)] == [(journal["id"], "forward")]
+    assert not path.exists()
