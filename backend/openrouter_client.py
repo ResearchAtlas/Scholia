@@ -222,16 +222,20 @@ def parse_model(raw, provider, supports_zdr=None):
 
 
 async def _refresh(client, provider, key, state):
-    state["last_attempt"] = time.time()
+    attempted, state["last_attempt"] = state["last_attempt"], time.time()
     base = provider.base_url.rstrip("/")
-    raw = await _fetch_catalog_rows(client, f"{base}/models", "id", key)
-    if raw is None:
-        state["error"] = "refresh_failed"
-        return
-    zdr = None
-    if provider.is_openrouter:
-        rows = await _fetch_catalog_rows(client, f"{base}/endpoints/zdr", "model_id", key)
-        zdr = zdr_endpoints(rows) if rows is not None else None
+    try:
+        raw = await _fetch_catalog_rows(client, f"{base}/models", "id", key)
+        if raw is None:
+            state["error"] = "refresh_failed"
+            return
+        zdr = None
+        if provider.is_openrouter:
+            rows = await _fetch_catalog_rows(client, f"{base}/endpoints/zdr", "model_id", key)
+            zdr = zdr_endpoints(rows) if rows is not None else None
+    except asyncio.CancelledError:  # given up, not a failed attempt: the next caller refreshes at once (Scholia)
+        state["last_attempt"] = attempted
+        raise
     parsed = {}
     for row in raw:
         endpoints = None if zdr is None else zdr.get(row["id"], {"usable": [], "small": []})
@@ -261,7 +265,7 @@ async def models(client, provider, key, *, force=False, generation=None):
     while True:
         state = _cache_state(provider, key)
         age = time.time() - state["last_fetched"]
-        task, attempted = state["task"], state["last_attempt"]
+        task = state["task"]
         if task is not None and not task.done():
             await asyncio.wait({task})  # another caller's refresh, on that caller's client
             if not task.cancelled():
@@ -269,19 +273,15 @@ async def models(client, provider, key, *, force=False, generation=None):
             elif _caches.get(scope) is state:
                 continue  # given up with the caller that started it
         elif ((force or state["error"] or state["models"] is None or age >= CACHE_TTL_SECONDS)
-              and time.time() - attempted >= REFRESH_COOLDOWN_SECONDS):
+              and time.time() - state["last_attempt"] >= REFRESH_COOLDOWN_SECONDS):
             task = state["task"] = asyncio.create_task(_refresh(client, provider, key, state))
-
-            def given_up(ended):  # not a failed attempt: the next caller refreshes at once
-                if ended.cancelled():
-                    state["last_attempt"] = attempted
-
-            task.add_done_callback(given_up)  # before any waiting caller's, so it runs first
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
                 task.cancel()  # its client closes as this caller leaves: nothing of it may run after
                 await asyncio.wait({task})
+                if not task.cancelled():
+                    task.exception()  # read, so an error nobody else waits for is not reported unread
                 raise
         return state["models"] if _caches.get(scope) is state else None
 

@@ -5,6 +5,7 @@
 """Offline catalog checks: discovery, refresh, isolation, and money/selection boundaries."""
 
 import asyncio
+import gc
 
 import httpx
 import pytest
@@ -616,6 +617,92 @@ async def test_a_refresh_that_goes_on_past_its_cancellation_has_ended_before_the
             assert world.after("starter") == [("joiner", "models", "open"), ("joiner", "zdr", "open")]
         else:  # its one request had gone on to its end: the catalog it read stands, with its attempt's time
             assert not refresh.cancelled() and world.after("starter") == [] and state["last_attempt"] != 0
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_that_goes_on_past_its_cancellation_on_a_first_page_requests_no_further_page():
+    world = World(serve=paged)
+    world.held("models@transport")
+    world.consume.add("models")
+    async with asyncio.timeout(5):
+        one = world.caller("one")
+        await world.arrived.wait()
+        refresh = world.refresh()
+        one.cancel()
+        await turns()
+        world.hold["models"].set()
+        await ended_cancelled(one)
+        assert left_after_its_refresh_ended(world, "one") and refresh.cancelled()
+        assert world.entered == [("one", "models", "open")]  # neither the page after a nor the zero-retention list
+        state = world.state()
+        assert (state["error"], state["models"], state["last_attempt"]) == (None, None, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_starter_cancelled_again_while_it_waits_for_its_refresh_leaves_at_once():
+    world = World()
+    world.held("models@transport")
+    world.consume.add("models")
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        refresh = world.refresh()
+        starter.cancel()
+        await turns()
+        assert not starter.done()  # it stays while the refresh goes on past its cancellation
+        await stop(starter)  # the second cancellation
+        assert not refresh.done()
+        await world.release()
+        assert refresh.cancelled() and world.after("starter") == []  # it started nothing more after
+        assert (world.state()["error"], world.state()["last_attempt"]) == (None, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_caller_that_comes_as_a_given_up_refresh_ends_starts_its_own():
+    world = World()
+    world.held("models@gate")
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        starter.cancel()
+        late = []
+
+        async def comes():
+            late.append(world.caller("late"))
+
+        # comes runs just after the starter, which cancels the refresh then; so the late caller's first step follows
+        # the refresh's last, in the turn of the event loop in which the refresh ends.
+        await asyncio.wait({starter, asyncio.create_task(comes())})
+        await world.release()
+        assert sorted(await late[0]) == ["a"]
+        assert world.entered == [("late", "models", "open"), ("late", "zdr", "open")]
+
+
+@pytest.mark.asyncio
+async def test_an_error_of_a_refresh_whose_starter_was_stopped_is_read(monkeypatch):
+    def broken(rows):
+        raise KeyError("boom")
+    monkeypatch.setattr(catalog, "zdr_endpoints", broken)
+    loop = asyncio.get_running_loop()
+    reported = []
+    loop.set_exception_handler(lambda loop, context: reported.append(context["message"]))
+    try:
+        world = World()
+        world.held("zdr@transport")
+        world.consume.add("zdr")  # its last request goes on past the cancellation, then the refresh fails
+        async with asyncio.timeout(5):
+            starter = world.caller("starter")
+            await world.arrived.wait()
+            starter.cancel()
+            await turns()
+            world.hold["zdr"].set()
+            await ended_cancelled(starter)
+        catalog.clear_cache()  # nothing else holds the refresh now
+        del starter, world
+        gc.collect()
+        assert reported == []  # no "Task exception was never retrieved"
+    finally:
+        loop.set_exception_handler(None)
 
 
 @pytest.mark.asyncio
