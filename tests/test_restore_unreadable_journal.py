@@ -304,13 +304,14 @@ async def test_the_audit_rows_a_put_back_leaves_with_an_unreadable_journal_are_w
         first = await launched(client, data, names)
     undo()
     assert first["projects served"] == "restore_interrupted" and first["project folders"] == ["Kept", "Later"]
-    assert backups_module._read_journal(data) == {}
-    assert backups_module._audits_to_write(data) == [{"id": second, "interrupted": True, "finished": "back"}]
+    record = {"audits": [{"id": second, "interrupted": True, "finished": "back"}]}
+    assert backups_module._read_journal(data) == {} and json.loads(journal.read_bytes()) == record  # rows, no nesting
     async with started(data, setup=False) as client:  # a third restore fails: the row is carried through it
         monkeypatch.setattr(backups_module, "Database", cannot_open)
         failed = await client.post("/api/backups/restore", json={"generation": other})
         monkeypatch.undo()
         assert (failed.status_code, failed.json()["code"]) == (500, "restore_failed")
+    assert json.loads(journal.read_bytes()) == record  # the same record: an in-process put back adds no row
     async with started(data, setup=False) as client:
         assert await launched(client, data, names) == first
     assert without_leftovers(before, files(data)) == before
