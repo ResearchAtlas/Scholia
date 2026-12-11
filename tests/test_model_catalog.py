@@ -630,7 +630,9 @@ async def test_a_refresh_that_goes_on_past_its_cancellation_has_ended_before_the
         await world.waiting("joiner")
         refresh = world.refresh()
         starter.cancel()
-        await turns()
+        # A real wait, as a bound: a starter that leaves within 0.2 s while its refresh still runs fails here. One that
+        # stays passes however slow the machine, since the refresh is held until the line after the assertion.
+        await asyncio.sleep(0.2)
         assert not starter.done() and not refresh.done()  # it does not leave under a refresh that still runs
         world.ending["models"].set()
         await ended_cancelled(starter)
