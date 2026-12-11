@@ -55,7 +55,7 @@ The fields of an entry:
 - kill: the points a launch is killed at by SIGKILL with the run unfinished (G1d, tests/test_lifecycle_kill.py), on
   every entry but the child run's: "hold", its driver's hold point (for index and Zotero runs, which commit as they go,
   past their first commit); "committed", for a kind whose driver offers that hold, a run that commits as it goes past
-  its first commit (a lookup of two identifiers); "recorded", a run that calls a model at its terminal write, its
+  its first commit (a lookup of three identifiers); "recorded", a run that calls a model at its terminal write, its
   steps recorded; "stopped", once a Stop on its held run has been answered, for every kind whose Stop is recorded.
   NO_KILL_ONCE_STOPPED says why the others have no "stopped".
 Where a value is None for the child run, nothing in the code says it yet: no backend module writes one.
@@ -131,15 +131,7 @@ CONTRACT = dict(
     lookup=Kind(kind="background", owners=("project",), sends=True, restart="inputs", pays=False, path=_LOCAL,
                 ending=False, details="materials", label="settings.workflowLookup", records=("material_ids",),
                 effect_outside=False,
-                differs={"L6": "a launch after a crash looks its identifiers up from the first again: one whose"
-                               " outcome committed before the crash is asked for again (its request and its outbound"
-                               " audit row again) and its outcome recorded again, and its paper's resolved_at,"
-                               " updated_at and retraction_checked_at are written again, later, with what the source"
-                               " answers (the test's, unchanged, fills nothing more); a graceful restart at the same"
-                               " point repeats it too, its run left running by the shutdown"
-                               " (backend/materials.py:637-649,"
-                               " backend/materials.py:682-701, backend/materials.py:883-885,"
-                               " backend/materials.py:915-921, backend/outbound_gate.py:1020, backend/runs.py:2839)"},
+                differs={},
                 driver="Lookup", kill=("hold", "committed", "stopped")),
     index=Kind(kind="background", owners=("project",), sends=False, restart="fresh", pays=False, path=_LOCAL,
                ending=True, details="materials", label="settings.workflowIndex", records=(), effect_outside=False,

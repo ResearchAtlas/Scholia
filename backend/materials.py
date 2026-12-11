@@ -42,7 +42,10 @@ tried again; a reading of that version that commits later (tried again, one past
 another project's of the same file) records a lookup for it in the same transaction, as at import (a
 Local only project's asks first; none in a review-locked project). Both runs name their materials in
 `inputs.material_ids`, the deletion service's scope link (backend/db/deletion.py), so deleting a
-material revokes them.
+material revokes them. A lookup started again (the launch after a crash or a quit, or a resume) reads
+what it recorded: a paper a source answered for (resolved or not found) for the identifier it gives
+now, whose answer still stands, is not asked for again and nothing more is written for it; an outcome
+that was no answer (unavailable, refused) is asked again.
 
 A paper reads Reading while its version's extraction runs, Ready once an extraction with text is
 committed, and Needs attention otherwise, with its reason.
@@ -596,7 +599,18 @@ async def _look_up(harness, active, project_id, inputs, pace):
         return await asyncio.to_thread(db.read, fn)
 
     async def write(fn):
-        return await asyncio.to_thread(db.write, fn)
+        """fn's write, followed to its end whatever cancels the run meanwhile (as Harness.work follows its work), so a
+        start stopped for a shutdown leaves no write to land after a later start has read the record (Harness.resume).
+        One that raises on a run asked to stop ends it stopped (the database closed on it)."""
+        try:
+            result, cancelled = await _through(asyncio.to_thread(db.write, fn))
+        except Exception:
+            if active.cancel_requested.is_set():
+                raise asyncio.CancelledError() from None
+            raise
+        if cancelled:
+            raise asyncio.CancelledError()
+        return result
 
     def close_if_idle(conn):  # in its transaction, so an addition that comes meanwhile keeps it open
         row = conn.execute("SELECT inputs FROM runs WHERE id = ?", (run_id,)).fetchone()
@@ -631,24 +645,48 @@ async def _look_up(harness, active, project_id, inputs, pace):
     def take(conn):
         """Each version's identifier, and the outcome of those that give none, in one transaction: a
         version with no reading committed is not_read, never no_identifier, so a reading that commits
-        later sees it (_serve) and this run can be tried again."""
+        later sees it (_serve) and this run can be tried again. With them, the papers an earlier start of
+        this run settled ({paper: its outcome}): a source answered for the identifier the paper gives now,
+        and the answer stands (_stands)."""
         if not _running(conn, run_id) or _revoked(conn, run_id):
             return None
         found = _identifiers(conn, project_id, materials, versions)
-        for material, (_, identifier, read) in found.items():
+        settled = {}
+        # What the run recorded before (a crash, a quit, a resume): the identifier _apply kept for each paper, in the
+        # transaction that wrote its outcome, and each paper's latest outcome
+        kept = json.loads(conn.execute("SELECT coalesce(json_extract(inputs, '$.identifiers'), '{}') FROM runs"
+                                       " WHERE id = ?", (run_id,)).fetchone()[0])
+        last = dict(conn.execute("SELECT json_extract(data, '$.material_id'), json_extract(data, '$.outcome')"
+                                 " FROM run_events WHERE run_id = ? AND type = 'step_finished' ORDER BY seq",
+                                 (run_id,)).fetchall())
+        for material, (version, identifier, read) in found.items():
             if identifier is None:  # and no identifier of an earlier pass of this run is kept beside it
+                outcome = "no_identifier" if read else "not_read"
                 conn.execute("UPDATE runs SET inputs = json_remove(inputs, ?) WHERE id = ?",
                              (f'$.identifiers."{material}"', run_id))
-                _event(conn, run_id, "step_finished", {"material_id": material,
-                                                       "outcome": "no_identifier" if read else "not_read"})
-        return found
+                if last.get(material) != outcome:  # recorded once, not again at each start
+                    _event(conn, run_id, "step_finished", {"material_id": material, "outcome": outcome})
+            elif kept.get(material) == ":".join(identifier) and last.get(material) in ("resolved", "not_found") \
+                    and _stands(conn, material, version, last[material]):
+                settled[material] = last[material]
+        return found, settled
 
-    wanted = await write(take)
-    if wanted is None:
+    taken = await write(take)
+    if taken is None:
         return {"identifiers": 0}, None
-    distinct = list(dict.fromkeys(found for _, found, _ in wanted.values() if found))
+    wanted, settled = taken
+    left = {}  # {identifier: the papers that give it and are not settled, [(material id, version id)]}, in order
+    for material, (version, found, _) in wanted.items():
+        if found:
+            pairs = left.setdefault(found, [])
+            if material not in settled:
+                pairs.append((material, version))
+    distinct = list(left)
     unread = any(not read for _, _, read in wanted.values())
-    active.progress = {"done": 0, "total": len(distinct)}
+    # identifiers with a record found, by this start or settled by an earlier one; one with no paper left counts done
+    answered = {wanted[material][1] for material, outcome in settled.items() if outcome == "resolved"}
+    done = sum(not pairs for pairs in left.values())
+    active.progress = {"done": done, "total": len(distinct)}
     if not distinct:
         if unread:  # a version had no text yet: its lookup comes with its reading, or Retry
             raise RunOutcome("failed", "not_read")
@@ -664,7 +702,7 @@ async def _look_up(harness, active, project_id, inputs, pace):
     if level == "local_only":
         approved = await _approval(read, write, run_id, project_id, inputs, distinct, wanted)
     # asking: the identifier in hand and the papers it is for
-    resolved, missed, asking, stale = 0, [], [None, []], []
+    missed, asking, stale = [], [None, []], []
 
     def admit(conn):
         """The gate's check of each request, in the transaction that decides it (after the source's turn,
@@ -679,9 +717,10 @@ async def _look_up(harness, active, project_id, inputs, pace):
         return True
 
     async with harness.gate.async_client(project_id, approved=approved, admit=admit) as client:
-        for done, (scheme, value) in enumerate(distinct, start=1):
-            mine = asking[1] = [(m, version) for m, (version, found, _) in wanted.items() if found == (scheme, value)]
-            asking[0] = (scheme, value)
+        for (scheme, value), mine in left.items():
+            if not mine:  # every paper that gives it is settled: nothing is asked or written for it
+                continue
+            asking[0], asking[1] = (scheme, value), mine
             if not await read(lambda conn: _current(conn, mine, (scheme, value))):  # every paper it was for has
                 # another file now, or a record that gives another identifier
                 found, outcome = None, "replaced"
@@ -705,13 +744,14 @@ async def _look_up(harness, active, project_id, inputs, pace):
             harness.start_follows(active)  # an index run a title change recorded starts now, not at the lookup's end
             if not written:
                 break
-            resolved += found is not None
+            answered.update([(scheme, value)] if found is not None else [])
             missed += [outcome] if outcome in ("unavailable", "refused") else []
+            done += 1
             active.progress = {"done": done, "total": len(distinct)}
     if missed or unread:  # a source gave no answer (or could not be asked), or a version had no text yet:
         # the run failed, and Retry asks again
         raise RunOutcome("failed", "unavailable" if "unavailable" in missed else "refused" if missed else "not_read")
-    return {"identifiers": len(distinct), "resolved": resolved}, None
+    return {"identifiers": len(distinct), "resolved": len(answered)}, None
 
 
 async def _write_if_running(write, run_id, fn):
@@ -722,6 +762,17 @@ async def _write_if_running(write, run_id, fn):
         fn(conn)
         return True
     return await write(guarded)
+
+
+def _stands(conn, material, version, outcome):
+    """Whether what a lookup recorded of a paper still holds of it: the version the lookup was made for is still its
+    file, and a paper it resolved still has its resolution (a file replaced, a DOI the researcher changed and a
+    re-import that moved its record away each clear it, with its retraction check). Details the researcher edited
+    take nothing from a lookup but that check, so they have no resolution to lose."""
+    row = conn.execute("SELECT m.resolved_at IS NOT NULL OR m.checked_by IS 'researcher' FROM materials m"
+                       " JOIN material_versions v ON v.material_id = m.id AND v.id = ? AND v.is_current = 1"
+                       " WHERE m.id = ?", (version, material)).fetchone()
+    return row is not None and (outcome == "not_found" or bool(row[0]))
 
 
 def _identifiers(conn, project_id, materials, versions):
