@@ -962,6 +962,40 @@ def test_the_first_error_from_the_system_is_the_one_that_leaves_not_a_later_clos
     assert not database.close_failed()
 
 
+@pytest.mark.parametrize("first", ["pread", "fstat"])
+def test_a_close_that_fails_after_an_earlier_error_from_the_system_does_not_replace_it(tmp_path, monkeypatch, caplog,
+                                                                                       first):
+    # Two failures in one check, on the log beside a file of one byte or less: its read (or its measure as it is
+    # opened) fails, then its close fails too, having released its descriptor
+    import fcntl
+    folder = tmp_path / "Research"
+    an_empty_file_beside_a_log(folder)
+    real, real_close = getattr(os, first), os.close
+
+    def the_log(fd):
+        return fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0].endswith(b"-wal")
+
+    def failing(fd, *args):
+        if the_log(fd):
+            raise OSError(errno.EIO, "Input/output error")
+        return real(fd, *args)
+
+    def closing(fd):
+        log = the_log(fd)
+        real_close(fd)
+        if log:
+            raise OSError(errno.ENXIO, "Device not configured")
+
+    descriptors = _descriptors()
+    monkeypatch.setattr(os, first, failing)
+    monkeypatch.setattr(os, "close", closing)
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    assert data_folder.database_problem(folder)[0] == "unchecked"
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (OSError, errno 5)"]
+    monkeypatch.undo()
+    assert _descriptors() == descriptors
+
+
 def test_a_close_that_fails_after_sqlite_s_verdict_of_damage_is_could_not_be_checked(tmp_path, monkeypatch):
     folder = tmp_path / "Research"
     a_newer_scholia_database_in_its_log(folder)
