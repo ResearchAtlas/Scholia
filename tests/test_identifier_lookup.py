@@ -941,6 +941,7 @@ async def test_retry_of_a_stopped_lookup_nothing_holds_does_the_work_once_and_le
 @pytest.mark.parametrize("kick", ["holds it after the retry commits", "holds it during the retry"])
 async def test_a_kick_and_a_retry_of_a_run_left_running_never_both_run_it(tmp_path, monkeypatch, kick):
     mock = MockScholarly(openalex={DOI: openalex_work(DOI, TITLE)})
+    mock.answers = {"api.openalex.org": [503] * 3, "api.crossref.org": [503] * 3}  # no answer: left to ask again
     async with started(tmp_path / "data", MockProvider(scholarly=mock)) as client:
         project = await project_of(client)
         result = await added(client, project, ("paper.pdf", synthetic.paper_pdf()))

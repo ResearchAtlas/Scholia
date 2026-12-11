@@ -38,9 +38,8 @@ watch on the writer included), and what the launch does with the run is checked 
   recorded as its dispatch with an unknown charge and its reservation settled at its estimate, its effect applied once;
   killed at its terminal write with its step recorded (recorded), it finishes from the record with no call of any role;
 - inputs: started again from its inputs, it ends once, in this launch, with its effect once, its question the one
-  asked before the kill, its requests the work left (but a lookup killed once its first identifier has committed,
-  which asks for that one again: its entry's L6 difference), and a paper that had a source key at the kill as it was in
-  its details, its times written again, later, only by that declared repeat;
+  asked before the kill, its requests the work left, and a paper that had a source key at the kill as it was, its
+  times included;
 - fresh (the index): the run left ends interrupted, its project's rows are by passage and paper those at the kill,
   and one fresh run embeds the passages it left, each once, each marked embedded with one vector on its row that names
   it.
@@ -59,10 +58,11 @@ archive's temporary file, which a kill leaves in its chosen folder, is removed b
 interrupted (backups._remove_temporary), in a thread the app does not wait for and the case does.
 
 What it does not prove: a kill at any other point (between a commit of a kind that commits as it goes and its next
-request: its hold point follows that commit with the request out; an archive's published file; a lookup's or a
-merge's write); a kill during the launch after, or twice in a row (tests/test_durability_kill.py kills a title run's
-twice); the record a kill leaves on another file system than this Mac's local one. No case kills a run that was revoked
-in its record. And these, each a writer every run of its kind goes through, guarded by its own tests:
+request: its hold point follows that commit with the request out; an archive's published file; a merge's write; a
+lookup's write is tests/test_lookup_restart_kill.py's); a kill during the launch after, or twice in a row
+(tests/test_durability_kill.py kills a title run's twice, tests/test_lookup_restart_kill.py a lookup's); the record a
+kill leaves on another file system than this Mac's local one. No case kills a run that was revoked in its record. And
+these, each a writer every run of its kind goes through, guarded by its own tests:
 - The index case reads that every passage has one vector on its row that names it, not the project the vector is filed
   under. The vector writer is the one every index run uses (`SearchIndex._store`); its own tests guard it.
 - For a turn killed with its steps recorded, the case reads that each recorded call has one dispatch and one answered
@@ -406,10 +406,8 @@ async def inputs(driver, client, watch, name, point, marker):
     """Item 8: started again from its inputs, it ends once in this launch (its terminal write is this launch's) with its
     effect once, and nothing done before the kill is done again: what it asks at the launch is the work left, once, an
     item Zotero's import committed before the kill is not asked for again, a paper resolved before the kill is as it
-    was, and the question it answers is the one it was held at, asked once. A lookup killed once its first identifier
-    has committed asks for that one again (its request, and its outbound audit row) and records its outcome again,
-    its paper's details as they were and its resolved_at, updated_at and retraction_checked_at later, as its entry's
-    L6 difference says (its driver's `relaunched`)."""
+    was, and the question it answers is the one it was held at, asked once. A lookup killed once two identifiers have
+    committed (one resolved, one not found) asks for neither again."""
     run_id = marker["run_id"]
     let_go(driver, client, run_id)
     await ended(client, run_id)
@@ -420,9 +418,6 @@ async def inputs(driver, client, watch, name, point, marker):
                     " ORDER BY seq", run_id)]
         assert found == [("ask", marker["ask"]), ("ask_answered", marker["ask"])]
     again, applied = AGAIN[name], driver.applied
-    repeated = point == "committed" and "L6" in CONTRACT[name].differs
-    if repeated:
-        again, applied = driver.relaunched
     assert await record(client, run_id) == [("succeeded", None)]
     assert plain(await driver.effect(client, run_id)) == plain(applied)
     await through(client, watch, name, run_id)
@@ -431,9 +426,8 @@ async def inputs(driver, client, watch, name, point, marker):
                                 " ORDER BY id", json.dumps([paper for paper, *_ in marker["papers"]]))
     assert [(paper, title, key, json.loads(csl), retraction) for paper, title, key, csl, retraction, *_ in papers] == [
         (paper, title, key, json.loads(csl), retraction) for paper, title, key, csl, retraction, *_ in marker["papers"]]
-    # its times: written again, later, by the declared repeat; else as they were
-    assert all((now > then) if repeated else (now == then) for paper, before in zip(papers, marker["papers"])
-               for now, then in zip(paper[5:], before[5:])), (papers, marker["papers"])
+    # its times, as they were
+    assert [paper[5:] for paper in papers] == [tuple(before[5:]) for before in marker["papers"]]
     # the offer's download, a task of its own that may ask its source after the run has ended: ended first
     if (download := getattr(client.state.get("local_helper"), "download", None)) is not None:
         await asyncio.wait({download.task}, timeout=10)
