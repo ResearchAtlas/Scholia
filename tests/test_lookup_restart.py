@@ -502,8 +502,9 @@ async def test_an_identifier_two_papers_gave_one_since_replaced_is_not_asked_aga
 
 
 @pytest.mark.parametrize("source", ["upload", pytest.param("reference_file", marks=pytest.mark.xfail(
-    strict=True, reason="not decided yet: a reference file's paper whose details the researcher edited after it"
-                        " resolved is identified by its file alone, so a start records no_identifier for it"))])
+    strict=True, reason="a reference file's paper whose details the researcher edited after it resolved is identified"
+                        " by its file alone, so a start records no_identifier for it; this test says its lookup"
+                        " should stay as it was"))])
 async def test_a_settled_paper_the_researcher_then_edited_is_left_as_it_was(tmp_path, monkeypatch, source):
     reached = held_at(monkeypatch, HELD, sent=False)
     data, mock = tmp_path / "data", MockScholarly(openalex=RECORDS)
@@ -704,8 +705,9 @@ async def test_a_local_only_lookup_whose_identifiers_changed_since_the_answer_as
         assert [step for step in await steps(client, run_id) if step[0] == first["id"]] == [(first["id"], "resolved")]
 
 
-@pytest.mark.xfail(strict=True, reason="not decided yet: a Local only lookup asks its question again whenever the"
-                                       " batch's identifiers changed, also when nothing is left to send")
+@pytest.mark.xfail(strict=True, reason="a Local only lookup asks its question again whenever the batch's identifiers"
+                                       " changed, also when nothing is left to send; this test says it should not ask"
+                                       " then")
 async def test_a_local_only_lookup_with_nothing_left_to_send_asks_nothing(tmp_path):
     # FIRST and UNKNOWN settled, the terminal record lost, and UNKNOWN's record lost its DOI meanwhile: the launch has
     # nothing to send. This says it then asks nothing.
@@ -768,6 +770,30 @@ async def test_a_stop_that_comes_while_an_answer_is_being_written_and_the_write_
         assert (run["status"], run["cancel_reason"]) == ("cancelled", "researcher")
         assert asked(mock) == [openalex(FIRST)]
         assert await steps(client, run_id) == []
+
+
+async def test_an_answer_written_after_a_shutdown_began_ends_the_start_with_nothing_more_sent(tmp_path, monkeypatch):
+    # FIRST's answer is in its worker, waiting for the database, when the harness is shut down (its wait cut short).
+    # Once the write lands, the start ends there: LAST is not asked, and the run's record reads running, with FIRST's
+    # step alone, for the next start.
+    data, mock = tmp_path / "data", MockScholarly(openalex=RECORDS)
+    async with started(data, MockProvider(scholarly=mock)) as client:
+        harness = client.state["harness"]
+        entered, gate = held_write(monkeypatch, client.state["db"],
+                                   lambda fn: "guarded" in getattr(fn, "__qualname__", ""))
+        try:
+            project = await project_of(client)
+            result = await imported(client, project, papers(FIRST, LAST))
+            run_id, (first, _) = result["lookup_run_id"], result["imported"]
+            assert await asyncio.to_thread(entered.wait, 20)
+            task = harness.registry.runs[run_id].task
+            assert await harness.shutdown(timeout=0.2) == 1  # the start still waits for its write
+        finally:
+            gate.set()
+        await asyncio.wait_for(asyncio.wait({task}), 20)
+        assert asked(mock) == [openalex(FIRST)]
+        assert await rows(client, "SELECT status FROM runs WHERE id = ?", run_id) == [("running",)]
+        assert await steps(client, run_id) == [(first, "resolved")]
 
 
 async def test_an_answer_still_being_written_when_the_run_is_resumed_is_not_asked_for_again(tmp_path, monkeypatch):
