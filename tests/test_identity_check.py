@@ -34,7 +34,7 @@ from backend import data_folder, desktop
 from backend.db import DB_NAME, database
 from network_guard import allow_command, allow_subprocess, register_server
 from scholia_app import FakeKeyring
-from test_data_folder import _window, a_newer_scholia_database_in_its_log, apfs
+from test_data_folder import _window, a_newer_scholia_database_in_its_log, apfs, opens_recorded
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = "Night shift interviews, ward 7"  # a project's name: what a copy of the database would hold
@@ -996,6 +996,63 @@ def test_a_close_that_fails_after_an_earlier_error_from_the_system_does_not_repl
     assert _descriptors() == descriptors
 
 
+@pytest.mark.parametrize("order", ["the database's first read, then its close", "the log's close, then the database's"])
+def test_the_first_error_from_the_system_leaves_also_inside_the_connection_s_making_or_its_closing(
+        tmp_path, monkeypatch, caplog, order):
+    # SQLite reads the database's header while the connection is being made, and closes both files in one close: the
+    # later error arrives with the earlier one as its context
+    import fcntl
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    real_pread, real_close, read = os.pread, os.close, []
+
+    def named(fd):
+        return fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0]
+
+    def reading(fd, amount, offset):
+        if order.startswith("the database's") and named(fd).endswith(b".sqlite3") and not read:
+            read.append(fd)
+            raise OSError(errno.EIO, "Input/output error")
+        return real_pread(fd, amount, offset)
+
+    def closing(fd):  # the connection's closes only: its files' (xClose)
+        name, connection = named(fd), sys._getframe(1).f_code.co_name == "xClose"
+        real_close(fd)
+        if connection and name.endswith(b"-wal"):
+            raise OSError(errno.EIO, "Input/output error")
+        if connection and name.endswith(b".sqlite3") and (read or order.startswith("the log's")):
+            raise OSError(errno.ENXIO, "Device not configured")
+
+    descriptors = _descriptors()
+    monkeypatch.setattr(os, "pread", reading)
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "close", closing)
+        caplog.set_level("WARNING", logger=data_folder.log.name)
+        assert data_folder.database_problem(folder)[0] == "unchecked"
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (OSError, errno 5)"]
+    assert _descriptors() == descriptors
+
+
+def test_a_link_at_the_database_s_name_is_unsafe_whatever_the_look_at_the_log_s_name_does(tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    this_versions_database(tmp_path / "elsewhere")
+    folder.mkdir()
+    os.symlink(tmp_path / "elsewhere" / DB_NAME, folder / DB_NAME)
+    _failing_where(monkeypatch, "lstat", lambda target, caller: errno.EIO if str(target).endswith("-wal") else None)
+    with pytest.raises(desktop.UnsafeDataFolderError):
+        data_folder.database_problem(folder)
+
+
+def test_a_fifo_at_the_database_s_name_is_answered_from_the_look_and_never_opened(tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    folder.mkdir()
+    os.mkfifo(folder / DB_NAME)
+    opened = opens_recorded(monkeypatch)
+    found = in_time(lambda: data_folder.database_problem(folder))
+    assert found == ("unchecked", "something that is not a database file has its name")
+    assert [path for path, flags in opened if str(path).endswith(DB_NAME)] == []
+
+
 def test_a_close_that_fails_after_sqlite_s_verdict_of_damage_is_could_not_be_checked(tmp_path, monkeypatch):
     folder = tmp_path / "Research"
     a_newer_scholia_database_in_its_log(folder)
@@ -1074,6 +1131,28 @@ SWEPT_STATES = [current_version_with_a_write_in_its_log, a_newer_scholia_databas
                 a_file_that_is_not_a_database, a_fifo_at_the_logs_name, an_empty_file_beside_a_log]
 
 
+_READ = {("lstat", "", "database_problem"), ("lstat", "-wal", "database_problem"), ("lstat", "", "realpath"),
+         ("open", "", "_open_read_only"), ("fstat", "", "_open_read_only"), ("close", "", "check_identity"),
+         ("lstat", "-wal", "check_identity")}  # every check's: the caller's looks, the resolve, the first open, the log's
+_WITH_THE_LOG = _READ | {("stat", "", "stat"), ("lstat", "-wal", "xAccess"), ("open", "-wal", "_open_read_only"),
+                         ("fstat", "-wal", "_open_read_only"), ("open", "", "_open_read_only")} | {
+    (call, name, caller) for name in ("", "-wal") for call, caller in (("fstat", "xFileSize"), ("pread", "xRead"),
+                                                                      ("close", "xClose"))}
+# What the sweep must record for each state: the number of calls, and each (call, the name after scholia.sqlite3,
+# the calling function); so that a call that stops being recorded fails the test, not only shrinks the sweep
+SWEPT_CALLS = {
+    "current_version_with_a_write_in_its_log": (34, _WITH_THE_LOG),
+    "a_newer_scholia_database_in_its_log": (32, _WITH_THE_LOG),
+    "this_versions_database": (7, _READ),
+    "a_file_that_is_not_a_database": (7, _READ),
+    "a_fifo_at_the_logs_name": (7, _READ),
+    "an_empty_file_beside_a_log": (13, _READ | {("stat", "", "stat"), ("open", "-wal", "_open_read_only"),
+                                                ("fstat", "-wal", "_open_read_only"), ("pread", "-wal", "check_identity"),
+                                                ("close", "-wal", "check_identity")}),
+}
+SWEPT_ERRORS = (errno.EIO, errno.EACCES, errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+
 def _problem(folder):
     found = data_folder.database_problem(folder)
     return found and found[0]
@@ -1093,10 +1172,12 @@ def test_one_failing_call_of_the_check_s_own_is_could_not_be_checked_with_that_c
         counted = _Calls(folder)
         counted.install(patched)
         assert _problem(folder) == baseline
+    recorded = {(call, name[len(DB_NAME):], caller) for call, name, caller in counted.made}
+    assert (len(counted.made), recorded) == SWEPT_CALLS[left.__name__]
     caplog.set_level("WARNING", logger=data_folder.log.name)
     wrong, cases = [], 0
     for fail in range(len(counted.made)):
-        for error in (errno.EIO, errno.EACCES, errno.ENOENT):
+        for error in SWEPT_ERRORS:
             cases += 1
             caplog.clear()
             descriptors = _descriptors()
@@ -1117,4 +1198,4 @@ def test_one_failing_call_of_the_check_s_own_is_could_not_be_checked_with_that_c
             if found != "unchecked" or _log_line(caplog) != line or after or _descriptors() != descriptors \
                     or str(tmp_path) in caplog.text:
                 wrong.append((calls.made[fail], error, found, _log_line(caplog), after))
-    assert (cases, wrong) == (len(counted.made) * 3, [])
+    assert (cases, wrong) == (SWEPT_CALLS[left.__name__][0] * len(SWEPT_ERRORS), [])

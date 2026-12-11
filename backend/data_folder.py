@@ -140,13 +140,13 @@ def database_problem(folder):
     path = folder / DB_NAME
     try:
         kinds = []
-        for name in (path, path.with_name(DB_NAME + "-wal")):
+        for name in (path, path.with_name(DB_NAME + "-wal")):  # the database's first: a link there is unsafe at once
             try:
                 kinds.append(stat.S_IFMT(os.lstat(name).st_mode))
             except FileNotFoundError:  # only "not found" is nothing there: any other error looking is raised
                 kinds.append(None)
-        if stat.S_IFLNK in kinds:
-            raise UnsafeDataFolderError("Scholia will not open its data folder: its database or its log is a link")
+            if kinds[-1] == stat.S_IFLNK:
+                raise UnsafeDataFolderError("Scholia will not open its data folder: its database or its log is a link")
         if kinds[0] is None:
             return None
         if kinds[0] != stat.S_IFREG:  # a folder, a FIFO or another non-file under the database's name: never opened

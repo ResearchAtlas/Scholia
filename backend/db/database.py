@@ -725,7 +725,7 @@ def check_identity(path, latest=len(MIGRATIONS)):
     wal = path.with_name(path.name + "-wal")
     try:
         log = os.lstat(wal)
-    except (FileNotFoundError, NotADirectoryError):  # no log; any other error looking at it is raised
+    except FileNotFoundError:  # no log; any other error looking at it is raised
         log = None
     if log is None or not stat.S_ISREG(log.st_mode) or not log.st_size:
         return _check_identity(path.as_uri() + "?mode=ro&immutable=1", latest)  # immutable: no log is read
@@ -745,8 +745,10 @@ def check_identity(path, latest=len(MIGRATIONS)):
             return _read_with_log(path, latest)  # a read that gives an answer gives it
         except (ForeignDatabaseError, NewerDatabaseError):
             raise
-        except OSError:
-            raise  # an error from the system, in the read-only files' own calls: never read again
+        except OSError as error:  # an error from the system, in the read-only files' own calls: never read again
+            while isinstance(error.__context__, OSError):  # a close's error that followed it gives way to it
+                error = error.__context__
+            raise error
         except (apsw.CorruptError, apsw.NotADBError, apsw.IOError) as error:
             causes.append(error)  # SQLite's own verdict; maybe a running instance wrote under this read: made again
         except Exception as error:  # any other failure, of SQLite's or of the read-only files' own code
@@ -873,7 +875,7 @@ class _ReadOnlyFiles(apsw.VFS):
             return False  # as the copy the check once read: a rollback journal beside the database is not read
         try:
             found = os.lstat(name)
-        except (FileNotFoundError, NotADirectoryError):  # any other error looking at it is raised
+        except FileNotFoundError:  # any other error looking at it is raised
             if name.endswith("-wal"):  # the check reads through this layer only once it found a log: it went since
                 raise
             return False
