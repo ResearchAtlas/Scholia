@@ -262,8 +262,8 @@ def run(data_dir, open_window, *, keyring_backend=None, transport=None, listenin
     folder, which may record that the researcher chose another (see data_folder).
 
     A data folder Scholia will not open (synced, on a network, unsafe, or a chosen one
-    that is not there, holds another application's or a newer version's database, or
-    holds one that could not be checked) is not touched: the window shows why, through
+    that is not there, lies inside another data folder, holds another application's or a newer
+    version's database, or holds one that could not be checked) is not touched: the window shows why, through
     data_folder's limited app, and the researcher can choose another place for the next
     launch. The default folder's
     database is checked as it opens, as before (a newer one is refused).

@@ -1,6 +1,6 @@
 // i18n: migrated
 // The data-folder screen (S2): shown only when Scholia will not open its data folder. The
-// backend reports why in /api/health (data_folder_problem: "synced", "unsafe", "missing",
+// backend reports why in /api/health (data_folder_problem: "synced", "unsafe", "missing", "inside",
 // "foreign", "newer" or "unchecked"), and records another place for the next launch (POST /api/data-folder,
 // backend/data_folder.py).
 import { useState } from 'react';
@@ -12,7 +12,7 @@ import { FolderField } from './FolderField.jsx';
 import { Button } from '@/components/ui/button';
 
 const REASONS = { synced: 'dataFolder.synced', unsafe: 'dataFolder.unsafe', missing: 'dataFolder.missing',
-  foreign: 'dataFolder.foreign', newer: 'dataFolder.newer', unchecked: 'dataFolder.unchecked' };
+  inside: 'dataFolder.inside', foreign: 'dataFolder.foreign', newer: 'dataFolder.newer', unchecked: 'dataFolder.unchecked' };
 
 export function DataFolderScreen({ health }) {
   const t = useT();
