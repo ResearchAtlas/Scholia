@@ -7,6 +7,7 @@ one state again (all the backup's, or all as before), and nothing is left in sta
 """
 
 import asyncio
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -116,7 +117,7 @@ async def prepare(data):
 def run_child(data, scenario, generation):
     with allow_subprocess(sys.executable):
         result = subprocess.run([sys.executable, "-c", CHILD, str(data), scenario, generation], cwd=ROOT,
-                                capture_output=True, timeout=120)
+                                capture_output=True, timeout=120, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     assert result.returncode == -9, result.stderr.decode()[-2000:]  # killed at the step under test
 
 
@@ -521,7 +522,7 @@ def project_names(data):
 def restore_audits(client):
     import json
     return asyncio.to_thread(client.state["db"].read, lambda conn: [json.loads(data) for (data,) in conn.execute(
-        "SELECT data FROM audit_log WHERE event = 'restore'")])
+        "SELECT data FROM audit_log WHERE event = 'restore' ORDER BY seq")])
 
 
 def failing_recovery(monkeypatch, times):
@@ -664,8 +665,10 @@ async def test_a_restore_out_of_a_damaged_folder_that_cannot_be_committed_leaves
         monkeypatch.setattr(backups_module, "_commit_journal", cannot_commit)
         response = await client.post("/api/backups/restore", json={"generation": backup})
         assert (response.status_code, response.json()["code"]) == (500, "restore_failed")
-        assert (await client.get("/api/projects")).json()["code"] == "database_damaged"  # limited again, offering restore
-        assert "database_damaged" in (await client.get("/api/health")).json()
+        inside = (await client.get("/api/health")).json()["database_damaged"]
+        assert (await client.get("/api/projects")).json()["code"] == "restore_interrupted"  # limited again
+    async with started(data, setup=False) as client:  # for the reason the next launch gives
+        assert (await client.get("/api/health")).json()["database_damaged"] == inside
 
 
 async def test_a_failed_restore_never_undoes_an_earlier_committed_one(tmp_path, monkeypatch):

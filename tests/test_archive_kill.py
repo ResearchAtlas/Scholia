@@ -434,9 +434,12 @@ async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_remov
             assert copy.status == "succeeded" and await asyncio.to_thread(entered.wait, 10)
             # B restores that copy and is killed with it in place; its journal then cannot be read
             await asyncio.to_thread(run_child, second, copy.result["file"], "restore_killed")
-            with contextlib.closing(sqlite3.connect(f"{(second / DB_NAME).as_uri()}?mode=ro", uri=True)) as conn:
-                assert conn.execute("SELECT json_extract(inputs, '$.restored') FROM runs WHERE id = ?",
-                                    (export,)).fetchone() == (1,)  # marked in the copy it came in, before B ran
+
+            def in_place():  # the export's record in B's database, read with no app open
+                with contextlib.closing(sqlite3.connect(f"{(second / DB_NAME).as_uri()}?mode=ro", uri=True)) as conn:
+                    return conn.execute("SELECT status, json_extract(inputs, '$.restored') FROM runs WHERE id = ?",
+                                        (export,)).fetchone()
+            assert in_place() == ("running", 1)  # marked in the copy it came in, before B ran
             journal, temporary = second / "backups" / backups_module.JOURNAL, shared / f".scholia-{export}.zip.tmp"
             journal.write_text("{ not json")
             with pytest.MonkeyPatch.context() as patch:  # B's launch is limited; a second restore from there fails
@@ -449,6 +452,7 @@ async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_remov
             removals_ended()
             assert temporary.exists() and not go.is_set()  # C's restored app started and was stopped: nothing removed
             assert journal.exists() and backups_module._read_journal(second) == {}  # still no whole journal: limited
+            assert in_place() == ("running", 1)  # the database put back is the copy, its mark kept
             async with started(second, setup=False) as two:  # the next launch is as limited as before: it starts no run
                 assert (await two.get("/api/health")).json()["database_damaged"] == before
                 assert (await two.get("/api/projects")).json()["code"] == "restore_interrupted"
