@@ -13,6 +13,7 @@ a put back that leaves an earlier unfinished journal in place while the app ran 
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -141,8 +142,12 @@ AT_THE_PATH = {  # what may be at the journal's path, made there
     "JSON of another shape": lambda path: path.write_bytes(b"[]"),
     "a direction it does not know": lambda path: path.write_text(json.dumps({**WHOLE, "direction": "sideways"})),
     "a folder outside backups/": lambda path: path.write_text(json.dumps({**WHOLE, "staged": "../outside/restore"})),
+    "a folder that climbs out of backups/": lambda path: path.write_text(json.dumps(
+        {**WHOLE, "staged": "backups/../../elsewhere/restore"})),
+    "a folder not under backups/": lambda path: path.write_text(json.dumps({**WHOLE, "aside": "elsewhere/restore"})),
+    "a folder that is not a string": lambda path: path.write_text(json.dumps({**WHOLE, "staged": 5})),
     "the record a put back leaves": lambda path: path.write_text(json.dumps({"audits": [{"id": "row"}]})),
-    "a record with rows of another shape": lambda path: path.write_text(json.dumps({"audits": [1, {"id": "row"}]})),
+    "a record with rows of another shape": lambda path: path.write_text(json.dumps({"audits": [1, {}, {"id": "row"}]})),
     "a record whose rows are not a list": lambda path: path.write_text(json.dumps({"audits": 5})),
     "a directory": lambda path: path.mkdir(),
     "a link to nothing": lambda path: path.symlink_to(path.with_name("nowhere.json")),
@@ -161,6 +166,8 @@ def at(path):
 
 @pytest.mark.parametrize("kind", list(AT_THE_PATH))
 async def test_the_one_reader_takes_only_a_whole_journal_as_one_and_only_an_empty_path_as_none(tmp_path, kind):
+    if kind == "a file that cannot be read" and os.geteuid() == 0:
+        pytest.skip("a file's mode keeps nothing from root")
     data = tmp_path / "data"
     path = data / "backups" / backups_module.JOURNAL
     (data / "backups" / backups_module.STAGING / "left").mkdir(parents=True)  # a copy a failed clean-up left
@@ -171,7 +178,9 @@ async def test_the_one_reader_takes_only_a_whole_journal_as_one_and_only_an_empt
                                                       else {})
         assert backups_module._replay_pending(data) == (kind != "nothing")  # staging is kept, a restore is limited
         rows = kind in ("a whole journal", "a direction it does not know", "a folder outside backups/",
-                        "the record a put back leaves", "a record with rows of another shape")
+                        "a folder that climbs out of backups/", "a folder not under backups/",
+                        "a folder that is not a string", "the record a put back leaves",
+                        "a record with rows of another shape")
         assert backups_module._audits_to_write(data) == ([{"id": "row"}] if rows else [])  # carried by the next one
         assert backups_module._purge_staging(data) == ((1, 0) if kind in ("nothing", "a whole journal") else (0, 1))
         if kind != "a whole journal":
@@ -189,6 +198,14 @@ async def test_the_one_reader_takes_only_a_whole_journal_as_one_and_only_an_empt
             path.chmod(0o600)
 
 
+async def test_a_backups_entry_that_is_not_a_folder_holds_no_journal(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "backups").write_bytes(b"a file")  # nothing can be at backups/restore.json: as when nothing is there
+    assert backups_module._read_journal(data) is None and not backups_module._replay_pending(data)
+    assert backups_module._audits_to_write(data) == [] and backups_module.finish_interrupted_restore(data) is None
+
+
 MADE = {  # in place of the first restore's journal
     "a directory": lambda path: (path.unlink(), path.mkdir()),
     "a link to nothing": lambda path: (path.unlink(), path.symlink_to(path.with_name("nowhere.json"))),
@@ -200,6 +217,8 @@ MADE = {  # in place of the first restore's journal
 @pytest.mark.parametrize("kind", list(MADE))
 async def test_a_launch_over_anything_at_the_journals_path_but_a_whole_journal_is_limited_and_moves_nothing(
         tmp_path, kind):
+    if kind == "a file that cannot be read" and os.geteuid() == 0:
+        pytest.skip("a file's mode keeps nothing from root")
     data = tmp_path / "data"
     backup, kept, later = await prepare(data)
     names = {kept: "Kept", later: "Later"}
@@ -322,3 +341,28 @@ async def test_a_put_back_that_leaves_an_earlier_unfinished_journal_in_place_lea
         rows = await restore_audits(client)
     assert [row["id"] for row in rows] == [first.json()["id"], third.json()["id"]]  # the first one's row, carried, once
     assert (data / "backups" / third.json()["damaged_copy"]).is_dir()  # the folder it found is kept
+
+
+async def test_a_restore_that_fails_after_one_that_committed_with_its_row_unwritten_leaves_the_app_running(tmp_path):
+    data = tmp_path / "data"
+    backup, kept, later = await prepare(data)
+
+    def failing(*args):
+        raise OSError("I/O error")
+
+    async with started(data, setup=False) as client:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(backups_module, "_audit_restore", failing)
+            first = await client.post("/api/backups/restore", json={"generation": backup})
+        assert first.status_code == 200 and first.json()["not_recorded"] == ["audit"]  # committed, row unwritten
+        with pytest.MonkeyPatch.context() as patch:
+            undo = failing_recovery(patch, 1)  # the restored app cannot start: it is put back
+            second = await client.post("/api/backups/restore", json={"generation": backup})
+            undo()
+        assert (second.status_code, second.json()["code"]) == (500, "restore_failed")
+        assert backups_module._read_journal(data)["direction"] == "done"  # committed, still holding the first row
+        assert "database_damaged" not in (await client.get("/api/health")).json()  # not limited: it runs on
+        assert {p["name"] for p in (await client.get("/api/projects")).json()["projects"]} == {"General", "Kept"}
+    async with started(data, setup=False) as client:  # the launch writes the first restore's row and ends the journal
+        assert [row["id"] for row in await restore_audits(client)] == [first.json()["id"]]
+    assert not (data / "backups" / backups_module.JOURNAL).exists()

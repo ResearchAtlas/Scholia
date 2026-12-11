@@ -1174,13 +1174,13 @@ def _commit_journal(data_dir, journal, audits):
 
 
 def _journal_file(data_dir):
-    """What is at the restore journal's path, parsed: None when nothing is there, {} when it cannot be read or parsed
-    (a link to nothing, a directory, a file that cannot be read, bytes the parser gives up on, deep nesting included).
-    The one place the journal is read: through _read_journal, and _audits_to_write."""
+    """What is at the restore journal's path, parsed: None when nothing is there (backups/ not a folder included), {}
+    when it cannot be read or parsed (a link to nothing, a directory, a file that cannot be read, bytes the parser gives
+    up on, deep nesting included). The one place the journal is read: through _read_journal, and _audits_to_write."""
     path = Path(data_dir) / "backups" / JOURNAL
     try:
         return json.loads(path.read_bytes())
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return {} if path.is_symlink() else None
     except (OSError, ValueError, RecursionError):
         return {}
@@ -1227,10 +1227,11 @@ def _replay_pending(data_dir):
 
 def _audits_to_write(data_dir):
     """The audit rows the journal there carries and has not written yet: a whole journal's, or those a put back left
-    with the {} of a journal that could not be read (_back), so the restore that commits writes them."""
+    with the {} of a journal that could not be read (_back), so the restore that commits writes them. Only rows
+    _audit_restore can write (objects with an id): another would keep a committed journal waiting for it for good."""
     found = _journal_file(data_dir)
     rows = found.get("audits") if isinstance(found, dict) else None
-    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    return [row for row in rows if isinstance(row, dict) and "id" in row] if isinstance(rows, list) else []
 
 
 def _audit_restore(conn, record):
