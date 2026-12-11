@@ -61,12 +61,15 @@ async def test_health_says_a_restore_is_under_way_while_it_reads_the_journal_und
         backup = await a_backup_then_a_project(client)
         checking, release = hold(monkeypatch, backups_module, "_replay_pending")
         restore = asyncio.create_task(client.post("/api/backups/restore", json={"generation": backup}))
-        await asyncio.to_thread(checking.wait, 10)
-        assert client.state["restore_lock"].locked()
-        assert (await client.get("/api/health")).json().get("restoring") is True
-        assert await names(client) == (200, {"General", "Made after the backup"})
-        release.set()
-        assert (await restore).status_code == 200
+        try:
+            assert await asyncio.to_thread(checking.wait, 10)
+            assert client.state["restore_lock"].locked()
+            assert (await client.get("/api/health")).json().get("restoring") is True
+            assert await names(client) == (200, {"General", "Made after the backup"})
+        finally:  # whatever fails in here: the held read is let go, and its request ends before the app closes
+            release.set()
+            answer = await restore
+        assert answer.status_code == 200
         assert "restoring" not in (await client.get("/api/health")).json()
 
 

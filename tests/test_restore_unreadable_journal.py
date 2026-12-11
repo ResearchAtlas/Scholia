@@ -196,7 +196,7 @@ async def test_the_one_reader_takes_only_a_whole_journal_as_one_and_only_an_empt
                             "JSON null", "a record whose rows are not a list", "a directory", "a link to nothing",
                             "a file that cannot be read")  # each other kind holds one row with a string id
         assert backups_module._audits_to_write(data) == ([{"id": "row"}] if rows else [])  # carried by the next one
-        assert backups_module._purge_staging(data) == ((1, 0) if kind in ("nothing", "a whole journal") else (0, 1))
+        assert backups_module._purge_staging(data) == ((1, 0) if kind == "nothing" else (0, 1))  # kept while unfinished
         if kind != "a whole journal":
             found = at(path)
             if kind == "nothing":
@@ -356,22 +356,34 @@ EARLIER = {  # what the second restore's unfinished journal says it replaced
 }
 
 
-@pytest.mark.parametrize("earlier", [*EARLIER, "none, and the journal is done"])
-async def test_delete_everywhere_keeps_what_an_unfinished_journal_and_the_ones_it_replaced_need(tmp_path, earlier):
+@pytest.mark.parametrize("earlier", [*EARLIER, "none", "none, and the journal is done"])
+async def test_delete_everywhere_keeps_all_of_staging_while_a_journal_is_unfinished(tmp_path, earlier):
     data = tmp_path / "data"
     staging = data / "backups" / backups_module.STAGING
     for folder in ("a", "b", "left"):  # the first restore's, the second's, and a copy a failed clean-up left
         (staging / folder / "restore").mkdir(parents=True)
     second = {**WHOLE, "id": "b", "staged": "backups/.staging/b/restore", "aside": "backups/.staging/b/replaced"}
     (data / "backups" / backups_module.JOURNAL).write_text(json.dumps(
-        {**second, "direction": "done"} if earlier not in EARLIER else {**second, "replaced": EARLIER[earlier]}))
+        {**second, "direction": "done"} if earlier.endswith("done") else second if earlier == "none"
+        else {**second, "replaced": EARLIER[earlier]}))
     removed, left = backups_module._purge_staging(data)
-    if earlier == "a whole one":  # both restores' folders kept, the leftover goes
-        assert (removed, left) == (1, 0) and sorted(p.name for p in staging.iterdir()) == ["a", "b"]
-    elif earlier in EARLIER:  # what it needed cannot be told: nothing goes
-        assert (removed, left) == (0, 3) and sorted(p.name for p in staging.iterdir()) == ["a", "b", "left"]
-    else:  # a committed restore needs no staging
+    if earlier.endswith("done"):  # a committed restore needs no staging
         assert (removed, left) == (3, 0) and not any(staging.iterdir())
+    else:  # unfinished: nothing goes, whatever the journal and the ones it keeps name
+        assert (removed, left) == (0, 3) and sorted(p.name for p in staging.iterdir()) == ["a", "b", "left"]
+
+
+async def test_delete_everywhere_follows_no_names_beside_an_unfinished_journal(tmp_path):
+    # The journal names X, the folder on disk is x: on a volume that reads the two as one, a purge that compared the
+    # names it was given with the folders it found would remove the folder the journal needs
+    data = tmp_path / "data"
+    staging = data / "backups" / backups_module.STAGING
+    (staging / "x" / "replaced").mkdir(parents=True)
+    (staging / "x" / "replaced" / "scholia.sqlite3").write_bytes(b"the database from before the restore")
+    (data / "backups" / backups_module.JOURNAL).write_text(json.dumps(
+        {**WHOLE, "staged": "backups/.staging/X/restore", "aside": "backups/.staging/X/replaced"}))
+    assert backups_module._purge_staging(data) == (0, 1)
+    assert (staging / "x" / "replaced" / "scholia.sqlite3").read_bytes() == b"the database from before the restore"
 
 
 @pytest.mark.parametrize("code", ["EIO", "EACCES", "ELOOP", "EBADF"])  # the last two, pathlib's own look passes over
@@ -703,6 +715,8 @@ NEVER_WRITTEN = {  # unreadable: no writer writes it, and a replay, a put back o
     "a part after restore": {**WHOLE, "staged": "backups/.staging/x/restore/more"},
     "a second part that is not the staging folder": {**WHOLE, "staged": "backups/daily/x/restore"},
     "a part below a damaged copy's name": {**WHOLE, "aside": "backups/damaged/20261211T000000000000Z/more"},
+    "the staging folder's name in another case": {**WHOLE, "staged": "backups/.STAGING/x/restore"},
+    "restore in another case": {**WHOLE, "staged": "backups/.staging/x/Restore"},
     "an earlier journal that is null": {**WHOLE, "replaced": None},
     "an earlier journal that is a list": {**WHOLE, "replaced": []},
     "no id": {key: value for key, value in WHOLE.items() if key != "id"},
@@ -743,6 +757,140 @@ async def test_a_whole_journal_is_one_the_writers_write_in_every_field_a_caller_
             backups_module._back_from_journal(data, True, backups_module._journal_file(data))
         assert backups_module._purge_staging(data) == (0, 2) and at(path) == found
         assert sorted(p.name for p in staging.iterdir()) == ["left", "x"]
+
+
+A = {**WHOLE, "id": "a", "audits": [{"id": "row"}], "staged": "backups/.staging/a/restore",
+     "aside": "backups/.staging/a/replaced"}
+NOT_KEPT = {  # an earlier journal no restore keeps: not whole, or done
+    **NEVER_WRITTEN,
+    "done": {**A, "direction": "done"},
+    "done, and its id a list": {**A, "direction": "done", "id": []},
+    "a listed that is null, where the journal over it has a list": {**A, "listed": None},
+}
+
+
+@pytest.mark.parametrize("kind", ["as a restore keeps it", *NOT_KEPT])
+@pytest.mark.parametrize("depth", [2, 3])
+@pytest.mark.parametrize("caller", ["a launch over a back journal", "a launch whose replay failed", "in process"])
+async def test_an_earlier_journal_a_put_back_writes_back_passes_the_readers_check_or_only_its_record_goes_back(
+        tmp_path, caller, depth, kind):
+    # The earlier journal a restore keeps is the one journal acted on that was not just read from the path: one that
+    # says "done", or is not whole, must never be taken as committed by whoever the put back hands it to
+    data = tmp_path / "data"
+    (data / "backups" / backups_module.STAGING).mkdir(parents=True)
+    path, innermost = data / "backups" / backups_module.JOURNAL, NOT_KEPT.get(kind, A)
+    back, journal = caller == "a launch over a back journal", innermost
+    for name in ("b", "c")[:depth - 1]:  # each restore over the last, in the direction the caller finds
+        journal = {**WHOLE, "id": name, "audits": [], "listed": ["one"], "staged": f"backups/.staging/{name}/restore",
+                   "aside": f"backups/.staging/{name}/replaced", "direction": "back" if back else "forward",
+                   "replaced": journal}
+    path.write_text(json.dumps(journal))
+    try:
+        handed = (backups_module.finish_interrupted_restore(data) if back else
+                  backups_module._back_from_journal(data, caller != "in process", backups_module._read_journal(data)))
+    except RuntimeError:  # the launch read what the put back left, and is limited
+        handed = {}
+    assert handed is not None and handed.get("direction") != "done"  # never ended, never taken as committed
+    left = json.loads(path.read_bytes())
+    if not back and depth == 3:  # one put back: the middle journal is back as it was kept, the innermost inside it
+        assert left["id"] == "b" and left["replaced"] == innermost
+    elif kind == "as a restore keeps it":  # the whole earlier journal is back
+        assert {**left, "audits": None} == {**A, "audits": None} and backups_module._read_journal(data) == left
+    else:  # only the record of the rows goes back, which no reader takes as a whole journal
+        assert set(left) == {"audits"} and backups_module._read_journal(data) == {}
+    if caller != "in process" and (back or depth == 2):  # a launch's put backs leave their rows, in their order
+        own = [{"id": name, "interrupted": True, "finished": "back"} for name in reversed(("b", "c")[:depth - 1])]
+        assert left["audits"][-len(own):] == own
+
+
+def said(data):
+    """The journal's bytes as JSON, or None when there is none."""
+    path = data / "backups" / backups_module.JOURNAL
+    return json.loads(path.read_bytes()) if path.exists() else None
+
+
+def mixed(now):
+    """A launch that serves projects beside folders that are not theirs: a half-applied folder running."""
+    served = [name for name in now["projects served"] if name != "General"]
+    return now["limited"] == "normal" and now["project folders"] != served
+
+
+async def two_failed_restores(data, second, edit=None):
+    """A is interrupted in its swap (database and settings in, projects not) and cannot be put back: its forward
+    journal stays. B, over it, fails as second says: "its put back is interrupted" leaves B's back journal over A's;
+    "its swap is interrupted" leaves B's forward journal over A's; "in process" lets B's put back run after edit has
+    changed, on disk, the earlier journal B's own journal keeps. Returns the folder names."""
+    backup, kept, later = await prepare(data)
+    names = {kept: "Kept", later: "Later"}
+    other = next(f"daily/{p.name}" for p in (data / "backups" / "daily").iterdir() if f"daily/{p.name}" != backup)
+    with pytest.MonkeyPatch.context() as patch:
+        async with started(data, setup=False) as client:
+            for_a = only_for(patch, backup)
+            real_move, real_write = backups_module._move, backups_module.write_private
+            real_back = backups_module._back
+
+            def move(source, target):  # A's swap stops before the projects folder goes aside; so does B's, if asked
+                if source == data / "projects" and (for_a() or second == "its swap is interrupted"):
+                    raise OSError(errno.EIO, "I/O error")
+                return real_move(source, target)
+
+            def write(path, payload):  # no put back can be published: A's, or B's when its swap is interrupted
+                if Path(path).name == backups_module.JOURNAL and b'"direction": "back"' in payload and (
+                        for_a() or second == "its swap is interrupted"):
+                    raise OSError(errno.EIO, "I/O error")
+                return real_write(path, payload)
+
+            def back(data_dir, journal, audit=False):  # B's put back writes its direction and stops, if asked
+                if second == "its put back is interrupted" and not for_a():
+                    real_write(data_dir / "backups" / backups_module.JOURNAL,
+                               json.dumps({**journal, "direction": "back"}).encode())
+                    raise OSError(errno.EIO, "I/O error")
+                return real_back(data_dir, journal, audit)
+
+            def cannot_open_after_the_edit(*args, **kwargs):  # B's swap is done: its restored database cannot open
+                if edit is not None and second == "in process":
+                    journal = said(data)
+                    (data / "backups" / backups_module.JOURNAL).write_text(
+                        json.dumps({**journal, "replaced": edit(journal["replaced"])}))
+                raise RuntimeError("the restored database cannot be opened")
+
+            patch.setattr(backups_module, "_move", move)
+            patch.setattr(backups_module, "write_private", write)
+            patch.setattr(backups_module, "_back", back)
+            a = await client.post("/api/backups/restore", json={"generation": backup})
+            assert (a.status_code, a.json()["code"]) == (500, "restore_interrupted")
+            patch.setattr(backups_module, "Database", cannot_open_after_the_edit)
+            b = await client.post("/api/backups/restore", json={"generation": other})
+            assert b.status_code == 500, b.text
+    if edit is not None and second != "in process":
+        journal = said(data)
+        (data / "backups" / backups_module.JOURNAL).write_text(
+            json.dumps({**journal, "replaced": edit(journal["replaced"])}))
+    return names
+
+
+EARLIER_EDITED = {  # the earlier journal B's journal keeps, changed by hand
+    "as written": None,
+    "done, and its id a list": lambda j: {**j, "direction": "done", "id": []},
+    "done and otherwise whole": lambda j: {**j, "direction": "done"},
+    "its id a list": lambda j: {**j, "id": []},
+    "its listed null": lambda j: {**j, "listed": None},
+    "its live a string": lambda j: {**j, "live": "projects"},
+}
+
+
+@pytest.mark.parametrize("earlier", list(EARLIER_EDITED))
+@pytest.mark.parametrize("second", ["its put back is interrupted", "its swap is interrupted", "in process"])
+async def test_two_failed_restores_never_leave_a_launch_running_a_half_applied_folder(
+        tmp_path, monkeypatch, second, earlier):
+    data = tmp_path / "data"
+    names = await two_failed_restores(data, second, EARLIER_EDITED[earlier])
+    undo = failing_recovery(monkeypatch, 1) if second == "its swap is interrupted" else None  # B's replay cannot run
+    for attempt in range(2):
+        async with started(data, setup=False) as client:
+            assert not mixed(await launched(client, data, names))  # no launch runs a half-applied folder
+        if undo and attempt == 0:
+            undo()
 
 
 WRONG_KIND = {  # one field of a real journal changed to a kind no writer writes

@@ -337,21 +337,16 @@ def purge(db, project_id, deleted):
 
 
 def _purge_staging(data_dir):
-    """Remove each staging folder no restore still to be replayed or undone needs: copies of an
-    earlier state that a failed clean-up left. Returns (removed, left): left counts those that
-    could not be removed, or could not be told apart (a journal, or one it replaced, that cannot be read)."""
+    """Remove the staging folders, copies of an earlier state that a failed clean-up left, when no restore is still to
+    be replayed or undone. While one is (a journal that is unfinished, or cannot be read), nothing in staging is
+    removed: what it and the earlier journals it keeps need is not picked out by the names they give. Returns
+    (removed, left): left counts those that could not be removed, or were kept for an unfinished journal."""
     root = data_dir / "backups" / STAGING
     folders = sorted(root.iterdir()) if root.is_dir() else []
-    journal, needed = _read_journal(data_dir), []
-    while journal and journal.get("direction") != "done":  # its folders, then those of each earlier one it replaced
-        needed += [data_dir / journal[key] for key in ("staged", "aside")]
-        journal = _shaped(journal.get("replaced"))
-    if journal == {}:
+    if _replay_pending(data_dir)[0]:
         return 0, len(folders)
     removed = left = 0
     for folder in folders:
-        if any(path.is_relative_to(folder) for path in needed):
-            continue
         try:
             _remove(folder)
             removed += 1
@@ -1220,8 +1215,8 @@ def _whole(journal):
     staged is a restore's folder in staging and aside its set-aside folder there or a damaged copy, read as a path reads
     them (a doubled or closing slash and . parts count for nothing, as every earlier build read them), with no .. and
     no NUL; live_database is true or false; live and backup are lists; listed, when there, is a list of names; replaced,
-    when there, is an object (an earlier journal, checked here when it is read or walked to, or the {} of one that could
-    not be read). Anything else at the path is unreadable, for every caller. The audit rows are _rows's."""
+    when there, is an object (an earlier journal, checked here when a put back writes it back, _back, or the {} of one
+    that could not be read). Anything else at the path is unreadable, for every caller. The audit rows are _rows's."""
     if not isinstance(journal, dict) or journal.get("direction") not in ("forward", "back", "done"):
         return False
     if not isinstance(journal.get("id"), str) or not isinstance(journal.get("live_database"), bool):
@@ -1370,7 +1365,11 @@ def _back(data_dir, journal, audit=False):
             if audit.get("id") not in seen:  # this one's journal began with the earlier one's rows
                 seen.add(audit.get("id"))
                 carried.append(audit)
-        earlier = {**journal["replaced"], "audits": carried}
+        # The one place an earlier journal comes back: it passes the reader's check as it was kept, and is unfinished (a
+        # restore keeps no other), or only the record of its rows goes back, as for one that could not be read, which no
+        # reader takes as a whole journal, so every caller leaves the app limited
+        kept = _shaped(journal["replaced"])
+        earlier = {**(kept if kept and kept["direction"] != "done" else {}), "audits": carried}
         if "listed" in earlier and "listed" in journal:  # the one list goes back with it
             earlier["listed"] = journal["listed"]
         write_private(data_dir / "backups" / JOURNAL, json.dumps(earlier).encode())
