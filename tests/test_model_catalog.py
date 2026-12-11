@@ -160,8 +160,19 @@ def one_model(request):
     return httpx.Response(200, json={"data": [] if request.url.path.endswith("/zdr") else [{"id": "a"}]})
 
 
+async def stop(task):
+    """Cancel a caller, which must then leave at once: one that stays fails here, not at the test's time limit (whose
+    cancellation a pytest.raises(CancelledError) would take for the caller's)."""
+    task.cancel()
+    await ended_cancelled(task)
+
+
+async def ended_cancelled(task):
+    await asyncio.wait({task}, timeout=1)
+    assert task.cancelled()
+
+
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="a refresh is still sent after the one caller waiting for it was stopped")
 async def test_a_refresh_whose_one_caller_is_stopped_before_its_request_is_sent_sends_nothing():
     sent = []
 
@@ -175,9 +186,7 @@ async def test_a_refresh_whose_one_caller_is_stopped_before_its_request_is_sent_
         caller = asyncio.create_task(catalog.models(client, OPENROUTER, KEY))  # a cold catalog: it starts a refresh
         await gate.deciding.wait()
         refresh = state()["task"]
-        caller.cancel()  # stopped while the refresh's first request waits for its decision
-        with pytest.raises(asyncio.CancelledError):
-            await caller
+        await stop(caller)  # stopped while the refresh's first request waits for its decision
         gate.decide.set()
         await asyncio.wait({refresh})
         assert sent == []
@@ -196,9 +205,7 @@ async def test_a_refresh_another_caller_still_waits_for_reaches_it_when_one_call
         await gate.deciding.wait()
         callers.append(asyncio.create_task(catalog.models(client, OPENROUTER, KEY)))
         await asyncio.sleep(0)  # the second caller waits for the refresh under way
-        callers[stopped].cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await callers[stopped]
+        await stop(callers[stopped])
         gate.decide.set()
         assert set(await callers[1 - stopped]) == {"a"}  # the other caller is neither cancelled nor left without it
 
@@ -212,10 +219,403 @@ async def test_a_caller_that_comes_as_the_only_waiting_caller_is_stopped_gets_th
         await gate.deciding.wait()
         first.cancel()
         late = asyncio.create_task(catalog.models(client, OPENROUTER, KEY))  # in the same turn of the event loop
-        with pytest.raises(asyncio.CancelledError):
-            await first
+        await ended_cancelled(first)
         gate.decide.set()
         assert set(await late) == {"a"}  # it was never stopped
+
+
+# A refresh and the callers of models(), each with its own client closed as it leaves, as Harness.catalog's. What had
+# entered the provider when a caller left models(), and whether its refresh had ended by then, are noted at that
+# moment, not after the test has awaited the caller.
+
+
+def listed(request):
+    zdr = request.url.path.endswith("/zdr")
+    return httpx.Response(200, json={"data": [{"model_id": "a", "tag": "t", "context_length": 32768}] if zdr
+                                     else [{"id": "a"}]})
+
+
+def paged(request):
+    """Three pages of models (a, b, c) and two of zero-retention endpoints (a, b)."""
+    zdr, after = request.url.path.endswith("/zdr"), request.url.params.get("after")
+    ids = ["a", "b"] if zdr else ["a", "b", "c"]
+    index = 0 if after is None else ids.index(after) + 1
+    row = {"model_id": ids[index], "tag": "t", "context_length": 32768} if zdr else {"id": ids[index]}
+    more = index + 1 < len(ids)
+    return httpx.Response(200, json={"data": [row], "has_more": more, **({"last_id": ids[index]} if more else {})})
+
+
+class World:
+    """One provider behind every caller's client. A request named `path` (`models`, `zdr`, or `models:a` for the page
+    after a) waits at gate[path] before it enters the provider, as for the outbound gate's decision, and at hold[path]
+    once it has entered, as in the transport. consume[path] makes that wait take one cancellation and go on (as a
+    library's own cancellation scope can); timeout[path] makes it answer a cancellation with a read timeout."""
+
+    def __init__(self, provider=OPENROUTER, serve=listed):
+        self.provider, self.serve = provider, serve
+        self.entered, self.at_gate, self.gate, self.hold, self.consume, self.timeout = [], [], {}, {}, set(), set()
+        self.arrived, self.calling, self.left, self.order = asyncio.Event(), {}, {}, []
+        self.inflight = self.peak = 0
+
+    def transport(self, name):
+        world = self
+
+        class Transport(httpx.AsyncBaseTransport):
+            closed = False
+
+            async def handle_async_request(self, request):
+                path = request.url.path.rsplit("/", 1)[-1]
+                path += ":" + request.url.params["after"] if "after" in request.url.params else ""
+                if path in world.gate:
+                    world.at_gate.append(name)
+                    world.arrived.set()
+                    await world.gate[path].wait()
+                world.entered.append((name, path, "closed" if self.closed else "open"))
+                world.inflight += 1
+                world.peak = max(world.peak, world.inflight)
+                try:
+                    if path in world.hold:
+                        world.arrived.set()
+                        try:
+                            await world.hold[path].wait()
+                        except asyncio.CancelledError:
+                            if path in world.timeout:
+                                raise httpx.ReadTimeout("the read deadline, as the Stop arrived") from None
+                            if path not in world.consume:
+                                raise
+                            await world.hold[path].wait()
+                    return await httpx.MockTransport(streaming(world.serve)).handle_async_request(request)
+                finally:
+                    world.inflight -= 1
+
+            async def aclose(self):
+                self.closed = True
+        return Transport()
+
+    def caller(self, name, key=KEY, **kwargs):
+        self.calling[name] = asyncio.Event()
+
+        async def call():
+            async with httpx.AsyncClient(transport=self.transport(name)) as client:
+                self.calling[name].set()  # no await follows before models() first waits
+                try:
+                    return await catalog.models(client, self.provider, key, **kwargs)
+                finally:
+                    self.left[name] = len(self.entered)
+                    self.order.append(f"{name} left")
+        return asyncio.create_task(call(), name=name)
+
+    async def waiting(self, name):
+        """The caller has called models() and waits inside it."""
+        await self.calling[name].wait()
+
+    def held(self, position):
+        path, _, where = position.partition("@")
+        (self.gate if where == "gate" else self.hold)[path] = asyncio.Event()
+        return path
+
+    async def release(self):
+        for event in list(self.gate.values()) + list(self.hold.values()):
+            event.set()
+        self.gate.clear(), self.hold.clear()
+        tasks = {s["task"] for s in catalog._caches.values() if s["task"] is not None}
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=3)
+            assert not pending
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    def refresh(self, key=KEY):
+        """The refresh under way; its ending is noted in the order of events."""
+        task = self.state(key)["task"]
+        task.add_done_callback(lambda ended: self.order.append("refresh ended"))
+        return task
+
+    def after(self, name):
+        """What entered the provider after the caller left models()."""
+        return self.entered[self.left[name]:]
+
+    def state(self, key=KEY):
+        return catalog._caches.get(catalog._scope(self.provider, key))
+
+
+async def turns(n=5):
+    for _ in range(n):
+        await asyncio.sleep(0)
+
+
+def left_after_its_refresh_ended(world, name):
+    """Whether the refresh noted by world.refresh() had ended when the caller left models()."""
+    order = world.order
+    return "refresh ended" in order and order.index("refresh ended") < order.index(f"{name} left")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider, position", [
+    (OPENROUTER, "models@gate"), (OPENROUTER, "models@transport"), (OPENROUTER, "zdr@gate"),
+    (OPENROUTER, "zdr@transport"), (GENERIC, "models@gate"), (GENERIC, "models@transport")],
+    ids=lambda value: value.name if isinstance(value, Provider) else value)
+async def test_one_caller_stopped_at_each_position_sends_nothing_after_and_holds_no_cooldown(provider, position):
+    world = World(provider)
+    world.held(position)
+    async with asyncio.timeout(5):
+        one = world.caller("one")
+        await world.arrived.wait()
+        world.refresh()
+        await stop(one)
+        assert left_after_its_refresh_ended(world, "one")
+        await world.release()
+        assert world.after("one") == []  # nothing enters the provider once the stopped caller has left
+        state = world.state()
+        assert (state["error"], state["models"], state["last_attempt"]) == (None, None, 0)
+        mark = len(world.entered)
+        found = await world.caller("next")  # at once: a refresh given up holds no cooldown
+        assert found["a"]["supports_zdr"] is (True if provider.is_openrouter else False)
+        assert world.entered[mark:] == [("next", "models", "open")] + [("next", "zdr", "open")] * provider.is_openrouter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["models:a@gate", "models:b@transport", "zdr:a@gate", "zdr:a@transport"])
+async def test_one_caller_stopped_on_a_later_page_sends_no_further_page(position):
+    world = World(serve=paged)
+    world.held(position)
+    async with asyncio.timeout(5):
+        one = world.caller("one")
+        await world.arrived.wait()
+        world.refresh()
+        await stop(one)
+        assert left_after_its_refresh_ended(world, "one")
+        await world.release()
+        assert world.after("one") == []
+        state = world.state()
+        assert (state["error"], state["models"], state["last_attempt"]) == (None, None, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["models@gate", "models@transport", "zdr@gate", "zdr@transport"])
+async def test_the_starter_is_stopped_and_the_caller_that_joined_reads_a_verified_catalog_on_its_own_client(position):
+    world = World()
+    world.held(position)
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        joiner = world.caller("joiner")
+        await world.waiting("joiner")
+        world.refresh()
+        await stop(starter)
+        assert left_after_its_refresh_ended(world, "starter")
+        await world.release()
+        assert (await joiner)["a"]["supports_zdr"] is True
+        assert world.state()["error"] is None
+        assert world.after("starter") == [("joiner", "models", "open"), ("joiner", "zdr", "open")]
+        assert world.peak == 1
+
+
+@pytest.mark.asyncio
+async def test_three_callers_the_starter_then_the_one_that_started_again_are_stopped():
+    world = World()
+    world.held("models@gate")
+    async with asyncio.timeout(5):
+        callers = {"a": world.caller("a")}
+        await world.arrived.wait()
+        callers.update(b=world.caller("b"), c=world.caller("c"))
+        await world.waiting("b")
+        await world.waiting("c")
+        world.arrived.clear()
+        await stop(callers.pop("a"))
+        await world.arrived.wait()  # one of the two has started again, and its request waits
+        again = world.at_gate[-1]
+        assert world.at_gate == ["a", again] and again in callers
+        world.arrived.clear()
+        await stop(callers.pop(again))
+        await world.arrived.wait()  # the last one has started a third
+        (last, task), = callers.items()
+        assert world.at_gate == ["a", again, last]
+        await world.release()
+        assert (await task)["a"]["supports_zdr"] is True
+        assert world.entered == [(last, "models", "open"), (last, "zdr", "open")] and world.peak == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stale_catalog_whose_refresh_is_given_up_stays_as_it_was(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(catalog.time, "time", lambda: now[0])
+    world = World()
+    async with asyncio.timeout(5):
+        assert sorted(await world.caller("first")) == ["a"]
+        now[0] += 3600
+        world.held("models@gate")
+        one = world.caller("one")
+        await world.arrived.wait()
+        await stop(one)
+        await world.release()
+        assert world.after("one") == []
+        state = world.state()
+        assert (state["error"], sorted(state["models"]), state["last_fetched"], state["last_attempt"]) == (
+            None, ["a"], 1000.0, 1000.0)
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_given_up_after_a_failed_one_keeps_the_failure_and_adds_no_cooldown(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(catalog.time, "time", lambda: now[0])
+    failing = [True]
+    world = World(serve=lambda request: httpx.Response(503) if failing[0] else listed(request))
+    async with asyncio.timeout(5):
+        assert await world.caller("first") is None
+        assert (world.state()["error"], world.state()["last_attempt"]) == ("refresh_failed", 1000.0)
+        failing[0] = False
+        now[0] += 30
+        world.held("models@transport")
+        one = world.caller("one")
+        await world.arrived.wait()
+        await stop(one)
+        await world.release()
+        assert (world.state()["error"], world.state()["last_attempt"]) == ("refresh_failed", 1000.0)
+        now[0] += 1
+        assert sorted(await world.caller("next")) == ["a"] and world.state()["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_caller_whose_settings_changed_meanwhile_starts_nothing_when_the_starter_is_stopped():
+    world = World()
+    world.held("models@gate")
+    async with asyncio.timeout(5):
+        generation = catalog.generation()
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        listing = world.caller("list", generation=generation)
+        await world.waiting("list")
+        catalog.clear_cache()
+        await stop(starter)
+        await world.release()
+        assert await listing is None
+        assert world.entered == [] and catalog._caches == {}
+
+
+@pytest.mark.asyncio
+async def test_a_caller_whose_key_was_replaced_meanwhile_starts_nothing_and_keeps_the_new_keys_catalog():
+    world = World()
+    world.held("models@gate")
+    async with asyncio.timeout(5):
+        starter = world.caller("starter", key="old-key")
+        await world.arrived.wait()
+        run = world.caller("run", key="old-key")
+        await world.waiting("run")
+        new = catalog._cache_state(OPENROUTER, "new-key")  # the provider's key changed: the old key's state is dropped
+        await stop(starter)
+        await world.release()
+        assert await run is None
+        assert world.entered == [] and world.state("new-key") is new
+
+
+@pytest.mark.asyncio
+async def test_a_caller_whose_settings_changed_during_its_refresh_gets_nothing_of_the_old_catalog(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(catalog.time, "time", lambda: now[0])
+    world = World()
+    async with asyncio.timeout(5):
+        assert sorted(await world.caller("first")) == ["a"]
+        now[0] += 3600  # past its hour: the next caller refreshes it
+        world.held("models@gate")
+        one = world.caller("one")
+        await world.arrived.wait()
+        catalog.clear_cache()  # the provider's settings changed during the refresh
+        await world.release()
+        assert await one is None
+
+
+@pytest.mark.asyncio
+async def test_an_error_of_the_refresh_reaches_the_starter_and_the_caller_that_joined(monkeypatch):
+    def broken(rows):
+        raise KeyError("boom")
+    monkeypatch.setattr(catalog, "zdr_endpoints", broken)
+    world = World()
+    world.held("models@gate")
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        joiner = world.caller("joiner")
+        await world.waiting("joiner")
+        await world.release()
+        got = await asyncio.gather(starter, joiner, return_exceptions=True)
+        assert [type(g) for g in got] == [KeyError, KeyError]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_that_joined_and_is_stopped_leaves_the_refresh_to_the_starter():
+    world = World()
+    world.held("models@gate")
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        joiner = world.caller("joiner")
+        await world.waiting("joiner")
+        refresh = world.state()["task"]
+        await stop(joiner)
+        assert not refresh.done() and not starter.done()  # the joiner's Stop reached neither
+        await world.release()
+        assert (await starter)["a"]["supports_zdr"] is True
+        assert world.entered == [("starter", "models", "open"), ("starter", "zdr", "open")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["models@transport", "zdr@transport"])
+async def test_a_refresh_that_fails_as_the_stop_arrives_is_a_failed_attempt_for_every_caller(position):
+    """The transport answers the cancellation with its own read timeout, as a library's can when its deadline expires
+    as the Stop arrives: the refresh ends as a failed fetch. The starter is still stopped; the failure keeps its
+    cooldown; the caller that joined gets what a failed refresh gives and starts nothing."""
+    world = World()
+    path = world.held(position)
+    world.timeout.add(path)
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        joiner = world.caller("joiner")
+        await world.waiting("joiner")
+        refresh = world.refresh()
+        before = len(world.entered)
+        await stop(starter)
+        assert left_after_its_refresh_ended(world, "starter") and not refresh.cancelled()
+        got = await joiner
+        state = world.state()
+        assert state["last_attempt"] != 0  # a failed attempt holds its cooldown
+        if path == "models":
+            assert got is None and (state["error"], state["models"]) == ("refresh_failed", None)
+        else:
+            assert got["a"]["supports_zdr"] is None and state["error"] == "zdr_unverified"
+        assert world.entered[before:] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [OPENROUTER, GENERIC], ids=lambda provider: provider.name)
+async def test_a_refresh_that_goes_on_past_its_cancellation_has_ended_before_the_starter_leaves(provider):
+    """The transport takes the cancellation and the request goes on, as a library's own cancellation scope can. The
+    starter stays until its refresh has ended; the refresh starts no further request; what it leaves is whole."""
+    world = World(provider)
+    world.held("models@transport")
+    world.consume.add("models")
+    async with asyncio.timeout(5):
+        starter = world.caller("starter")
+        await world.arrived.wait()
+        joiner = world.caller("joiner")
+        await world.waiting("joiner")
+        refresh = world.refresh()
+        starter.cancel()
+        await turns()
+        assert not starter.done() and not refresh.done()  # it does not leave under a refresh that still runs
+        world.hold["models"].set()
+        await ended_cancelled(starter)
+        assert left_after_its_refresh_ended(world, "starter")
+        assert world.entered[:world.left["starter"]] == [("starter", "models", "open")]  # no second request of its own
+        got = await joiner
+        state = world.state()
+        assert state["error"] is None and sorted(got) == ["a"]
+        if provider.is_openrouter:  # given up before its second request: the joiner read its own
+            assert refresh.cancelled() and got["a"]["supports_zdr"] is True
+            assert world.after("starter") == [("joiner", "models", "open"), ("joiner", "zdr", "open")]
+        else:  # its one request had gone on to its end: the catalog it read stands, with its attempt's time
+            assert not refresh.cancelled() and world.after("starter") == [] and state["last_attempt"] != 0
 
 
 @pytest.mark.asyncio
