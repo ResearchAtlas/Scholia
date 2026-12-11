@@ -105,6 +105,29 @@ async def test_a_merge_cancelled_while_its_question_waits_writes_nothing_and_clo
         assert run["cost_usd"] == 0  # no model call: nothing to settle
 
 
+async def test_a_merge_answered_keep_both_with_a_stop_in_its_record_before_its_final_write_keeps_nothing(tmp_path):
+    # The recorded Stop (ticket 74): a Keep both already answered, and a Stop in the merge's record that its holder has
+    # not heard, committed just before its final write: that write applies nothing, so no paper is made of the record,
+    # and the merge ends cancelled, researcher (Harness._finish_local), as an answered Merge does.
+    async with started(tmp_path / "data") as client:
+        harness = client.state["harness"]
+        project = await project_of(client)
+        paper, ask = await with_duplicate(client, project)
+        finish = harness._finish_local
+
+        def stopped_first(conn, active, *args, **kwargs):  # in its final transaction, as if committed just before
+            if active.run_id == ask["run_id"]:
+                conn.execute("UPDATE runs SET cancel_reason = 'researcher' WHERE id = ? AND status = 'running'"
+                             " AND cancel_reason IS NULL", (active.run_id,))
+            return finish(conn, active, *args, **kwargs)
+        harness._finish_local = stopped_first
+        assert (await answer(client, ask, "keep_both")).status_code == 200
+        run = await run_finished(client, ask["run_id"])
+        await background_idle(client)
+        assert (run["status"], run["cancel_reason"]) == ("cancelled", "researcher")
+        assert [m["id"] for m in (await listing(client, project))["materials"]] == [paper]
+
+
 async def test_a_merge_whose_question_is_refused_for_a_stop_it_has_not_heard_ends_stopped(tmp_path, caplog):
     # The recorded Stop (ticket 74): a merge whose holder has not heard the Stop (one a kick took during its write) asks
     # its question just after the Stop is in its record, and the question is refused (asks.raise_ask refuses a run that

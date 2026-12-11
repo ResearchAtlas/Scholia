@@ -25,6 +25,7 @@ async def test_pairs_go_up_to_the_setting_per_call_and_a_larger_batch_is_split(t
     text = "Earnings rise [S1.1][S1.2]. Employment barely moves [S1.2]."  # three pairs
     provider = Provider(answer_text=text)
     async with cited(tmp_path, provider) as client:
+        await setting(client, "retrieval.hybrid_ms", 60_000)  # no stalled runner turns its retrieval keyword-only
         project, _ = await with_papers(client, WAGES)
         await setting(client, "retrieval.judge_pairs", 2)
         conversation = await conversation_in(client, project)
@@ -179,6 +180,7 @@ async def project_with_budget(client, budget):
 async def test_eighty_one_pairs_are_all_judged_in_calls_of_forty_and_a_long_sentence_whole(tmp_path):
     provider = Provider(answer_text=long_answer(81))
     async with cited(tmp_path, provider) as client:
+        await setting(client, "retrieval.hybrid_ms", 60_000)  # no stalled runner turns its retrieval keyword-only
         project, _ = await with_papers(client, WAGES)
         conversation = await conversation_in(client, project)
         stream = await send(client, conversation, QUESTION)
@@ -192,6 +194,7 @@ async def test_eighty_one_pairs_are_all_judged_in_calls_of_forty_and_a_long_sent
 async def test_a_check_past_its_share_is_funded_from_the_answers_unspent_reservation(tmp_path):
     provider = Provider(answer_text=long_answer(41))
     async with cited(tmp_path, provider) as client:
+        await setting(client, "retrieval.hybrid_ms", 60_000)  # no stalled runner turns its retrieval keyword-only
         answer, share = await probe(client, None)
         tight = await project_with_budget(client, answer + share)  # just the answer and the share
         provider.judged.clear()

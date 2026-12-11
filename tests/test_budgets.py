@@ -1362,7 +1362,8 @@ async def test_a_start_that_ends_a_run_stopped_or_revoked_in_its_record_settles_
             harness._read = real_read
             await harness.cancel(run_id)
         if ending == "stopped before its task runs":
-            await harness.cancel(run_id)  # it finds the kick's holder, whose task has not run yet
+            assert not harness.registry.runs[run_id].started  # the kick's holder, its task not run yet
+            await harness.cancel(run_id)
         deadline = asyncio.get_running_loop().time() + 10
         while harness.registry.is_active(run_id):
             assert asyncio.get_running_loop().time() < deadline, "the run never ended"
@@ -1522,6 +1523,28 @@ async def test_every_ending_of_a_background_run_settles_what_it_left_open(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_an_ending_settles_every_reservation_its_run_left_open(tmp_path):
+    # Two reservations a title run left open (steps 6 and 7), as two endings that failed earlier in this launch leave
+    # them: the run's own ending (rule 4, its attempts used up) settles both at their estimates, not one.
+    from scholia_app import background_idle, send
+    from test_detached_tail import seed_title_run
+    async with await _app(tmp_path) as client:
+        harness = client.state["harness"]
+        conversation, project = await _conversation(client)
+        await send(client, conversation)
+        await background_idle(client)
+        run_id = await seed_title_run(client, conversation, attempts=2)
+        await asyncio.to_thread(client.state["db"].write, lambda conn: conn.executemany(
+            "INSERT INTO budget_reservations (id, run_id, step_seq, project_id, estimate_usd) VALUES (?, ?, ?, ?, 0.05)",
+            [(new_id(), run_id, step, project) for step in (6, 7)]))
+        await harness.kick_background()
+        await _ended_run(harness, run_id)
+        assert await _rows(client, "SELECT step_seq, status, basis, settled_usd FROM budget_reservations WHERE run_id = ?"
+                                   " ORDER BY step_seq", run_id) == [(6, "settled", "estimated", 0.05),
+                                                                     (7, "settled", "estimated", 0.05)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sent", [False, True], ids=["unsent", "sent"])
 async def test_a_cancel_during_a_call_closes_it_as_it_went_and_settles_what_was_left_open_at_its_estimate(tmp_path, sent):
     # A title run at its call, with a $0.05 reservation an earlier ending left open. A Cancel's ending closes the call in
@@ -1573,7 +1596,7 @@ async def test_a_cancel_during_a_call_closes_it_as_it_went_and_settles_what_was_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("workflow", ["title", "memory"])
-async def test_a_run_its_budget_or_allowance_refuses_settles_what_it_left_open(tmp_path, workflow):
+async def test_a_run_its_budget_or_allowance_refuses_settles_what_it_left_open(tmp_path, monkeypatch, workflow):
     # The two endings the rules above leave: a title run whose call its project's budget refuses (BudgetExceeded) and an
     # extraction skipped before its call (RunOutcome: its allowance), each with a $0.60 reservation an earlier ending left
     # open, which both count. The refusal reserved nothing (its transaction rolled back); the ending settles the older
@@ -1597,8 +1620,18 @@ async def test_a_run_its_budget_or_allowance_refuses_settles_what_it_left_open(t
                 " 'memory', ?, ?)", (run_id, project, turn, json.dumps(
                     {"provider": "openrouter", "model": sorted(budget_router.RECOMMENDED)[0]}))))
         other = await _left_open(client, conversation, project, turn, run_id, usd=0.6)
+        refused, reserve = [], spending.reserve
+
+        def reserving(conn, *args, **kwargs):  # which run's reservation the budget refused
+            try:
+                return reserve(conn, *args, **kwargs)
+            except spending.BudgetExceeded:
+                refused.append(kwargs.get("run_id"))
+                raise
+        monkeypatch.setattr(spending, "reserve", reserving)
         await harness.kick_background()
         await _ended_run(harness, run_id)
+        assert refused == ([run_id] if workflow == "title" else [])  # the title's call refused, not an earlier failure
         assert await _rows(client, "SELECT status, cancel_reason, json_extract(summary, '$.reason') FROM runs"
                                    " WHERE id = ?", run_id) == [
             ("failed", None, None) if workflow == "title" else ("cancelled", "limit", "allowance")]
