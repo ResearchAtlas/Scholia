@@ -17,6 +17,7 @@ import hashlib
 import logging
 import math
 import time
+import weakref
 import zlib
 
 import httpx
@@ -38,6 +39,7 @@ COMPRESSION_WINDOW = 8192
 _caches: dict[tuple, dict] = {}
 _listings: dict[tuple, tuple] = {}  # (provider, base URL, model) -> (when read, its endpoints)
 _generation = 0  # bumped by clear_cache(); a snapshot taken before it lists nothing (Scholia)
+_given_up = weakref.WeakSet()  # refreshes whose starter was cancelled: they read and send nothing more (Scholia)
 
 
 def generation():
@@ -65,7 +67,8 @@ async def _bounded(response, limit):
     """A response's body, decoded here (gzip or none, nothing else) and counted as decoded bytes, given
     up (ValueError) once it would pass limit, so a small compressed body that expands is never held
     whole; a gzip body is one gzip stream read to its end, and anything after its end (another member,
-    a tail) is given up as well, as backend/lookup.py reads scholarly answers (Scholia)."""
+    a tail) is given up as well, as backend/lookup.py reads scholarly answers (Scholia). A refresh
+    that was given up reads no further piece, even when a library took its cancellation (Scholia)."""
     encoding = response.headers.get("content-encoding", "identity").strip().lower()
     if encoding not in ("identity", "gzip"):
         raise ValueError("unsupported encoding")
@@ -73,6 +76,8 @@ async def _bounded(response, limit):
     body = bytearray()
     try:
         async for raw in response.aiter_raw():
+            if asyncio.current_task() in _given_up:
+                raise asyncio.CancelledError()
             body += inflate.decompress(raw, limit + 1 - len(body)) if inflate else raw
             if len(body) > limit or (inflate and (inflate.unconsumed_tail or inflate.unused_data)):
                 raise ValueError("oversized catalog")
@@ -87,8 +92,9 @@ async def _bounded(response, limit):
     return bytes(body)
 
 
-async def _fetch_catalog_rows(client, url, id_field, key):
-    """Only send credentials to the configured URL. Never follow provider links."""
+async def _fetch_catalog_rows(client, url, id_field, key, current=None):
+    """Only send credentials to the configured URL. Never follow provider links. current(), if given, is
+    asked before each request: once it is false (the provider or key changed), nothing more is sent (Scholia)."""
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     rows, seen, cursor = [], set(), None
     expected_total = None
@@ -100,6 +106,10 @@ async def _fetch_catalog_rows(client, url, id_field, key):
             while True:
                 if time.monotonic() > deadline:
                     raise ValueError("catalog deadline")
+                if asyncio.current_task() in _given_up:  # though a library took the cancellation
+                    raise asyncio.CancelledError()
+                if current is not None and not current():
+                    return None
                 async with client.stream("GET", url, headers={**headers, "Accept-Encoding": "gzip"},
                                          params={"after": cursor} if cursor else None, timeout=10.0) as response:
                     response.raise_for_status()
@@ -220,16 +230,23 @@ def parse_model(raw, provider, supports_zdr=None):
 
 
 async def _refresh(client, provider, key, state):
-    state["last_attempt"] = time.time()
+    attempted, state["last_attempt"] = state["last_attempt"], time.time()
     base = provider.base_url.rstrip("/")
-    raw = await _fetch_catalog_rows(client, f"{base}/models", "id", key)
-    if raw is None:
-        state["error"] = "refresh_failed"
-        return
-    zdr = None
-    if provider.is_openrouter:
-        rows = await _fetch_catalog_rows(client, f"{base}/endpoints/zdr", "model_id", key)
-        zdr = zdr_endpoints(rows) if rows is not None else None
+
+    def current():  # its entry is still the cache's: else the key it holds may be an old one
+        return _caches.get(_scope(provider, key)) is state
+    try:
+        raw = await _fetch_catalog_rows(client, f"{base}/models", "id", key, current)
+        if raw is None:
+            state["error"] = "refresh_failed"
+            return
+        zdr = None
+        if provider.is_openrouter:
+            rows = await _fetch_catalog_rows(client, f"{base}/endpoints/zdr", "model_id", key, current)
+            zdr = zdr_endpoints(rows) if rows is not None else None
+    except asyncio.CancelledError:  # given up, not a failed attempt: the next caller refreshes at once (Scholia)
+        state["last_attempt"] = attempted
+        raise
     parsed = {}
     for row in raw:
         endpoints = None if zdr is None else zdr.get(row["id"], {"usable": [], "small": []})
@@ -238,7 +255,7 @@ async def _refresh(client, provider, key, state):
         parsed[row["id"]] = parse_model(row, provider, None if endpoints is None else bool(endpoints["usable"]))
         if endpoints is not None and provider.is_openrouter:
             parsed[row["id"]]["zdr_endpoints"] = endpoints
-    if _caches.get(_scope(provider, key)) is not state:
+    if not current():
         return  # a key or URL change during the await invalidates this generation
     # Zero-retention availability that could not be verified leaves those models unavailable to Private.
     state.update(models=parsed, last_fetched=time.time(),
@@ -249,18 +266,39 @@ async def models(client, provider, key, *, force=False, generation=None):
     """The provider's models by id, refreshed when stale, or None if never fetched.
     generation, if given, is generation() as read with provider and key: if the cache was
     cleared since (their settings changed), the snapshot is stale and nothing is listed or
-    cached from it."""
+    cached from it.
+    A refresh runs on the client of the caller that started it. If that caller is cancelled, the
+    refresh is given up: marked, cancelled once, and waited for, so it has ended before the caller
+    leaves, unless the caller is cancelled again meanwhile; a caller waiting on it then starts its
+    own (Scholia)."""
     if generation is not None and generation != _generation:
         return None
-    state = _cache_state(provider, key)
-    age = time.time() - state["last_fetched"]
-    if state["task"] is not None and not state["task"].done():
-        await asyncio.shield(state["task"])
-    elif ((force or state["error"] or state["models"] is None or age >= CACHE_TTL_SECONDS)
-          and time.time() - state["last_attempt"] >= REFRESH_COOLDOWN_SECONDS):
-        state["task"] = asyncio.create_task(_refresh(client, provider, key, state))
-        await asyncio.shield(state["task"])
-    return state["models"] if _caches.get(_scope(provider, key)) is state else None
+    scope = _scope(provider, key)
+    while True:
+        state = _cache_state(provider, key)
+        age = time.time() - state["last_fetched"]
+        task = state["task"]
+        if task is not None and not task.done():
+            await asyncio.wait({task})  # another caller's refresh, on that caller's client
+            if not task.cancelled():
+                task.result()  # an error of the refresh reaches every caller
+            elif _caches.get(scope) is state:
+                continue  # given up with the caller that started it
+        elif ((force or state["error"] or state["models"] is None or age >= CACHE_TTL_SECONDS)
+              and time.time() - state["last_attempt"] >= REFRESH_COOLDOWN_SECONDS):
+            task = state["task"] = asyncio.create_task(_refresh(client, provider, key, state))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # It uses this caller's client, which closes as the caller leaves: it is given up and waited for,
+                # unless this caller is cancelled again; its error is read whenever it ends. It is cancelled once
+                # only: a second cancellation could land in the clean-up the first began, and cut it short.
+                _given_up.add(task)
+                task.cancel()
+                task.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
+                await asyncio.wait({task})
+                raise
+        return state["models"] if _caches.get(scope) is state else None
 
 
 def catalog_status(provider, key):
