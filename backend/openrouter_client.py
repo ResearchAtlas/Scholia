@@ -32,7 +32,6 @@ REFRESH_COOLDOWN_SECONDS = 30
 MAX_CATALOG_BYTES = 8 * 1024 * 1024
 MAX_CATALOG_MODELS = 10000
 CATALOG_SECONDS = 20
-GIVE_UP_AGAIN_SECONDS = 1  # a given-up refresh still running is cancelled again this often (Scholia)
 # OpenRouter compresses requests by default on endpoints whose window is this or smaller (its
 # context-compression plugin), so a Private request never reaches one (slice 1 section 6.4).
 COMPRESSION_WINDOW = 8192
@@ -269,9 +268,9 @@ async def models(client, provider, key, *, force=False, generation=None):
     cleared since (their settings changed), the snapshot is stale and nothing is listed or
     cached from it.
     A refresh runs on the client of the caller that started it. If that caller is cancelled, the
-    refresh is given up: cancelled, and cancelled again after each GIVE_UP_AGAIN_SECONDS while it
-    still runs, and it has ended before the caller leaves, unless the caller is cancelled again
-    meanwhile, which cancels it once more; a caller waiting on it then starts its own (Scholia)."""
+    refresh is given up: marked, cancelled once, and waited for, so it has ended before the caller
+    leaves, unless the caller is cancelled again meanwhile; a caller waiting on it then starts its
+    own (Scholia)."""
     if generation is not None and generation != _generation:
         return None
     scope = _scope(provider, key)
@@ -292,15 +291,12 @@ async def models(client, provider, key, *, force=False, generation=None):
                 await asyncio.shield(task)
             except asyncio.CancelledError:
                 # It uses this caller's client, which closes as the caller leaves: it is given up and waited for,
-                # whatever it awaits; its error is read whenever it ends.
+                # unless this caller is cancelled again; its error is read whenever it ends. It is cancelled once
+                # only: a second cancellation could land in the clean-up the first began, and cut it short.
                 _given_up.add(task)
+                task.cancel()
                 task.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
-                try:
-                    while not task.done():
-                        task.cancel()  # again after each pause: a library can take one, at whatever it awaits
-                        await asyncio.wait({task}, timeout=GIVE_UP_AGAIN_SECONDS)
-                finally:
-                    task.cancel()  # this caller, cancelled again itself, leaves at once: once more as it goes
+                await asyncio.wait({task})
                 raise
         return state["models"] if _caches.get(scope) is state else None
 
