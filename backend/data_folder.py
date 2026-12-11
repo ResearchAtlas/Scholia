@@ -127,7 +127,8 @@ def file_system_type(path) -> str | None:
 def database_problem(folder):
     """("foreign", "newer" or "unchecked", why) when folder holds a scholia.sqlite3 that is another
     application's, Scholia's from a newer version, or one that could not be checked (it cannot be
-    read, or no private copy of it and its log could be made; logged), read without writing
+    read, it or its log cannot be looked at, SQLite could not read them otherwise, or the check failed for a reason
+    that is not the system's, such as no memory; logged, by the error's type and errno), read without writing
     anything there; None otherwise (none there, or a damaged one, which the app opens in its
     damaged-database mode, offering restore). The existing folder is checked first, as taking its
     lock would (UnsafeDataFolderError when another account could change it, or it, the database or
@@ -138,13 +139,19 @@ def database_problem(folder):
         raise UnsafeDataFolderError("Scholia will not open its data folder: the folder itself is a link")
     _check_folder(folder, os.getuid())
     path = folder / DB_NAME
-    if path.is_symlink() or path.with_name(DB_NAME + "-wal").is_symlink():
-        raise UnsafeDataFolderError("Scholia will not open its data folder: its database or its log is a link")
-    if not os.path.lexists(path):
-        return None
-    if not path.is_file():  # a folder, a FIFO or another non-file under the database's name: never opened
-        return "unchecked", "something that is not a database file has its name"
     try:
+        kinds = []
+        for name in (path, path.with_name(DB_NAME + "-wal")):  # the database's first: a link there is unsafe at once
+            try:
+                kinds.append(stat.S_IFMT(os.lstat(name).st_mode))
+            except FileNotFoundError:  # only "not found" is nothing there: any other error looking is raised
+                kinds.append(None)
+            if kinds[-1] == stat.S_IFLNK:
+                raise UnsafeDataFolderError("Scholia will not open its data folder: its database or its log is a link")
+        if kinds[0] is None:
+            return None
+        if kinds[0] != stat.S_IFREG:  # a folder, a FIFO or another non-file under the database's name: never opened
+            return "unchecked", "something that is not a database file has its name"
         check_identity(path)
     except ForeignDatabaseError:
         return "foreign", "it holds a database that is not Scholia's"
@@ -152,9 +159,11 @@ def database_problem(folder):
         return "newer", "it holds data from a newer version of Scholia"
     except DatabaseDamagedError:
         return None
-    except OSError as error:  # cannot tell whether Scholia may open it: it is not opened
+    except UnsafeDataFolderError:
+        raise
+    except Exception as error:  # the system's or not: cannot tell whether Scholia may open it, so it is not opened
         log.warning("the database in a chosen data folder could not be checked (%s, errno %s)",
-                    type(error).__name__, error.errno)
+                    type(error).__name__, getattr(error, "errno", None))
         return "unchecked", "its database could not be checked"
     return None
 

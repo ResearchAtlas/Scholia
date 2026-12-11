@@ -89,10 +89,15 @@ async def test_the_index_file_is_owner_only_and_records_what_its_vectors_are(tmp
         assert await rows(client, "SELECT count(*) FROM index_queue") == [(0,)]  # applied, then taken off the queue
 
 
-def test_only_the_index_module_opens_apsw_or_loads_sqlite_vec():
-    found = {path.relative_to(ROOT).as_posix() for path in (ROOT / "backend").rglob("*.py")
-             if re.search(r"^\s*(import|from)\s+(apsw|sqlite_vec)\b", path.read_text(), re.M)}
-    assert found == {"backend/search_index.py"}
+def test_only_the_index_module_loads_sqlite_vec_and_only_it_and_the_identity_check_open_apsw():
+    def importing(module):
+        return {path.relative_to(ROOT).as_posix() for path in (ROOT / "backend").rglob("*.py")
+                if re.search(rf"^\s*(import|from)\s+{module}\b", path.read_text(), re.M)}
+
+    assert importing("sqlite_vec") == {"backend/search_index.py"}
+    # The check of a chosen folder's database (check_identity) reads it read-only through its own file objects, which
+    # take no lock, so the main database is never opened by APSW's SQLite as a writer or a locking reader
+    assert importing("apsw") == {"backend/search_index.py", "backend/db/database.py"}
 
 
 # Staleness at open

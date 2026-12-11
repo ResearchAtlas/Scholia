@@ -16,6 +16,101 @@ def test_sqlite_and_index_checks_pass_from_source():
     assert st.check_index()["sqlite_vec"] == st.SQLITE_VEC_VERSION
 
 
+def test_the_identity_check_reads_a_version_only_in_the_log_in_place_from_source(tmp_path, monkeypatch):
+    import tempfile
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # not the system's own temporary folder
+    assert st.check_identity_in_place() == {"answer": "newer"}
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_identity_check_fails_when_the_check_s_own_files_cannot_read_the_log(tmp_path, monkeypatch):
+    import tempfile
+
+    import apsw
+
+    from backend.db import database
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    opening = database._ReadOnlyFile.__init__
+
+    def without_the_log(self, name, flags):
+        if flags[0] & apsw.SQLITE_OPEN_WAL:
+            raise apsw.CantOpenError("as a build whose file objects fail would")
+        opening(self, name, flags)
+
+    monkeypatch.setattr(database._ReadOnlyFile, "__init__", without_the_log)
+    with pytest.raises(RuntimeError, match=r"answered \('unchecked'.*not newer"):
+        st.check_identity_in_place()
+
+
+def test_the_identity_check_fails_when_the_check_reads_a_copy_and_not_through_its_own_files(tmp_path, monkeypatch):
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from backend import data_folder
+    from backend.db import database
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def copying(path, latest=len(database.MIGRATIONS)):  # the check as it was: a copy of the database and its log
+        with tempfile.TemporaryDirectory() as folder:
+            for name in (path.name, f"{path.name}-wal"):
+                shutil.copyfile(path.with_name(name), Path(folder) / name)
+            database._check_identity((Path(folder) / path.name).as_uri() + "?mode=ro", latest)
+
+    monkeypatch.setattr(data_folder, "check_identity", copying)
+    with pytest.raises(RuntimeError, match="did not read the database and its log through its own read-only files"):
+        st.check_identity_in_place()
+
+
+def test_the_identity_check_fails_when_the_check_changes_only_a_modification_time(tmp_path, monkeypatch):
+    import os
+    import tempfile
+
+    from backend import data_folder
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    real = data_folder.check_identity
+
+    def touching(path, *args):
+        try:
+            return real(path, *args)
+        finally:
+            os.utime(path, ns=(0, 0))  # no byte, name or mode changed
+
+    monkeypatch.setattr(data_folder, "check_identity", touching)
+    with pytest.raises(RuntimeError, match="changed the folder it read"):
+        st.check_identity_in_place()
+
+
+def test_the_identity_check_leaves_no_descriptor_when_a_file_cannot_be_measured_after_it_is_opened(tmp_path,
+                                                                                                   monkeypatch):
+    import errno
+    import fcntl
+    import os
+    import tempfile
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    real, real_close, measured = os.fstat, os.close, set()
+
+    def measuring(fd):  # a database's or a log's descriptor the check opened (non-blocking) fails its second measure
+        named = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0]
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK and named.endswith((b".sqlite3", b"-wal")):
+            if fd in measured:
+                raise OSError(errno.ENOMEM, "Cannot allocate memory")
+            measured.add(fd)
+        return real(fd)
+
+    def closing(fd):  # a number closed and opened again is another descriptor
+        measured.discard(fd)
+        return real_close(fd)
+
+    descriptors = sorted(os.listdir("/dev/fd"))
+    monkeypatch.setattr(os, "fstat", measuring)
+    monkeypatch.setattr(os, "close", closing)
+    with pytest.raises(RuntimeError):
+        st.check_identity_in_place()
+    monkeypatch.undo()
+    assert sorted(os.listdir("/dev/fd")) == descriptors
+
+
 def test_the_backend_check_runs_a_turn_from_source():
     assert st.check_backend() == {"turn": "succeeded"}
 
@@ -180,7 +275,8 @@ def test_every_check_runs_and_any_failure_fails_the_self_test(monkeypatch, tmp_p
         raise RuntimeError("no helper")
 
     for name in ("check_sqlite", "check_index", "check_backend", "check_interface", "check_encrypted_zip",
-                 "check_materials", "check_reading_ceiling", "check_ocr", "check_references", "check_skills"):
+                 "check_materials", "check_reading_ceiling", "check_ocr", "check_references", "check_skills",
+                 "check_identity_in_place"):
         monkeypatch.setattr(st, name, passing(name))
     monkeypatch.setattr(st, "check_embedding", failing)
     argv = ["--self-test", "--model", str(tmp_path / "m.gguf")]
@@ -189,7 +285,8 @@ def test_every_check_runs_and_any_failure_fails_the_self_test(monkeypatch, tmp_p
     assert result["ok"] is False
     assert result["checks"]["embedding"] == {"ok": False, "error": "RuntimeError: no helper"}
     assert result["checks"]["ocr"] == {"ok": True}
-    assert len(calls) == 11
+    assert result["checks"]["identity_in_place"] == {"ok": True}
+    assert len(calls) == 12
     monkeypatch.setattr(st, "check_embedding", passing("embedding"))
     assert st.main(argv) == 0
 
