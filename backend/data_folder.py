@@ -127,7 +127,8 @@ def file_system_type(path) -> str | None:
 def database_problem(folder):
     """("foreign", "newer" or "unchecked", why) when folder holds a scholia.sqlite3 that is another
     application's, Scholia's from a newer version, or one that could not be checked (it cannot be
-    read, it or its log cannot be looked at, or SQLite could not read them otherwise; logged), read without writing
+    read, it or its log cannot be looked at, SQLite could not read them otherwise, or the check failed for a reason
+    that is not the system's, such as no memory; logged, by the error's type and errno), read without writing
     anything there; None otherwise (none there, or a damaged one, which the app opens in its
     damaged-database mode, offering restore). The existing folder is checked first, as taking its
     lock would (UnsafeDataFolderError when another account could change it, or it, the database or
@@ -158,9 +159,11 @@ def database_problem(folder):
         return "newer", "it holds data from a newer version of Scholia"
     except DatabaseDamagedError:
         return None
-    except OSError as error:  # cannot tell whether Scholia may open it: it is not opened
+    except UnsafeDataFolderError:
+        raise
+    except Exception as error:  # the system's or not: cannot tell whether Scholia may open it, so it is not opened
         log.warning("the database in a chosen data folder could not be checked (%s, errno %s)",
-                    type(error).__name__, error.errno)
+                    type(error).__name__, getattr(error, "errno", None))
         return "unchecked", "its database could not be checked"
     return None
 

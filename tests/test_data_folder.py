@@ -370,7 +370,9 @@ def a_newer_scholia_database_in_its_log(folder):
     from backend.db import Database
     source = folder.parent / "source"
     Database(source).close()
-    conn = sqlite3.connect(source / "scholia.sqlite3")
+    # psow=1: the commit's log written the same way whatever the storage says of powersafe overwrite (a test counts
+    # the check's reads of it)
+    conn = sqlite3.connect((source / "scholia.sqlite3").as_uri() + "?psow=1", uri=True)
     conn.execute("PRAGMA wal_autocheckpoint = 0")
     conn.execute("PRAGMA user_version = 999")
     conn.commit()

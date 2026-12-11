@@ -13,6 +13,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -710,15 +711,19 @@ def check_identity(path, latest=len(MIGRATIONS)):
     """Check the database file at path as opening it would (see _usable_state), writing nothing
     beside it: no lock, WAL or shared-memory file is made there, and nothing is copied anywhere. A
     write-ahead log left beside it (after a crash) is read too, in place, through the check's own
-    read-only files (_ReadOnlyFiles), since it may hold the newest schema. A read on which SQLite
-    itself reports damage or a short read is made again on a fresh connection, up to _LOG_READS reads:
-    a read that gives an answer gives it, damage at every read is damage, and anything else could not
-    be checked. An error from the system is never read again, and the first one is the one that leaves.
+    read-only files (_ReadOnlyFiles), since it may hold the newest schema. Such a read, with a log, on
+    which SQLite itself reports damage or an I/O error of its own (none of this check's own calls
+    having failed: a short read, as a running instance writing under it gives) is made again on a
+    fresh connection, up to _LOG_READS reads: a read that gives an answer gives it, damage at every
+    read is damage, and anything else could not be checked. With no log to read the file is read
+    once: nothing is written under that read that a second one would see otherwise. An error from the
+    system is never read again, and the first one of this check's own is the one that leaves.
     Raises ForeignDatabaseError for another application's file, NewerDatabaseError for a newer
     schema, DatabaseDamagedError for a file SQLite reads as corrupt or not a database, and OSError
     when it could not be checked: a call on the file, its log or their descriptors failed (with that
     call's type and errno), the log went while it was checked, or SQLite failed for another reason."""
     _refuse_event_loop()
+    outside = sys.exception()  # what the caller is handling, if anything: never taken for an error of this check
     os.close(_open_read_only(path))  # one this account cannot read is not checked, rather than taken for damaged
     path = Path(path).resolve(strict=True)  # strict: an error looking at a name is raised; its folders' links are
     # followed, and the file itself was refused above if a link
@@ -746,8 +751,8 @@ def check_identity(path, latest=len(MIGRATIONS)):
         except (ForeignDatabaseError, NewerDatabaseError):
             raise
         except OSError as error:  # an error from the system, in the read-only files' own calls: never read again
-            while isinstance(error.__context__, OSError):  # a close's error that followed it gives way to it
-                error = error.__context__
+            while isinstance(error.__context__, OSError) and error.__context__ is not outside:
+                error = error.__context__  # a close's error that followed it gives way to it
             raise error
         except (apsw.CorruptError, apsw.NotADBError, apsw.IOError) as error:
             causes.append(error)  # SQLite's own verdict; maybe a running instance wrote under this read: made again

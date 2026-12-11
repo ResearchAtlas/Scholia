@@ -1078,12 +1078,13 @@ DECIDING = {("database_problem", DB_NAME), ("database_problem", f"{DB_NAME}-wal"
 
 class _Calls:
     """The calls (os.<SWEPT>) made on folder's database and log names and the descriptors opened from them,
-    recorded as (function, name, the calling function); the call numbered fail made to fail with error. A close
+    recorded as (function, name, the calling function), and whether each was made inside the read with a log
+    (_read_with_log); the call numbered fail made to fail with error, an errno or an exception's type. A close
     made to fail releases its descriptor first, as Darwin's close does."""
 
     def __init__(self, folder, fail=None, error=None):
         self.names = {os.path.join(folder, DB_NAME): DB_NAME, os.path.join(folder, f"{DB_NAME}-wal"): f"{DB_NAME}-wal"}
-        self.fail, self.error, self.made, self.fds = fail, error, [], {}
+        self.fail, self.error, self.made, self.inside, self.fds = fail, error, [], [], {}
 
     def install(self, monkeypatch):
         import sys as interpreter
@@ -1096,11 +1097,17 @@ class _Calls:
                 if name is None:
                     return _real(target, *args, **kwargs)
                 self.made.append((_function, name, interpreter._getframe(1).f_code.co_name))
+                frame, inside = interpreter._getframe(1), False
+                while frame is not None and not inside:
+                    inside, frame = frame.f_code.co_name == "_read_with_log", frame.f_back
+                self.inside.append(inside)
                 if len(self.made) - 1 == self.fail:
                     if _function == "close":
                         _real(target)
                         del self.fds[target]
-                    raise OSError(self.error, os.strerror(self.error))
+                    if isinstance(self.error, int):
+                        raise OSError(self.error, os.strerror(self.error))
+                    raise self.error
                 found = _real(target, *args, **kwargs)
                 if _function == "open":
                     self.fds[found] = name
@@ -1114,7 +1121,7 @@ class _Calls:
 def current_version_with_a_write_in_its_log(folder):
     made = folder.parent / "made"
     this_versions_database(made)
-    writer = sqlite3.connect(made / DB_NAME)
+    writer = sqlite3.connect((made / DB_NAME).as_uri() + "?psow=1", uri=True)  # as a_newer_scholia_database_in_its_log
     writer.execute("PRAGMA wal_autocheckpoint = 0")
     writer.execute("CREATE TABLE notes (text TEXT)")
     writer.commit()
@@ -1201,3 +1208,143 @@ def test_one_failing_call_of_the_check_s_own_is_could_not_be_checked_with_that_c
                     or str(tmp_path) in caplog.text:
                 wrong.append((calls.made[fail], error, found, _log_line(caplog), after))
     assert (cases, wrong) == (SWEPT_CALLS[left.__name__][0] * len(SWEPT_ERRORS), [])
+
+
+# An error that is not the system's, and a check called while another error is handled
+
+
+@pytest.mark.parametrize("left, function", [(an_empty_file_beside_a_log, "pread"),
+                                            (a_one_byte_file_beside_a_log, "pread"),
+                                            (this_versions_database, "fstat"), (this_versions_database, "lstat"),
+                                            (a_newer_scholia_database_in_its_log, "pread")])
+def test_an_error_that_is_not_the_system_s_is_could_not_be_checked_and_never_raised(tmp_path, monkeypatch, caplog,
+                                                                                    left, function):
+    import fcntl
+    folder = tmp_path / "Research"
+    left(folder)
+    real, descriptors = getattr(os, function), _descriptors()
+
+    def failing(target, *args, **kwargs):
+        named = fcntl.fcntl(target, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0].decode() \
+            if isinstance(target, int) else os.fspath(target)
+        if os.path.basename(named).startswith(DB_NAME):
+            raise MemoryError
+        return real(target, *args, **kwargs)
+
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    with monkeypatch.context() as patched:
+        patched.setattr(os, function, failing)
+        assert _problem(folder) == "unchecked"
+    inside_the_read_with_a_log = left is a_newer_scholia_database_in_its_log  # there the check itself answers it
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (" + (
+        "OSError, errno 5" if inside_the_read_with_a_log else "MemoryError, errno None") + ")"]
+    assert _descriptors() == descriptors and str(tmp_path) not in caplog.text
+
+
+@pytest.mark.parametrize("left", SWEPT_STATES)
+def test_an_error_that_is_not_the_system_s_at_any_call_of_the_check_s_own_is_could_not_be_checked(tmp_path,
+                                                                                                   monkeypatch, caplog,
+                                                                                                   left):
+    # MemoryError at each call of the sweep in turn: outside the read with a log it is answered at database_problem,
+    # logged by its type; inside it the check answers it itself, as an error of its own code (OSError, errno 5)
+    folder = tmp_path / "Research"
+    left(folder)
+    with monkeypatch.context() as patched:
+        counted = _Calls(folder)
+        counted.install(patched)
+        _problem(folder)
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    wrong = []
+    for fail in range(len(counted.made)):
+        caplog.clear()
+        descriptors = _descriptors()
+        with monkeypatch.context() as patched:
+            calls = _Calls(folder, fail, MemoryError)
+            calls.install(patched)
+            found = _problem(folder)
+        logged = "OSError, errno 5" if calls.inside[fail] else "MemoryError, errno None"
+        after = [made for made in calls.made[fail + 1:] if made[0] != "close"]
+        if found != "unchecked" or _log_line(caplog) != [
+                f"the database in a chosen data folder could not be checked ({logged})"] or after \
+                or _descriptors() != descriptors:
+            wrong.append((calls.made[fail], found, _log_line(caplog), after))
+    assert (len(counted.made), wrong) == (SWEPT_CALLS[left.__name__][0], [])
+
+
+def test_what_is_not_an_error_passes_through_the_check(tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    this_versions_database(folder)
+    descriptors = _descriptors()
+    with monkeypatch.context() as patched:
+        calls = _Calls(folder, 3, KeyboardInterrupt)  # the first open's measure
+        calls.install(patched)
+        with pytest.raises(KeyboardInterrupt):
+            data_folder.database_problem(folder)
+    assert calls.made[3][:2] == ("fstat", DB_NAME) and _descriptors() == descriptors
+
+
+@pytest.mark.parametrize("then_a_close", [False, True])
+def test_an_error_the_caller_is_handling_is_never_taken_for_the_check_s_own(tmp_path, monkeypatch, caplog,
+                                                                            then_a_close):
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    real_open, real_close, opened, closed = os.open, os.close, [], []
+
+    def opening(path, *args, **kwargs):
+        if os.fspath(path).endswith(DB_NAME):
+            opened.append(path)
+            if len(opened) == 2:  # the second open of the database: the read-only files', inside the connection
+                raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+        return real_open(path, *args, **kwargs)
+
+    def closing(fd):
+        real_close(fd)
+        if then_a_close and len(opened) >= 2 and not closed:
+            closed.append(fd)
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    monkeypatch.setattr(os, "open", opening)
+    monkeypatch.setattr(os, "close", closing)
+    try:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+    except OSError:  # as a caller that checks a folder while it handles an error of its own
+        assert _problem(folder) == "unchecked"
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (PermissionError, errno 13)"]
+
+
+def _checked_while_handling(handling, folder):
+    """_problem(folder), called inside the handlers that handling names: an OSError, an OSError inside the handler of
+    another, or an error that is not an OSError."""
+    try:
+        raise ValueError("a caller's own") if handling == "a ValueError" else OSError(errno.ENOSPC, "No space")
+    except (OSError, ValueError):
+        if handling != "nested OSErrors":
+            return _problem(folder)
+        try:
+            raise OSError(errno.ENXIO, "Device not configured")
+        except OSError:
+            return _problem(folder)
+
+
+@pytest.mark.parametrize("handling", ["an OSError", "nested OSErrors", "a ValueError"])
+@pytest.mark.parametrize("then_a_close", [False, True])
+def test_a_failure_of_the_check_s_own_is_the_one_logged_whatever_the_caller_is_handling(tmp_path, monkeypatch, caplog,
+                                                                                        handling, then_a_close):
+    # The log's open refused inside the read with a log; then, or not, the database's close fails as well
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    calls = _open_failing(monkeypatch, errno.EACCES, None)
+    if then_a_close:
+        real = database._ReadOnlyFile.xClose
+
+        def closing(self):
+            real(self)
+            raise OSError(errno.EIO, "Input/output error")
+
+        monkeypatch.setattr(database._ReadOnlyFile, "xClose", closing)
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    descriptors = _descriptors()
+    assert _checked_while_handling(handling, folder) == "unchecked" and len(calls) == 1
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (PermissionError, errno 13)"]
+    assert _descriptors() == descriptors
