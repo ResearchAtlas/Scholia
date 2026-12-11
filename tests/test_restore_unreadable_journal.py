@@ -527,21 +527,33 @@ async def test_a_restore_reads_the_journal_once_from_its_admission_to_its_own_jo
 JUNK = [{"id": [1]}, 1, {"id": 5}, {"id": None}, {"id": None}, {"id": {"a": 1}}, {"id": "row"}]
 
 
-async def test_the_rows_inside_an_earlier_journal_are_carried_as_a_restores_are(tmp_path):
+@pytest.mark.parametrize("earlier", ["with an earlier journal", "with none"])
+async def test_the_rows_inside_an_earlier_journal_are_carried_as_a_restores_are(tmp_path, earlier):
     data = tmp_path / "data"
     (data / "backups").mkdir(parents=True)
-    earlier = {**WHOLE, "id": "a", "audits": JUNK}
-    journal = {**WHOLE, "id": "b", "audits": JUNK, "replaced": earlier}
+    first = {**WHOLE, "id": "a", "audits": JUNK}
+    journal = {**WHOLE, "id": "b", "audits": JUNK}
+    if earlier == "with an earlier journal":
+        journal["replaced"] = first
     (data / "backups" / backups_module.JOURNAL).write_text(json.dumps(journal))
     put_back = backups_module._back_from_journal(data, True, backups_module._read_journal(data))  # as at launch
-    assert put_back == {**earlier, "audits": [{"id": "row"}, {"id": "b", "interrupted": True, "finished": "back"}]}
+    rows = [{"id": "row"}, {"id": "b", "interrupted": True, "finished": "back"}]
+    assert put_back == ({**first, "audits": rows} if earlier == "with an earlier journal" else
+                        {**journal, "direction": "done", "audits": rows})
     assert backups_module._read_journal(data) == put_back
 
 
-async def test_a_launch_writes_only_the_rows_of_a_committed_journal_it_can_write(tmp_path):
+@pytest.mark.parametrize("journal", ["committed", "replayed"])
+async def test_a_launch_writes_only_the_rows_of_a_journal_it_can_write(tmp_path, journal):
     data = tmp_path / "data"
-    await prepare(data)
-    (data / "backups" / backups_module.JOURNAL).write_text(json.dumps({**WHOLE, "direction": "done", "audits": JUNK}))
+    backup, kept, later = await prepare(data)
+    path = data / "backups" / backups_module.JOURNAL
+    if journal == "committed":
+        path.write_text(json.dumps({**WHOLE, "direction": "done", "audits": JUNK}))
+    else:  # a restore killed in its swap, whose journal carries the rows: the launch finishes it forward
+        await asyncio.to_thread(run_child, data, "forward", backup)
+        path.write_text(json.dumps({**json.loads(path.read_bytes()), "audits": JUNK}))
+    replayed = None if journal == "committed" else json.loads(path.read_bytes())["id"]
     async with started(data, setup=False) as client:
-        assert [row["id"] for row in await restore_audits(client)] == ["row"]
-    assert not (data / "backups" / backups_module.JOURNAL).exists()  # ended: no row left that can never be written
+        assert [row["id"] for row in await restore_audits(client)] == ["row", *([replayed] if replayed else [])]
+    assert not path.exists()  # ended: no row left that can never be written
