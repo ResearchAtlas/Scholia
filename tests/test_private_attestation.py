@@ -201,6 +201,11 @@ async def test_a_private_title_run_resumed_after_a_restart_reads_the_catalog_fir
     with answer_runs_wait_for_the_close():  # the title run is queued, then the app closes before it starts
         async with started(data, MockProvider(catalog=[MODEL], zero_retention=[MODEL]), keyring=keyring) as client:
             conversation = await setup_private(client)
+            # Memory off, so no extraction is queued: the title run is the only run that could read the catalog
+            project = (await client.get(f"/api/conversations/{conversation}")).json()["project_id"]
+            settings = (await client.get(f"/api/settings?project_id={project}")).json()
+            assert (await client.put("/api/settings", json={"project_id": project, "hash": settings["hash"],
+                                                            "updates": {"memory.enabled": False}})).status_code == 200
             await confirm(client)
             assert (await send(client, conversation, model=MODEL))[-1]["status"] == "succeeded"
     openrouter_client.clear_cache()  # a new launch has read no catalog
@@ -208,7 +213,8 @@ async def test_a_private_title_run_resumed_after_a_restart_reads_the_catalog_fir
     async with started(data, provider, keyring=keyring, setup=False) as client:
         await background_idle(client)
         assert [body["provider"] for body in provider.titles] == [{"zdr": True, "only": ["example"], "require_parameters": True}]
-        assert await rows(client, "SELECT status FROM runs WHERE workflow = 'title'") == [("succeeded",)]
+        assert await rows(client, "SELECT workflow, status FROM runs WHERE kind = 'background'") == [
+            ("title", "succeeded")]  # and no extraction
 
 
 async def add_work(client, key=KEY):

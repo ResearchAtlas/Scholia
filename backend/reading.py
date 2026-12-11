@@ -772,7 +772,7 @@ class _Out:
 def _where(error):
     """Where an error was raised, as file:line, without its message (backend.runs._where)."""
     frames = traceback.extract_tb(error.__traceback__)
-    return f"{frames[-1].filename.rsplit('/', 1)[-1]}:{frames[-1].lineno}" if frames else "unknown"
+    return f"{frames[-1].filename.replace('\\', '/').rsplit('/', 1)[-1]}:{frames[-1].lineno}" if frames else "unknown"
 
 
 def _request():

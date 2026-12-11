@@ -260,6 +260,10 @@ def recorder_problems(sources):
     problems += [f"runs.py: {text} more than once in {'.'.join(chain)}" for chain, text in sorted(set(found))
                  if found.count((chain, text)) > 1]
     runs = ast.parse(sources["runs.py"])
+    ending = next(n for n in ast.walk(runs) if isinstance(n, ast.FunctionDef) and n.name == "_finish_background")
+    if [ast.unparse(n.test) for n in ending.body if isinstance(n, ast.If)][:2] != [
+            "not _running(conn, run_id)", "spending.settle_left_open(conn, run_id)"]:  # a run no longer running: nothing
+        problems.append("runs.py: _finish_background does not settle right after it reads the run is still running")
     record = next(n for n in ast.walk(runs) if isinstance(n, ast.FunctionDef) and n.name == "_record_attempts")
     close = next(n for n in ast.walk(runs) if isinstance(n, ast.FunctionDef) and n.name == "_close_call")
     call = next(n for n in ast.walk(runs) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_call")
@@ -309,6 +313,10 @@ def test_the_recorder_check_finds_a_second_settlement_and_a_sticky_flag():
     assert any(p.startswith("runs.py: no ") for p in recorder_problems({**sources, "runs.py": gone}))
     twice = sources["runs.py"].replace(allowed, f"{allowed}\n            pass\n        {allowed}")  # and made twice there
     assert any("more than once" in p for p in recorder_problems({**sources, "runs.py": twice}))
+    guard = "        if not _running(conn, run_id):\n            return\n        "
+    assert sources["runs.py"].count(guard + allowed) == 1  # settled once the run is known to be running
+    first = sources["runs.py"].replace(guard + allowed, f"        {allowed}\n            pass\n{guard}if True:")
+    assert any("does not settle right after" in p for p in recorder_problems({**sources, "runs.py": first}))
     old = "_record_attempts(conn, call, _running(conn, call.run_id))"
     assert old in sources["runs.py"]
     unrecorded = {**sources, "runs.py": sources["runs.py"].replace(old, "spending.release(conn, call.reservation_id)")}

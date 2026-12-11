@@ -210,7 +210,9 @@ async def test_any_number_of_held_runs_is_read_and_a_failed_read_still_asks_abou
             assert await _asked(state) == _english(EN["turns"])  # turns are counted from memory
             _let_go(registry, held[1:])
             assert await _asked(state) is None  # nothing else is known to run: the app closes as before
-        assert sum(record.name == "backend.desktop" for record in caplog.records) == 2  # one line each
+        assert [record.getMessage() for record in caplog.records if record.name == "backend.desktop"] == [
+            "asking about turns only: the background runs could not be read (OperationalError)"] * 2  # one line each,
+        # naming the error's kind and nothing of its message
         monkeypatch.undo()
         _let_go(registry, [*spare, held[0]])
 
