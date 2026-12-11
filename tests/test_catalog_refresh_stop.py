@@ -93,27 +93,29 @@ async def test_a_run_stopped_while_it_reads_a_cold_catalog_leaves_nothing_of_the
             deciding, decide, decided = hold_the_decision(monkeypatch, path)
 
         await harness.kick_background()  # the run starts, as at a launch, and reads the cold catalog
-        async with asyncio.timeout(10):
+        try:
+            async with asyncio.timeout(10):
+                if where == "gate":
+                    while not gate._waiters:
+                        await asyncio.sleep(0.01)
+                elif where == "decision":
+                    assert await asyncio.to_thread(deciding.wait, 10)
+                else:
+                    await provider.arrived.wait()
+            assert (await client.post(f"/api/runs/{run_id}/cancel")).json()["status"] == "cancelled"
+            answered = len(provider.arrivals)
+            pending = {state["task"] for state in openrouter_client._caches.values()
+                       if state["task"] is not None and not state["task"].done()}
+        finally:  # released also when an assertion above fails, so nothing is left waiting
             if where == "gate":
-                while not gate._waiters:
-                    await asyncio.sleep(0.01)
+                revoked.set()
+                await revoking
             elif where == "decision":
-                assert await asyncio.to_thread(deciding.wait, 10)
+                decide.set()
             else:
-                await provider.arrived.wait()
-        assert (await client.post(f"/api/runs/{run_id}/cancel")).json()["status"] == "cancelled"
-        answered = len(provider.arrivals)
-        pending = {state["task"] for state in openrouter_client._caches.values()
-                   if state["task"] is not None and not state["task"].done()}
-
-        if where == "gate":
-            revoked.set()
-            await revoking
-        elif where == "decision":
-            decide.set()
+                provider.go.set()
+        if where == "decision":
             assert await asyncio.to_thread(decided.wait, 10)
-        else:
-            provider.go.set()
         if pending:  # a refresh still running at the answer is given its chance to send, to be seen below
             await asyncio.wait(pending, timeout=10)
         await background_idle(client)
