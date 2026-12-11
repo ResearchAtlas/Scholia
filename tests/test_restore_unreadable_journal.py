@@ -624,10 +624,10 @@ async def test_a_restore_delayed_at_its_reading_holds_the_lock_while_another_wou
             try:
                 assert await asyncio.to_thread(read.wait, 10)  # B has its reading
                 a = await client.post("/api/backups/restore", json={"generation": backup})
-            finally:
+            finally:  # however this ends, B ends inside the app's lifespan
                 patch.setattr(backups_module, "Database", cannot_open)  # B's restored database cannot be opened
                 release.set()
-            b = await b
+                b = await b
     assert (a.status_code, a.json().get("code")) == (409, "restoring")  # B held the lock: A never ran
     assert (b.status_code, b.json()["code"]) == (500, "restore_failed")
     for _ in range(2):  # no launch runs projects beside folders that are not theirs
@@ -655,9 +655,9 @@ async def test_a_restore_delayed_at_its_reading_holds_the_lock_while_another_wou
             try:
                 assert await asyncio.to_thread(read.wait, 10)
                 a = await client.post("/api/backups/restore", json={"generation": backup})
-            finally:
+            finally:  # however this ends, B ends inside the app's lifespan
                 release.set()
-            b = await b
+                b = await b
     async with started(data, setup=False) as client:
         rows = [row["id"] for row in await restore_audits(client)]
     assert (a.status_code, a.json().get("code")) == (409, "restoring") and b.status_code == 200, b.text
@@ -674,9 +674,9 @@ async def test_two_restores_asked_at_once_one_delayed_at_its_reading_are_answere
             try:
                 assert await asyncio.to_thread(read.wait, 10) and client.state["restore_lock"].locked()
                 second = await client.post("/api/backups/restore", json={"generation": backup})
-            finally:
+            finally:  # however this ends, the first request ends inside the app's lifespan
                 release.set()
-            first = await first
+                first = await first
     assert sorted((r.status_code, r.json().get("code")) for r in (first, second)) == [(200, None), (409, "restoring")]
 
 
@@ -698,6 +698,11 @@ NEVER_WRITTEN = {  # unreadable: no writer writes it, and a replay, a put back o
     "an automatic backup as its folder": {**WHOLE, "staged": "backups/daily/20261211T000000000000Z"},
     "the automatic backups as its set-aside folder": {**WHOLE, "aside": "backups/daily"},
     "a .. in its folder": {**WHOLE, "aside": "backups/.staging/../replaced"},
+    "staged in a set-aside folder's form": {**WHOLE, "staged": "backups/.staging/x/replaced"},
+    "staged in a damaged copy's form": {**WHOLE, "staged": "backups/damaged/20261211T000000000000Z"},
+    "a part after restore": {**WHOLE, "staged": "backups/.staging/x/restore/more"},
+    "a second part that is not the staging folder": {**WHOLE, "staged": "backups/daily/x/restore"},
+    "a part below a damaged copy's name": {**WHOLE, "aside": "backups/damaged/20261211T000000000000Z/more"},
     "an earlier journal that is null": {**WHOLE, "replaced": None},
     "an earlier journal that is a list": {**WHOLE, "replaced": []},
     "no id": {key: value for key, value in WHOLE.items() if key != "id"},
@@ -705,6 +710,8 @@ NEVER_WRITTEN = {  # unreadable: no writer writes it, and a replay, a put back o
     "an id that is a number": {**WHOLE, "id": 7},
     "no live_database": {key: value for key, value in WHOLE.items() if key != "live_database"},
     "a live_database that is a string": {**WHOLE, "live_database": "no"},
+    "a live_database that is 0": {**WHOLE, "live_database": 0},
+    "a live_database that is 1": {**WHOLE, "live_database": 1},
     "no live": {key: value for key, value in WHOLE.items() if key != "live"},
     "a live that is a string": {**WHOLE, "live": "projects"},
     "no backup": {key: value for key, value in WHOLE.items() if key != "backup"},
@@ -747,6 +754,8 @@ WRONG_KIND = {  # one field of a real journal changed to a kind no writer writes
     "no backup": lambda j: {k: v for k, v in j.items() if k != "backup"},
     "no live_database": lambda j: {k: v for k, v in j.items() if k != "live_database"},
     "live_database a string": lambda j: {**j, "live_database": ""},
+    "live_database 0": lambda j: {**j, "live_database": 0},
+    "live_database 1": lambda j: {**j, "live_database": 1},
     "listed a string": lambda j: {**j, "listed": "abc"},
     "listed null": lambda j: {**j, "listed": None},
     "replaced null": lambda j: {**j, "replaced": None},
