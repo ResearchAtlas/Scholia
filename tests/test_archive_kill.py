@@ -215,13 +215,29 @@ def found(destination):
     return {path.name: path.stat().st_size for path in destination.iterdir() if path.name not in BYSTANDERS}
 
 
+REMOVAL = "scholia-archive-removal"  # the name of the thread backups._start_removal starts
+
+
 def removals_ended():
     """Wait for the removals a run's ending started (backups._start_removal), which it does not wait for itself: each
-    must end within 10 s."""
+    must end within 10 s. It finds them by their thread's name (REMOVAL), which the next test pins to the product."""
     for thread in threading.enumerate():
-        if thread.name == "scholia-archive-removal":
+        if thread.name == REMOVAL:
             thread.join(10)
             assert not thread.is_alive()
+
+
+async def test_a_removal_runs_in_the_thread_the_wait_for_removals_looks_for(monkeypatch):
+    """A removal the product starts runs in a thread named REMOVAL, so a rename fails here instead of leaving
+    removals_ended with nothing to wait for."""
+    going = threading.Event()
+    monkeypatch.setattr(backups_module, "_remove_temporary", lambda *args: going.wait(10))
+    backups_module._start_removal("/nowhere", str(uuid.uuid4()))
+    try:
+        assert REMOVAL in [thread.name for thread in threading.enumerate()]
+    finally:
+        going.set()
+        removals_ended()
 
 
 def stored(data, run_id):
@@ -384,6 +400,9 @@ async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_remov
     shared.mkdir()
     kept.mkdir()
     entered, go, released, real = threading.Event(), threading.Event(), [], backups_module._write_zip
+    async with started(tmp_path / "third") as three:  # another installation's full backup, for B's second restore
+        await new_project(three, "C's own")
+        other = (await archived_run(three, "/api/backups/full", {"destination": str(kept)})).result["file"]
 
     def writing(destination, prefix, *args, progress=None, **kwargs):
         def progressed(done, total):
@@ -393,7 +412,10 @@ async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_remov
             progress(done, total)
         return real(destination, prefix, *args, progress=progressed, **kwargs)
 
+    failed = []
+
     def failing(*args):  # the second restore fails once its journal is written
+        failed.append(True)
         raise OSError("I/O error")
 
     monkeypatch.setattr(backups_module, "_write_zip", writing)
@@ -417,9 +439,10 @@ async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_remov
             with pytest.MonkeyPatch.context() as patch:  # B's launch is limited; a second restore from there fails
                 async with started(second, setup=False) as two:
                     patch.setattr(backups_module, "_commit_journal", failing)
-                    retried = await two.post("/api/backups/restore", json={"file": copy.result["file"]})
-                    assert retried.status_code == 500
-            assert not journal.exists()  # put back, the first restore's database in place: nothing left to finish
+                    retried = await two.post("/api/backups/restore", json={"file": other})
+                    assert (retried.status_code, retried.json()["code"]) == (500, "restore_failed")
+                    assert failed == [True]  # refused at its commit, not by anything before it
+            assert not journal.exists()  # put back, the first restore's database in place (not C's): nothing to finish
             async with started(second, setup=False) as two:  # the next launch opens it as its own and starts its runs
                 await run_finished(two, export)
                 [(status, mark)] = await asyncio.to_thread(two.state["db"].read, lambda conn: conn.execute(

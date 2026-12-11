@@ -172,6 +172,33 @@ async def test_an_extraction_skipped_for_its_allowance_records_the_notice_whatev
         assert [t["memory_status"] for t in turns] == ["skipped"]
 
 
+async def test_an_extraction_stopped_in_its_record_as_memory_goes_off_ends_with_no_reason_of_its_own(tmp_path):
+    # Its call answered, memory is switched off (the work's own ending, memory_off), and a Stop is in its record before
+    # its final write (Harness.cancel): it ends cancelled, researcher, its summary showing no reason of the work's own,
+    # as when its allowance had refused it (the test above).
+    provider = MockProvider()
+    release = held_extraction(provider, candidate("We use interviews.", "confirmed", "project_state",
+                                                 span="we use interviews"))
+    async with started(tmp_path / "data", provider) as client:
+        harness = client.state["harness"]
+        finish = harness._finish_background
+
+        def stopped_first(conn, active, *args, **kwargs):  # the Stop written just before its final write
+            conn.execute("UPDATE runs SET cancel_reason = 'researcher' WHERE id = ? AND workflow = 'memory'"
+                         " AND status = 'running'", (active.run_id,))
+            return finish(conn, active, *args, **kwargs)
+        harness._finish_background = stopped_first
+        project = await project_of(client)
+        conversation = await conversation_in(client, project)
+        await send(client, conversation, "For this project we use interviews")
+        await wait_for(lambda: provider.extractions)
+        await memory_off(client, project)
+        release.set()
+        await background_idle(client)
+        assert await rows(client, "SELECT status, cancel_reason, summary FROM runs WHERE workflow = 'memory'") == [
+            ("cancelled", "researcher", None)]
+
+
 async def queue_extraction(client, project, attempts=0, spent=None):
     """An extraction run queued for the project's first turn, as a primary commit writes one (attempts: as after a
     crash; spent: a settled first attempt's cost), started at once."""
