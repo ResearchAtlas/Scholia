@@ -740,7 +740,7 @@ def check_identity(path, latest=len(MIGRATIONS)):
             while more := os.pread(fd, 1 << 20, offset):
                 offset += len(more)
         except BaseException:
-            _close_quietly(fd)
+            _close_quietly(os.close, fd)
             raise
         os.close(fd)
         return _check_identity(path.as_uri() + "?mode=ro&immutable=1", latest)
@@ -766,22 +766,30 @@ def check_identity(path, latest=len(MIGRATIONS)):
 
 def _read_with_log(path, latest):
     """One read of the database at path and its log, in place, on a new connection through _ReadOnlyFiles."""
-    conn = apsw.Connection(str(path), flags=apsw.SQLITE_OPEN_READONLY, vfs=READ_ONLY_VFS)
+    outside = sys.exception()  # what the caller is handling, if anything: never taken for an interrupt of this read
     try:
-        conn.execute("PRAGMA locking_mode = EXCLUSIVE")  # before the first read: the log's index in memory, no -shm
-        _usable_state(conn, latest)
-    except OSError:
+        conn = apsw.Connection(str(path), flags=apsw.SQLITE_OPEN_READONLY, vfs=READ_ONLY_VFS)
         try:
-            conn.close()
-        except Exception:  # the first error from the system is the one that leaves, never a later close's
-            pass
+            conn.execute("PRAGMA locking_mode = EXCLUSIVE")  # before the first read: the log's index in memory, no -shm
+            _usable_state(conn, latest)
+        except OSError:
+            try:
+                conn.close()
+            except Exception:  # the first error from the system is the one that leaves, never a later close's
+                pass
+            raise
+        except BaseException:
+            conn.close()  # after an answer, or SQLite's own verdict: a close that fails outranks it
+            raise
+        # Not through close_connection: nothing was written or locked through it, so a close that fails leaves
+        # nothing a restore must wait on, and it does not hold file replacement off for the rest of the process
+        conn.close()
+    except Exception as error:  # SQLite closes what it opened, also as the connection is made: an interrupt or an
+        while error is not None and error is not outside:  # exit met in this read leaves, whatever a close raised
+            if not isinstance(error, Exception):
+                raise error
+            error = error.__context__
         raise
-    except BaseException:
-        conn.close()  # after an answer, or SQLite's own verdict: a close that fails outranks it
-        raise
-    # Not through close_connection: nothing was written or locked through it, so a close that fails leaves
-    # nothing a restore must wait on, and it does not hold file replacement off for the rest of the process
-    conn.close()
 
 
 def _open_read_only(path):
@@ -792,17 +800,20 @@ def _open_read_only(path):
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EFTYPE, "not a regular file")
     except BaseException:
-        _close_quietly(fd)
+        _close_quietly(os.close, fd)
         raise
     return fd
 
 
-def _close_quietly(fd):
-    """Close fd where an error is already leaving: that first error is the one that leaves, never a close's."""
+def _close_quietly(close, *target):
+    """close(*target) where an error is already leaving (the one being handled): that first error is the one that
+    leaves, never a close's error from the system; and an interrupt or an exit leaves whatever the close raises."""
+    leaving = sys.exception()
     try:
-        os.close(fd)
-    except OSError:
-        pass
+        close(*target)
+    except Exception as error:
+        if isinstance(leaving, Exception) and not isinstance(error, OSError):
+            raise
 
 
 class _ReadOnlyFile:
@@ -902,6 +913,11 @@ def _check_identity(uri, latest):
         if not _is_damage(error):
             raise OSError(errno.EIO, "the database could not be checked") from error  # such as an I/O error
         raise DatabaseDamagedError(f"the file cannot be read as a database: {error}") from error
+    except BaseException as error:
+        if not isinstance(error, Exception) and conn is not None:  # an interrupt or an exit: it leaves, whatever
+            _close_quietly(close_connection, conn)  # the close raises
+            conn = None
+        raise
     finally:
         if conn is not None:
             close_connection(conn)

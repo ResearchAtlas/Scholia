@@ -1079,12 +1079,14 @@ DECIDING = {("database_problem", DB_NAME), ("database_problem", f"{DB_NAME}-wal"
 class _Calls:
     """The calls (os.<SWEPT>) made on folder's database and log names and the descriptors opened from them,
     recorded as (function, name, the calling function), and whether each was made inside the read with a log
-    (_read_with_log); the call numbered fail made to fail with error, an errno or an exception's type. A close
-    made to fail releases its descriptor first, as Darwin's close does."""
+    (_read_with_log); the call numbered fail made to fail with error, an errno or an exception's type, and then, if
+    then_a_close is an exception, the next close made to fail with it. A close made to fail releases its descriptor
+    first, as Darwin's close does."""
 
-    def __init__(self, folder, fail=None, error=None):
+    def __init__(self, folder, fail=None, error=None, then_a_close=None):
         self.names = {os.path.join(folder, DB_NAME): DB_NAME, os.path.join(folder, f"{DB_NAME}-wal"): f"{DB_NAME}-wal"}
         self.fail, self.error, self.made, self.inside, self.fds = fail, error, [], [], {}
+        self.then_a_close, self.closes_failed = then_a_close, []
 
     def install(self, monkeypatch):
         import sys as interpreter
@@ -1108,6 +1110,12 @@ class _Calls:
                     if isinstance(self.error, int):
                         raise OSError(self.error, os.strerror(self.error))
                     raise self.error
+                if _function == "close" and self.then_a_close is not None and self.fail is not None \
+                        and len(self.made) - 1 > self.fail and not self.closes_failed:
+                    _real(target)
+                    del self.fds[target]
+                    self.closes_failed.append(name)
+                    raise self.then_a_close
                 found = _real(target, *args, **kwargs)
                 if _function == "open":
                     self.fds[found] = name
@@ -1348,3 +1356,90 @@ def test_a_failure_of_the_check_s_own_is_the_one_logged_whatever_the_caller_is_h
     assert _checked_while_handling(handling, folder) == "unchecked" and len(calls) == 1
     assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (PermissionError, errno 13)"]
     assert _descriptors() == descriptors
+
+
+# What is not an error leaves, also when a clean-up fails after it
+
+
+@pytest.mark.parametrize("leaving", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("clean_up", [ValueError("a clean-up's own"), OSError(errno.EIO, "Input/output error")])
+def test_an_interrupt_or_an_exit_leaves_also_when_the_clean_up_after_it_fails(tmp_path, monkeypatch, leaving,
+                                                                               clean_up):
+    # At the first measure of the database's descriptor; the close that cleans it up then fails, having released it
+    folder = tmp_path / "Research"
+    this_versions_database(folder)
+    descriptors = _descriptors()
+    with monkeypatch.context() as patched:
+        calls = _Calls(folder, 3, leaving, clean_up)
+        calls.install(patched)
+        with pytest.raises(leaving):
+            data_folder.database_problem(folder)
+    assert calls.made[3][:2] == ("fstat", DB_NAME) and calls.closes_failed == [DB_NAME]
+    assert _descriptors() == descriptors
+
+
+@pytest.mark.parametrize("left", SWEPT_STATES)
+def test_an_interrupt_at_any_call_of_the_check_s_own_leaves_also_when_the_clean_up_after_it_fails(tmp_path,
+                                                                                                   monkeypatch, left):
+    folder = tmp_path / "Research"
+    left(folder)
+    with monkeypatch.context() as patched:
+        counted = _Calls(folder)
+        counted.install(patched)
+        _problem(folder)
+    wrong, failed_closes = [], 0
+    for fail in range(len(counted.made)):
+        for clean_up in (OSError(errno.EIO, "Input/output error"), ValueError("a clean-up's own")):
+            descriptors = _descriptors()
+            with monkeypatch.context() as patched:
+                calls = _Calls(folder, fail, KeyboardInterrupt, clean_up)
+                calls.install(patched)
+                try:
+                    found = _problem(folder)
+                except KeyboardInterrupt:
+                    found = "the interrupt"
+                except BaseException as error:
+                    found = repr(error)
+            failed_closes += len(calls.closes_failed)
+            if found != "the interrupt" or _descriptors() != descriptors:
+                wrong.append((counted.made[fail], repr(clean_up), found))
+    assert (len(counted.made), wrong) == (SWEPT_CALLS[left.__name__][0], [])
+    assert failed_closes  # in every state a close follows some of its calls, and failed there
+
+
+@pytest.mark.parametrize("clean_up", [ValueError("a clean-up's own"), OSError(errno.EIO, "Input/output error")])
+def test_an_interrupt_in_the_read_with_no_log_leaves_also_when_its_close_fails(tmp_path, monkeypatch, clean_up):
+    # The standard library's read, with no log: its connection is closed through close_connection
+    folder = tmp_path / "Research"
+    this_versions_database(folder)
+    real = database.close_connection
+
+    def interrupted(conn, latest):
+        raise KeyboardInterrupt
+
+    def closing(conn):
+        real(conn)
+        raise clean_up
+
+    monkeypatch.setattr(database, "_usable_state", interrupted)
+    monkeypatch.setattr(database, "close_connection", closing)
+    with pytest.raises(KeyboardInterrupt):
+        data_folder.database_problem(folder)
+
+
+def test_an_exit_the_caller_is_handling_is_never_taken_for_one_of_the_check_s_own(tmp_path, monkeypatch, caplog):
+    # A check called while its caller handles an exit: a failure inside the read with a log is answered, and the
+    # caller's exit is not raised from the check
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    _open_failing(monkeypatch, errno.EACCES, None)
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    try:
+        raise SystemExit(0)
+    except SystemExit:
+        try:
+            found = _problem(folder)
+        except BaseException as error:
+            found = repr(error)
+    assert found == "unchecked"
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (PermissionError, errno 13)"]
