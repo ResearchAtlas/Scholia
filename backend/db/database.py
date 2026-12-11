@@ -710,17 +710,18 @@ def check_identity(path, latest=len(MIGRATIONS)):
     """Check the database file at path as opening it would (see _usable_state), writing nothing
     beside it: no lock, WAL or shared-memory file is made there, and nothing is copied anywhere. A
     write-ahead log left beside it (after a crash) is read too, in place, through the check's own
-    read-only files (_ReadOnlyFiles), since it may hold the newest schema. A read that reports damage
-    or an I/O error is made again on a fresh connection, up to _LOG_READS reads: a read that gives an
-    answer gives it, damage at every read is damage, and anything else could not be checked.
+    read-only files (_ReadOnlyFiles), since it may hold the newest schema. A read on which SQLite
+    itself reports damage or a short read is made again on a fresh connection, up to _LOG_READS reads:
+    a read that gives an answer gives it, damage at every read is damage, and anything else could not
+    be checked. An error from the system is never read again, and the first one is the one that leaves.
     Raises ForeignDatabaseError for another application's file, NewerDatabaseError for a newer
     schema, DatabaseDamagedError for a file SQLite reads as corrupt or not a database, and OSError
-    when it could not be checked: the file or its log cannot be opened or looked at, the log went
-    while it was checked, or SQLite or the read-only files failed for another reason (such as an
-    I/O error); the first such error's type and errno are kept where it has them."""
+    when it could not be checked: a call on the file, its log or their descriptors failed (with that
+    call's type and errno), the log went while it was checked, or SQLite failed for another reason."""
     _refuse_event_loop()
     os.close(_open_read_only(path))  # one this account cannot read is not checked, rather than taken for damaged
-    path = Path(path).resolve()  # its folders' links followed: the file itself was refused above if a link
+    path = Path(path).resolve(strict=True)  # strict: an error looking at a name is raised; its folders' links are
+    # followed, and the file itself was refused above if a link
     wal = path.with_name(path.name + "-wal")
     try:
         log = os.lstat(wal)
@@ -728,8 +729,15 @@ def check_identity(path, latest=len(MIGRATIONS)):
         log = None
     if log is None or not stat.S_ISREG(log.st_mode) or not log.st_size:
         return _check_identity(path.as_uri() + "?mode=ro&immutable=1", latest)  # immutable: no log is read
-    if path.stat().st_size <= 1:  # SQLite takes the log for stale and reads the file alone, once it can open the log
-        os.close(_open_read_only(wal))
+    if path.stat().st_size <= 1:  # SQLite takes the log for stale and reads the file alone, once the log can be read
+        fd, offset = _open_read_only(wal), 0
+        try:  # every byte of it, as the copy this check once made read it: the launch's own open removes it
+            while more := os.pread(fd, 1 << 20, offset):
+                offset += len(more)
+        except BaseException:
+            _close_quietly(fd)
+            raise
+        os.close(fd)
         return _check_identity(path.as_uri() + "?mode=ro&immutable=1", latest)
     causes = []
     for _ in range(_LOG_READS):
@@ -737,17 +745,15 @@ def check_identity(path, latest=len(MIGRATIONS)):
             return _read_with_log(path, latest)  # a read that gives an answer gives it
         except (ForeignDatabaseError, NewerDatabaseError):
             raise
-        except PermissionError:
-            raise  # refused again if read again
-        except (apsw.CorruptError, apsw.NotADBError, apsw.IOError, OSError) as error:
-            causes.append(error)  # maybe a running instance wrote under this read: it is made again
+        except OSError:
+            raise  # an error from the system, in the read-only files' own calls: never read again
+        except (apsw.CorruptError, apsw.NotADBError, apsw.IOError) as error:
+            causes.append(error)  # SQLite's own verdict; maybe a running instance wrote under this read: made again
         except Exception as error:  # any other failure, of SQLite's or of the read-only files' own code
             raise OSError(errno.EIO, "the database could not be checked") from error
     if all(isinstance(cause, (apsw.CorruptError, apsw.NotADBError)) for cause in causes):
         raise DatabaseDamagedError(f"the file cannot be read as a database: {causes[-1]}") from causes[-1]
     first = next(cause for cause in causes if not isinstance(cause, (apsw.CorruptError, apsw.NotADBError)))
-    if isinstance(first, OSError):  # from the read-only files' own calls: its type and errno are logged
-        raise first
     raise OSError(errno.EIO, "the database could not be checked") from first
 
 
@@ -757,10 +763,18 @@ def _read_with_log(path, latest):
     try:
         conn.execute("PRAGMA locking_mode = EXCLUSIVE")  # before the first read: the log's index in memory, no -shm
         _usable_state(conn, latest)
-    finally:
-        # Not through close_connection: nothing was written or locked through it, so a close that fails leaves
-        # nothing a restore must wait on, and it does not hold file replacement off for the rest of the process
-        conn.close()
+    except OSError:
+        try:
+            conn.close()
+        except Exception:  # the first error from the system is the one that leaves, never a later close's
+            pass
+        raise
+    except BaseException:
+        conn.close()  # after an answer, or SQLite's own verdict: a close that fails outranks it
+        raise
+    # Not through close_connection: nothing was written or locked through it, so a close that fails leaves
+    # nothing a restore must wait on, and it does not hold file replacement off for the rest of the process
+    conn.close()
 
 
 def _open_read_only(path):
@@ -771,9 +785,17 @@ def _open_read_only(path):
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EFTYPE, "not a regular file")
     except BaseException:
-        os.close(fd)
+        _close_quietly(fd)
         raise
     return fd
+
+
+def _close_quietly(fd):
+    """Close fd where an error is already leaving: that first error is the one that leaves, never a close's."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 class _ReadOnlyFile:

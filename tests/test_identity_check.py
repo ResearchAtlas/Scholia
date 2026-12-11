@@ -531,7 +531,7 @@ def test_a_close_of_the_check_s_own_connection_that_fails_does_not_hold_the_proc
             raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setattr(database._ReadOnlyFile, "xClose", closing)
-    assert answer(folder / DB_NAME) == "newer" and failed  # the failed close's read is made again
+    assert answer(folder / DB_NAME) == "unchecked" and failed  # a close that fails outranks the answer it follows
     assert not database.close_failed()
 
 
@@ -778,11 +778,14 @@ def _open_failing(monkeypatch, error, times):
     return calls
 
 
-def test_an_io_error_opening_the_log_is_read_again(tmp_path, monkeypatch):
+def test_an_io_error_opening_the_log_is_not_read_again_and_is_logged_as_it_is(tmp_path, monkeypatch, caplog):
+    # An error from the system leaves at once: only SQLite's own verdicts (damage, a short read) are read again
     folder = tmp_path / "Research"
     a_newer_scholia_database_in_its_log(folder)
     calls = _open_failing(monkeypatch, errno.EIO, 1)
-    assert answer(folder / DB_NAME) == "newer" and len(calls) == 2
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    assert data_folder.database_problem(folder)[0] == "unchecked" and len(calls) == 1
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (OSError, errno 5)"]
 
 
 def test_a_permission_error_opening_the_log_is_logged_as_it_is_and_not_read_again(tmp_path, monkeypatch, caplog):
@@ -855,3 +858,229 @@ def test_a_database_name_apsw_cannot_encode_is_not_checked(tmp_path, monkeypatch
     with pytest.raises(OSError) as raised:
         database.check_identity(folder / DB_NAME)
     assert isinstance(raised.value.__cause__, UnicodeEncodeError)
+
+
+# An error from the system: one failing call of the check's own, and what leaves
+
+
+def _failing_where(monkeypatch, function, failing):
+    """os.<function> made to raise the OSError failing(path_or_descriptor, caller) returns, where it returns one."""
+    import sys as interpreter
+    real = getattr(os, function)
+
+    def call(target, *args, **kwargs):
+        error = failing(target, interpreter._getframe(1))
+        if error is not None:
+            raise OSError(error, os.strerror(error))
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, function, call)
+
+
+@pytest.mark.parametrize("name", [DB_NAME, f"{DB_NAME}-wal"])
+@pytest.mark.parametrize("error, logged", [(errno.EIO, "OSError, errno 5"), (errno.EACCES, "PermissionError, errno 13")])
+def test_an_error_at_the_caller_s_look_at_the_database_s_or_the_log_s_name_is_could_not_be_checked(
+        tmp_path, monkeypatch, caplog, name, error, logged):
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    _failing_where(monkeypatch, "lstat", lambda target, caller: error if str(target).endswith(f"/{name}")
+                   and caller.f_code.co_name == "database_problem" else None)
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    assert data_folder.database_problem(folder)[0] == "unchecked"
+    assert _log_line(caplog) == [f"the database in a chosen data folder could not be checked ({logged})"]
+
+
+def test_a_link_at_the_log_s_name_is_unsafe_also_with_no_database(tmp_path):
+    folder = tmp_path / "Research"
+    folder.mkdir()
+    (tmp_path / "elsewhere").write_bytes(b"a log of something else")
+    os.symlink(tmp_path / "elsewhere", folder / f"{DB_NAME}-wal")
+    with pytest.raises(desktop.UnsafeDataFolderError):
+        data_folder.database_problem(folder)
+
+
+def test_an_error_looking_at_the_database_s_name_as_its_path_is_resolved_is_raised(tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    _failing_where(monkeypatch, "lstat", lambda target, caller: errno.EIO if str(target).endswith(f"/{DB_NAME}")
+                   and caller.f_globals.get("__name__") == "posixpath" else None)
+    with pytest.raises(OSError) as raised:
+        database.check_identity(folder / DB_NAME)
+    assert raised.value.errno == errno.EIO
+
+
+@pytest.mark.parametrize("size", [0, 1])
+def test_a_log_that_opens_but_cannot_be_read_beside_a_database_of_one_byte_or_less_is_not_checked(
+        tmp_path, monkeypatch, caplog, size):
+    folder = tmp_path / "Research"
+    an_empty_file_beside_a_log(folder)
+    (folder / DB_NAME).write_bytes(b"\0" * size)
+    real, read = os.pread, []
+
+    def reading(fd, amount, offset):
+        read.append((amount, offset))
+        if len(read) == 2:  # the second read of the log fails
+            raise OSError(errno.EIO, "Input/output error")
+        return real(fd, 4096, offset)  # in pieces, so that there is a second read
+
+    monkeypatch.setattr(os, "pread", reading)
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    assert data_folder.database_problem(folder)[0] == "unchecked"
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (OSError, errno 5)"]
+
+
+def test_every_byte_of_a_log_beside_a_database_of_one_byte_or_less_is_read_before_it_is_taken_for_stale(
+        tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    an_empty_file_beside_a_log(folder)
+    real, read = os.pread, []
+
+    def reading(fd, amount, offset):
+        found = real(fd, amount, offset)
+        read.append((offset, len(found)))
+        return found
+
+    monkeypatch.setattr(os, "pread", reading)
+    assert answer(folder / DB_NAME) is None
+    assert sum(length for offset, length in read) == (folder / f"{DB_NAME}-wal").stat().st_size
+
+
+def test_the_first_error_from_the_system_is_the_one_that_leaves_not_a_later_close_s(tmp_path, monkeypatch, caplog):
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    calls = _open_failing(monkeypatch, errno.EACCES, None)
+    real = database._ReadOnlyFile.xClose
+
+    def closing(self):  # the database's close, as the connection ends, fails too
+        real(self)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(database._ReadOnlyFile, "xClose", closing)
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    assert data_folder.database_problem(folder)[0] == "unchecked" and len(calls) == 1
+    assert _log_line(caplog) == ["the database in a chosen data folder could not be checked (PermissionError, errno 13)"]
+    assert not database.close_failed()
+
+
+def test_a_close_that_fails_after_sqlite_s_verdict_of_damage_is_could_not_be_checked(tmp_path, monkeypatch):
+    folder = tmp_path / "Research"
+    a_newer_scholia_database_in_its_log(folder)
+    real = database._ReadOnlyFile.xClose
+
+    def closing(self):
+        real(self)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(database._ReadOnlyFile, "xRead", lambda self, amount, offset: bytes(amount))  # damage
+    monkeypatch.setattr(database._ReadOnlyFile, "xClose", closing)
+    assert answer(folder / DB_NAME) == "unchecked"
+
+
+# The sweep: every system call the check's own code makes on the two names and their descriptors, failed in turn
+
+
+SWEPT = ("open", "lstat", "stat", "fstat", "pread", "close")
+DECIDING = {("database_problem", DB_NAME), ("database_problem", f"{DB_NAME}-wal"), ("check_identity", f"{DB_NAME}-wal")}
+
+
+class _Calls:
+    """The calls (os.<SWEPT>) made on folder's database and log names and the descriptors opened from them,
+    recorded as (function, name, the calling function); the call numbered fail made to fail with error. A close
+    made to fail releases its descriptor first, as Darwin's close does."""
+
+    def __init__(self, folder, fail=None, error=None):
+        self.names = {os.path.join(folder, DB_NAME): DB_NAME, os.path.join(folder, f"{DB_NAME}-wal"): f"{DB_NAME}-wal"}
+        self.fail, self.error, self.made, self.fds = fail, error, [], {}
+
+    def install(self, monkeypatch):
+        import sys as interpreter
+        for function in SWEPT:
+            real = getattr(os, function)
+
+            def call(target, *args, _function=function, _real=real, **kwargs):
+                name = self.fds.get(target) if isinstance(target, int) else \
+                    self.names.get(os.path.normpath(os.fspath(target)))
+                if name is None:
+                    return _real(target, *args, **kwargs)
+                self.made.append((_function, name, interpreter._getframe(1).f_code.co_name))
+                if len(self.made) - 1 == self.fail:
+                    if _function == "close":
+                        _real(target)
+                        del self.fds[target]
+                    raise OSError(self.error, os.strerror(self.error))
+                found = _real(target, *args, **kwargs)
+                if _function == "open":
+                    self.fds[found] = name
+                elif _function == "close":
+                    del self.fds[target]
+                return found
+
+            monkeypatch.setattr(os, function, call)
+
+
+def current_version_with_a_write_in_its_log(folder):
+    made = folder.parent / "made"
+    this_versions_database(made)
+    writer = sqlite3.connect(made / DB_NAME)
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    writer.execute("CREATE TABLE notes (text TEXT)")
+    writer.commit()
+    folder.mkdir(parents=True)
+    for name in (DB_NAME, f"{DB_NAME}-wal"):
+        shutil.copyfile(made / name, folder / name)  # copied while it is open, as a crash leaves them
+    writer.close()
+
+
+def a_file_that_is_not_a_database(folder):
+    folder.mkdir(parents=True)
+    (folder / DB_NAME).write_bytes(b"not a database " * 600)
+
+
+SWEPT_STATES = [current_version_with_a_write_in_its_log, a_newer_scholia_database_in_its_log, this_versions_database,
+                a_file_that_is_not_a_database, a_fifo_at_the_logs_name, an_empty_file_beside_a_log]
+
+
+def _problem(folder):
+    found = data_folder.database_problem(folder)
+    return found and found[0]
+
+
+@pytest.mark.parametrize("left", SWEPT_STATES)
+def test_one_failing_call_of_the_check_s_own_is_could_not_be_checked_with_that_call_s_error(tmp_path, monkeypatch,
+                                                                                              caplog, left):
+    folder = tmp_path / "Research"
+    left(folder)
+    alone = tmp_path / "alone"  # the database file without its log: what "no log" answers
+    alone.mkdir()
+    if (folder / DB_NAME).is_file():
+        shutil.copyfile(folder / DB_NAME, alone / DB_NAME)
+    baseline = _problem(folder)
+    with monkeypatch.context() as patched:
+        counted = _Calls(folder)
+        counted.install(patched)
+        assert _problem(folder) == baseline
+    caplog.set_level("WARNING", logger=data_folder.log.name)
+    wrong, cases = [], 0
+    for fail in range(len(counted.made)):
+        for error in (errno.EIO, errno.EACCES, errno.ENOENT):
+            cases += 1
+            caplog.clear()
+            descriptors = _descriptors()
+            with monkeypatch.context() as patched:
+                calls = _Calls(folder, fail, error)
+                calls.install(patched)
+                found = _problem(folder)
+            function, name, caller = calls.made[fail]
+            after = [made for made in calls.made[fail + 1:] if made[0] != "close"]
+            if function == "lstat" and (caller, name) in DECIDING and error == errno.ENOENT:  # "not found" decides
+                expected = None if (caller, name) == ("database_problem", DB_NAME) else \
+                    baseline if caller == "database_problem" else _problem(alone)
+                if found != expected:
+                    wrong.append((calls.made[fail], error, found, expected))
+                continue
+            kind = type(OSError(error, "")).__name__
+            line = [f"the database in a chosen data folder could not be checked ({kind}, errno {error})"]
+            if found != "unchecked" or _log_line(caplog) != line or after or _descriptors() != descriptors \
+                    or str(tmp_path) in caplog.text:
+                wrong.append((calls.made[fail], error, found, _log_line(caplog), after))
+    assert (cases, wrong) == (len(counted.made) * 3, [])

@@ -127,7 +127,7 @@ def file_system_type(path) -> str | None:
 def database_problem(folder):
     """("foreign", "newer" or "unchecked", why) when folder holds a scholia.sqlite3 that is another
     application's, Scholia's from a newer version, or one that could not be checked (it cannot be
-    read, or SQLite could not read it or its log for another reason; logged), read without writing
+    read, it or its log cannot be looked at, or SQLite could not read them otherwise; logged), read without writing
     anything there; None otherwise (none there, or a damaged one, which the app opens in its
     damaged-database mode, offering restore). The existing folder is checked first, as taking its
     lock would (UnsafeDataFolderError when another account could change it, or it, the database or
@@ -138,13 +138,19 @@ def database_problem(folder):
         raise UnsafeDataFolderError("Scholia will not open its data folder: the folder itself is a link")
     _check_folder(folder, os.getuid())
     path = folder / DB_NAME
-    if path.is_symlink() or path.with_name(DB_NAME + "-wal").is_symlink():
-        raise UnsafeDataFolderError("Scholia will not open its data folder: its database or its log is a link")
-    if not os.path.lexists(path):
-        return None
-    if not path.is_file():  # a folder, a FIFO or another non-file under the database's name: never opened
-        return "unchecked", "something that is not a database file has its name"
     try:
+        kinds = []
+        for name in (path, path.with_name(DB_NAME + "-wal")):
+            try:
+                kinds.append(stat.S_IFMT(os.lstat(name).st_mode))
+            except FileNotFoundError:  # only "not found" is nothing there: any other error looking is raised
+                kinds.append(None)
+        if stat.S_IFLNK in kinds:
+            raise UnsafeDataFolderError("Scholia will not open its data folder: its database or its log is a link")
+        if kinds[0] is None:
+            return None
+        if kinds[0] != stat.S_IFREG:  # a folder, a FIFO or another non-file under the database's name: never opened
+            return "unchecked", "something that is not a database file has its name"
         check_identity(path)
     except ForeignDatabaseError:
         return "foreign", "it holds a database that is not Scholia's"
