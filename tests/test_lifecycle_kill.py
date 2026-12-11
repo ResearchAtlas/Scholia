@@ -505,10 +505,17 @@ def the_sentinel(marker, path):
     sentinel, alone, stopped, its parent launchd, its command the reading stub's, in the process group of a reading
     child that held, and not that child."""
     # The command by what follows its interpreter: ps names the file that runs, which is not sys.executable where the
-    # interpreter starts another (a framework build's Python.app, as on the CI runners)
+    # interpreter starts another (a framework build's Python.app, as on the CI runners); what precedes it is one Python
+    # interpreter's path all the same (python, python3, python3.13, or that build's Python), an executable file with no
+    # argument beside it, as the stub is started ([sys.executable, the stub, ...]: tests/lifecycle_drivers.py Local)
     stub = f" {CHILD.with_name('reading_stub.py')} hold {path / 'held'}"
     readers = marker["readers"]
-    return [(ppid, pid not in readers and group in readers, stopped, command.endswith(stub))
+
+    def the_stub(command):
+        interpreter = command[:-len(stub)] if command.endswith(stub) else ""
+        return os.path.isfile(interpreter) and os.access(interpreter, os.X_OK) \
+            and os.path.basename(interpreter).lower().rstrip("0123456789.") == "python"
+    return [(ppid, pid not in readers and group in readers, stopped, the_stub(command))
             for pid, ppid, group, stopped, command in marker["left"]] == [(1, True, True, True)]
 
 
@@ -519,7 +526,8 @@ def left(marker, driver, path):
     # module's limits): whether it does depends on timing, so that one process is accepted as well as none, and child_of
     # has ended it. A fix of that defect needs its own test: this one does not signal it.
     assert marker["left"] == [] or the_sentinel(marker, path), (
-        f"left once the child was killed (pid, parent, group, stopped, command): {marker['left']}")
+        f"left once the child was killed (pid, parent, group, stopped, command): {marker['left']};"
+        f" the readings' children: {marker['readers']}")
     if not CONTRACT[driver.workflow].effect_outside:
         return
     [[name, inode]] = marker["files"]  # the temporary file the archive was writing at the kill, by name and inode
@@ -641,6 +649,25 @@ def kill_problems(contract, unrecorded, unstopped, drivers):
          for name in sorted(set(unstopped) - never)] + \
         [f"{name}: its Stop is not recorded, but NO_KILL_ONCE_STOPPED does not say so"
          for name in sorted(never - set(unstopped))]
+
+
+def test_what_a_reading_leaves_is_its_sentinel_only_where_a_python_interpreter_runs_the_stub(tmp_path):
+    """the_sentinel takes the stub's command under sys.executable or a framework build's Python, not under another
+    program, nor under a Python a shell was given; left() names the readings' children when it fails."""
+    stub = f"{CHILD.with_name('reading_stub.py')} hold {tmp_path / 'held'}"
+
+    def marker(command):  # a sentinel (pid 8) in the group of a reading's child (7) that held, left to launchd
+        return {"readers": [7], "left": [(8, 1, 7, True, command)]}
+    framework = tmp_path / "Python.app" / "Contents" / "MacOS" / "Python"  # as CI's ps names it, an executable here
+    framework.parent.mkdir(parents=True)
+    framework.write_bytes(b"")
+    framework.chmod(0o755)
+    assert the_sentinel(marker(f"{sys.executable} {stub}"), tmp_path)
+    assert the_sentinel(marker(f"{framework} {stub}"), tmp_path)
+    assert not the_sentinel(marker(f"/bin/sh {stub}"), tmp_path)
+    assert not the_sentinel(marker(f"/bin/sh {sys.executable} {stub}"), tmp_path)
+    with pytest.raises(AssertionError, match=r"the readings' children: \[7\]"):
+        left(marker(f"/bin/sh {stub}"), None, tmp_path)
 
 
 def test_every_entry_but_the_unwritten_child_run_has_its_kill_points():

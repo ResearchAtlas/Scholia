@@ -703,14 +703,27 @@ async def test_the_turn_waits_for_its_reader_before_each_step(tmp_path):
 async def test_shutdown_waits_for_detached_work_before_the_database_closes(tmp_path):
     """Detached work (starting background runs) uses the database: it is finished, not
     left running, when the app stops and the database closes."""
-    async with started(tmp_path / "data") as client:
-        conversation = await new_conversation(client)
-        await send(client, conversation)  # its end detaches the start of its title run
-        harness = client.state["harness"]
-        detached = set(harness._tasks)
+    with answer_runs_wait_for_the_close():  # the start of the answer's runs is detached and held until the close
+        async with started(tmp_path / "data") as client:
+            conversation = await new_conversation(client)
+            await send(client, conversation)
+            harness = client.state["harness"]
+            detached = set(harness._tasks)
+            answer_runs = list(harness.registry.runs.values())  # its title and memory runs, started at the close
+            real_shutdown, at_return = harness.shutdown, []
+
+            async def shutdown(*args, **kwargs):  # as shutdown returns, before the database closes: all of it done
+                running = await real_shutdown(*args, **kwargs)
+                at_return.append(all(task.done() for task in harness._tasks) and all(
+                    active.task is not None and active.task.done() for active in answer_runs))
+                return running
+            harness.shutdown = shutdown
+    assert at_return == [True]  # shutdown itself waited for them, not the database's close
     assert detached and all(task.done() for task in detached)
     assert all(task.done() for task in harness._tasks)
     assert not harness.registry.runs
+    # each wrote its stop for the shutdown; none was refused by a database closed under it
+    assert answer_runs and [active.task.exception() for active in answer_runs] == [None] * len(answer_runs)
 
 
 async def test_a_forced_shutdown_never_closes_the_database_under_running_work(tmp_path):

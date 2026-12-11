@@ -24,7 +24,7 @@ async def a_backup_then_a_project(client):
 
 
 # r6-1's finding 2, its mechanism: while the backup is staged every read is answered, by the database from before.
-# Guard for every option that keeps "checked and copied while the app runs on" (backups.py:719): green at the head.
+# Guard for every option that keeps "checked and copied while the app runs on" (backups.py:768): green at the head.
 async def test_while_a_restore_stages_its_backup_the_app_serves_the_database_from_before(tmp_path, monkeypatch):
     async with started(tmp_path / "data") as client:
         backup = await a_backup_then_a_project(client)
@@ -54,7 +54,7 @@ async def test_health_says_a_restore_is_under_way_while_its_backup_is_staged(tmp
         assert "restoring" not in (await client.get("/api/health")).json()
 
 
-# Before it takes its lock: the journal check runs in a worker thread first (backups.py:701).
+# Before it takes its lock: the journal check runs in a worker thread first (backups.py:750).
 async def test_health_says_a_restore_is_under_way_before_it_takes_its_lock(tmp_path, monkeypatch):
     async with started(tmp_path / "data") as client:
         backup = await a_backup_then_a_project(client)
@@ -81,7 +81,7 @@ async def test_health_says_a_restore_is_under_way_while_it_waits_for_a_backup_be
                 waiting.set()
             return await acquire()
         monkeypatch.setattr(lock, "acquire", announced)
-        async with lock:  # a full backup or an export holds it while it writes (backups.py:570)
+        async with lock:  # a full backup or an export holds it while it writes (backups.py:574)
             restore = asyncio.create_task(client.post("/api/backups/restore", json={"generation": backup}))
             try:
                 await asyncio.wait_for(waiting.wait(), 10)  # waits for that event, never for a length of time
