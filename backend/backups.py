@@ -1020,7 +1020,7 @@ def _back_from_journal(data_dir, audit=False, journal=None):
     """Put the previous state back as journal says, the journal its caller read (_read_journal); audit as for _back.
     Refused after a failed close, and for no journal or one that is not whole, before anything is written."""
     _refuse_after_a_failed_close()
-    if not journal:
+    if not _whole(journal):
         raise RuntimeError("the restore journal cannot be read, or is not a whole journal")
     return _back(data_dir, journal, audit)
 
@@ -1113,7 +1113,7 @@ def _write_staged(staging, relative, source):
 SWAPPED = (*SETTINGS_FILES, "projects")  # what a restore replaces besides the database
 SIDECARS = (f"{DB_NAME}-wal", f"{DB_NAME}-shm")
 JOURNAL = "restore.json"  # under backups/: a restore putting a backup in place, until it has ended
-_READ = object()  # _put_in_place's found when no read was passed: it reads the journal itself
+_READ = object()  # _put_in_place's found when no read was passed (tests call it so): it reads the journal itself
 
 
 def _put_in_place(data_dir, staged, aside, restore_id, audits=(), listed=None, generation=None, found=_READ):
@@ -1340,7 +1340,7 @@ def _back(data_dir, journal, audit=False):
         # finish or undo it with its audit row (its own rows carried, then those this one carried from a later restore
         # put back onto it, then this one's: recheck r4, pass 2, finding 2), each once
         carried, seen = [], set()
-        for audit in [*journal["replaced"].get("audits", []), *journal.get("audits", []), *own]:
+        for audit in [*_rows(journal["replaced"]), *_rows(journal), *own]:
             if audit.get("id") not in seen:  # this one's journal began with the earlier one's rows
                 seen.add(audit.get("id"))
                 carried.append(audit)
@@ -1349,7 +1349,7 @@ def _back(data_dir, journal, audit=False):
             earlier["listed"] = journal["listed"]
         write_private(data_dir / "backups" / JOURNAL, json.dumps(earlier).encode())
         return earlier
-    audits = [*journal.get("audits", []), *own]
+    audits = [*_rows(journal), *own]
     if audits:  # rows still to write, its own at launch or an earlier restore's it carried: kept for them
         _commit_journal(data_dir, journal, audits)
         return {**journal, "direction": "done", "audits": audits}
@@ -1445,7 +1445,7 @@ async def open_at_launch(state, maintenance):
             db = await _open(state, maintenance, kick=False)  # nothing runs on its own until it commits
             if db is None:
                 raise DatabaseDamagedError("the restored database failed its check")
-            audits = [*journal.get("audits", []), {"id": journal.get("id"), "interrupted": True, "finished": "forward"}]
+            audits = [*_rows(journal), {"id": journal.get("id"), "interrupted": True, "finished": "forward"}]
             await asyncio.to_thread(_commit_journal, data_dir, journal, audits)  # before anything is served
         except Exception as error:
             log.warning("the restored database could not run (%s); the previous state is put back",
@@ -1475,7 +1475,7 @@ async def open_at_launch(state, maintenance):
         _limit(state, "database_unavailable", "The database could not be opened; restore a backup")
         return None
     if db is not None:
-        await _finish_journal(db, journal.get("audits", []))
+        await _finish_journal(db, _rows(journal))
     return db
 
 

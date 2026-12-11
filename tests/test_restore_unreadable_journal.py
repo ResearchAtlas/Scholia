@@ -203,8 +203,9 @@ async def test_the_one_reader_takes_only_a_whole_journal_as_one_and_only_an_empt
             else:
                 with pytest.raises(RuntimeError):  # the launch is limited, and leaves everything as it is
                     backups_module.finish_interrupted_restore(data)
-            with pytest.raises(RuntimeError):  # nothing to put back from: refused before anything is written
-                backups_module._back_from_journal(data, True, backups_module._read_journal(data))
+            for given in (backups_module._read_journal(data), backups_module._journal_file(data)):  # shaped, raw
+                with pytest.raises(RuntimeError):  # nothing to put back from: refused before anything is written
+                    backups_module._back_from_journal(data, True, given)
             assert at(path) == found
     finally:
         if kind == "a file that cannot be read":
@@ -344,22 +345,31 @@ async def test_a_restore_that_fails_after_one_that_committed_with_its_row_unwrit
     assert not (data / "backups" / backups_module.JOURNAL).exists()
 
 
-@pytest.mark.parametrize("earlier", ["one that cannot be read", "a whole one"])
+EARLIER = {  # what the second restore's unfinished journal says it replaced
+    "one that cannot be read": {},
+    "a list": [],
+    "a number": 5,
+    "a string": "a",
+    "a whole one": {**WHOLE, "id": "a", "staged": "backups/.staging/a/restore", "aside": "backups/.staging/a/replaced"},
+}
+
+
+@pytest.mark.parametrize("earlier", [*EARLIER, "none, and the journal is done"])
 async def test_delete_everywhere_keeps_what_an_unfinished_journal_and_the_ones_it_replaced_need(tmp_path, earlier):
     data = tmp_path / "data"
     staging = data / "backups" / backups_module.STAGING
     for folder in ("a", "b", "left"):  # the first restore's, the second's, and a copy a failed clean-up left
         (staging / folder / "restore").mkdir(parents=True)
-    replaced = {} if earlier == "one that cannot be read" else {
-        **WHOLE, "id": "a", "staged": "backups/.staging/a/restore", "aside": "backups/.staging/a/replaced"}
-    (data / "backups" / backups_module.JOURNAL).write_text(json.dumps({
-        **WHOLE, "id": "b", "staged": "backups/.staging/b/restore", "aside": "backups/.staging/b/replaced",
-        "replaced": replaced}))
+    second = {**WHOLE, "id": "b", "staged": "backups/.staging/b/restore", "aside": "backups/.staging/b/replaced"}
+    (data / "backups" / backups_module.JOURNAL).write_text(json.dumps(
+        {**second, "direction": "done"} if earlier not in EARLIER else {**second, "replaced": EARLIER[earlier]}))
     removed, left = backups_module._purge_staging(data)
-    if earlier == "one that cannot be read":  # what it needed cannot be told: nothing goes
-        assert (removed, left) == (0, 3) and sorted(p.name for p in staging.iterdir()) == ["a", "b", "left"]
-    else:
+    if earlier == "a whole one":  # both restores' folders kept, the leftover goes
         assert (removed, left) == (1, 0) and sorted(p.name for p in staging.iterdir()) == ["a", "b"]
+    elif earlier in EARLIER:  # what it needed cannot be told: nothing goes
+        assert (removed, left) == (0, 3) and sorted(p.name for p in staging.iterdir()) == ["a", "b", "left"]
+    else:  # a committed restore needs no staging
+        assert (removed, left) == (3, 0) and not any(staging.iterdir())
 
 
 async def test_a_restore_that_committed_is_answered_as_one_when_the_look_at_the_journals_path_fails(
@@ -383,6 +393,7 @@ async def test_a_restore_that_committed_is_answered_as_one_when_the_look_at_the_
         answer = await client.post("/api/backups/restore", json={"generation": backup})
         assert answer.status_code == 200, answer.text
         assert {p["name"] for p in (await client.get("/api/projects")).json()["projects"]} == {"General", "Kept"}
+        assert backups_module._journal_file(data) == {}  # what is there cannot be told: unreadable, not nothing
     monkeypatch.undo()
 
 
@@ -490,3 +501,47 @@ async def test_a_launch_that_puts_a_replayed_restore_back_acts_on_the_journal_it
     async with started(data, setup=False) as client:
         rows = await restore_audits(client)
     assert [(row["id"], row["finished"]) for row in rows] == [(restore_id, "back")]
+
+
+async def test_a_restore_reads_the_journal_once_from_its_admission_to_its_own_journal(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    backup, kept, later = await prepare(data)
+    real_read, real_forward, reads, by_then = backups_module._journal_file, backups_module._forward, [], []
+
+    def read(data_dir):
+        reads.append(True)
+        return real_read(data_dir)
+
+    def forward(data_dir, journal):  # its own journal is written: the reads so far
+        by_then.append(len(reads))
+        return real_forward(data_dir, journal)
+
+    async with started(data, setup=False) as client:
+        monkeypatch.setattr(backups_module, "_journal_file", read)
+        monkeypatch.setattr(backups_module, "_forward", forward)
+        answer = await client.post("/api/backups/restore", json={"generation": backup})
+        assert answer.status_code == 200, answer.text
+    assert by_then == [1]
+
+
+JUNK = [{"id": [1]}, 1, {"id": 5}, {"id": None}, {"id": None}, {"id": {"a": 1}}, {"id": "row"}]
+
+
+async def test_the_rows_inside_an_earlier_journal_are_carried_as_a_restores_are(tmp_path):
+    data = tmp_path / "data"
+    (data / "backups").mkdir(parents=True)
+    earlier = {**WHOLE, "id": "a", "audits": JUNK}
+    journal = {**WHOLE, "id": "b", "audits": JUNK, "replaced": earlier}
+    (data / "backups" / backups_module.JOURNAL).write_text(json.dumps(journal))
+    put_back = backups_module._back_from_journal(data, True, backups_module._read_journal(data))  # as at launch
+    assert put_back == {**earlier, "audits": [{"id": "row"}, {"id": "b", "interrupted": True, "finished": "back"}]}
+    assert backups_module._read_journal(data) == put_back
+
+
+async def test_a_launch_writes_only_the_rows_of_a_committed_journal_it_can_write(tmp_path):
+    data = tmp_path / "data"
+    await prepare(data)
+    (data / "backups" / backups_module.JOURNAL).write_text(json.dumps({**WHOLE, "direction": "done", "audits": JUNK}))
+    async with started(data, setup=False) as client:
+        assert [row["id"] for row in await restore_audits(client)] == ["row"]
+    assert not (data / "backups" / backups_module.JOURNAL).exists()  # ended: no row left that can never be written
