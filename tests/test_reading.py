@@ -259,6 +259,14 @@ async def test_a_child_that_sends_nothing_past_the_step_ceiling_is_killed_and_fa
         assert (failed["state"], failed["reason"]) == ("needs_attention", "step_limit")
 
 
+def test_the_childs_internal_error_says_where_without_a_windows_paths_folders():
+    """The child reports a defect as its type and place (reading._where), file:line: a Windows path's folders, which may
+    name the researcher's profile, are left out too."""
+    with pytest.raises(ValueError) as raised:
+        exec(compile("raise ValueError()", "C:\\Users\\researcher\\Scholia\\backend\\reading.py", "exec"))
+    assert reading._where(raised.value) == "reading.py:1"
+
+
 def test_the_time_ceilings_text_names_its_length():
     catalogs = {name: json.loads((ROOT / "frontend/src/i18n" / f"{name}.json").read_text()) for name in ("en", "zh-CN")}
     assert reading.STEP_SECONDS == 60  # "a minute" in each catalog: change both with it
