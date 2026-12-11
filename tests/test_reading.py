@@ -447,6 +447,88 @@ async def test_a_child_ends_within_two_seconds_when_the_app_is_killed(tmp_path, 
         end_group(app, reader)
 
 
+class SentinelLeft(AssertionError):
+    """What backend/reading.py's defect leaves, and only that: in a child's process group once the child has ended, the
+    sentinel the test saw beside it, alone, stopped, its parent launchd."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, raises=SentinelLeft, reason="backend/reading.py `_orphaned`: a child that exits alone"
+                   " at its stdin's end as its app dies can leave its stopped sentinel for good")
+async def test_a_killed_app_leaves_no_process_of_a_reading_a_page_image_or_a_reference_file(tmp_path):
+    """The app killed (SIGKILL) while a reading, a page image and a reference file's parse each wait in their child in
+    Python code, which sees its stdin end: each child's process group, the child and its sentinel, ends within 2 s.
+    The stand-in app holds 1,000 descriptors open, as the app holds its own: with none open, no sentinel was left in 10
+    runs; with 1,000, in every run, as with the app itself (tests/test_lifecycle_kill.py's reading cases)."""
+    from conftest import _members
+
+    held = tmp_path / "held"
+    held.mkdir()
+    path, sha256 = stored(tmp_path, MARKDOWN[1])
+    app = await app_working(path, sha256, [sys.executable, str(ROOT / "tests" / "reading_stub.py"), "hold", str(held),
+                                           "references"])
+    readers = {}
+    try:
+        await asyncio.to_thread(Held(held).wait, 15, 3)
+        children = Held(held).held()  # {pid: what it holds}
+        assert sorted(children.values()) == sorted([extraction.MARKDOWN, "1", "references"]), children
+        readers = {child: seen(child) for child in children}
+        sentinels = {child: sentinel for child, [_, (sentinel, _)] in readers.items()}  # each beside its sentinel
+        assert {child: reading._find_sentinel(child) for child in children} == sentinels  # stopped
+        app.kill()  # SIGKILL: no cleanup of its own runs
+        app.wait()
+
+        def left():
+            """What is alive in each child's group, by what the child held: [(pid, parent, stopped, start time)]."""
+            return {children[child]: members for child in children if (members := [
+                (pid, info.ppid, info.status == reading._SSTOP, tuple(info.start))
+                for pid in _members(child) if (info := reading._info(pid)) is not None])}
+        deadline = time.monotonic() + 2
+        while (found := left()) and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        defect = {children[child]: [(sentinel, 1, True, start)] for child, [_, (sentinel, start)] in readers.items()}
+        assert all(members == defect[what] for what, members in found.items()), found  # anything else fails outright
+        if found:
+            raise SentinelLeft(f"left by what their child held (pid, parent, stopped, start time): {found}")
+    finally:
+        end_group(app, None)
+        for reader in readers.values():
+            end_reader(reader)
+
+
+def test_a_child_waiting_in_python_ends_with_its_sentinel_at_its_stdins_end(tmp_path):
+    """Its stdin's end, which comes when its app dies (the app never closes it while the child lives), ends the child
+    and its sentinel within 2 s. Its app here lives on, so nothing else ends it: that end is all that ends a child
+    whose app died as its sentinel stopped, when no hangup comes (backend/reading.py's docstring)."""
+    held = tmp_path / "held"
+    held.mkdir()
+    path, sha256 = stored(tmp_path, MARKDOWN[1])
+    command = [sys.executable, str(ROOT / "tests" / "reading_stub.py"), "hold", str(held)]
+    with allow_command(*command):
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 process_group=0)
+    reader = None
+    try:
+        body = json.dumps({"op": "read", "path": str(path), "sha256": sha256, "kind": extraction.MARKDOWN}).encode()
+        child.stdin.write(len(body).to_bytes(4, "big") + body)
+        child.stdin.flush()
+        assert Held(held).wait(10)
+        reader = seen(child.pid)
+        [_, (sentinel, start)] = reader
+        child.stdin.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(2)
+        assert child.returncode is not None, "the child outlived its stdin's end"
+        deadline = time.monotonic() + 2
+        while (info := reading._info(sentinel)) is not None and tuple(info.start) == start:
+            assert time.monotonic() < deadline, "its sentinel outlived it"
+            time.sleep(0.01)
+    finally:
+        if child.poll() is None:
+            reading._end(child)  # its whole group
+        end_reader(reader)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["gil-stall", "gil-stall-before-ready", "chatter"])
 @pytest.mark.parametrize("loss", [signal.SIGKILL, signal.SIGCONT])
@@ -559,6 +641,24 @@ async def app_reading(path, sha256, stub, app_code="", then_kill_after=None):
     with allow_command(*command):
         return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True)
+
+
+async def app_working(path, sha256, stub, descriptors=1000):
+    """A stand-in app in a process of its own, holding descriptors open as the app holds its own (its database, its
+    server), that runs at once a reading, a page image and a reference file's parse (the most the app runs at once:
+    materials.READINGS and RENDERS), each in the stub's child, until it is killed."""
+    code = ("import os, resource, sys, threading; sys.path.insert(0, sys.argv[1]); "
+            "from backend import extraction, reading; "
+            "count = int(sys.argv[2]); reading.command = lambda: sys.argv[3:3 + count]; "
+            "path, sha256, descriptors = sys.argv[3 + count], sys.argv[4 + count], int(sys.argv[5 + count]); "
+            "limit = resource.RLIMIT_NOFILE; resource.setrlimit(limit, (descriptors + 256, resource.getrlimit(limit)[1])); "
+            "kept = [os.open(os.devnull, os.O_RDONLY) for _ in range(descriptors)]; "
+            "jobs = [(reading.read, path, sha256, extraction.MARKDOWN), (reading.render, path, sha256, 1, 1.0), "
+            "(reading.references, b'TY  - JOUR\\nTI  - A title\\nER  - \\n')]; "
+            "[threading.Thread(target=job, args=args).start() for job, *args in jobs]")
+    command = [sys.executable, "-c", code, str(ROOT), str(len(stub)), *stub, str(path), sha256, str(descriptors)]
+    with allow_command(*command):
+        return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 async def ended_with_its_group(child, seconds=2.0):

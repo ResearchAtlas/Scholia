@@ -2,9 +2,10 @@
 (extraction.extract, or extraction.render_page for a page image) held or made to fail as its
 arguments say (the conftest fixture reading_stub starts it in place of the real child):
 
-    hold DIR [file]   report progress (0, 1), say it holds by a file DIR/held-<pid> (holding the media
-                      type, or the page's number), and wait, calling stop(), until DIR/go exists; then
-                      read for real. With file, it holds before it reads the stored file instead
+    hold DIR [file|references]   report progress (0, 1), say it holds by a file DIR/held-<pid> (holding the
+                      media type, or the page's number), and wait, calling stop(), until DIR/go exists; then
+                      read for real. With file, it holds before it reads the stored file instead; with
+                      references, a reference file's parse holds too (holding `references`)
     sleep SECONDS     wait SECONDS without a word; then read for real
     beat SECONDS      the real child, reporting while it works at most every SECONDS (BEAT_SECONDS)
     allocate MIB      touch MIB MiB and keep them; then read for real
@@ -58,7 +59,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend import extraction, ocr, reading  # noqa: E402
+from backend import extraction, ocr, reading, reference_files  # noqa: E402
 
 MODE, ARGS = sys.argv[1], sys.argv[2:]
 FRAMES = {
@@ -318,6 +319,15 @@ if MODE == "finalize-stall":
         ctypes.PyDLL(None).sleep(60)
 
     atexit.register(stall)
+
+if MODE == "hold" and ARGS[1:] == ["references"]:
+    real_parse = reference_files.parse
+
+    def parse(data, beat=lambda: None):
+        hold("references", beat)
+        return real_parse(data, beat)
+
+    reference_files.parse = parse
 
 if MODE == "beat":  # the real child, its reports while it works closer together; nothing else changed
     reading.BEAT_SECONDS = float(ARGS[0])
