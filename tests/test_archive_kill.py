@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import shutil
 import signal
 import sqlite3
@@ -194,8 +195,8 @@ BYSTANDERS = {"notes.txt": b"a person's notes", ".other.tmp": b"another program'
 
 def run_child(data, destination, scenario, code=-signal.SIGKILL):
     with allow_subprocess(sys.executable):  # the child opens no socket: it calls no model
-        child = subprocess.run([sys.executable, "-c", CHILD, str(data), str(destination), scenario],
-                               cwd=ROOT, capture_output=True, timeout=60)
+        child = subprocess.run([sys.executable, "-c", CHILD, str(data), str(destination), scenario], cwd=ROOT,
+                               capture_output=True, timeout=60, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     assert child.returncode == code, child.stderr.decode()[-3000:]
 
 
@@ -434,22 +435,42 @@ async def test_a_restore_whose_journal_is_lost_and_whose_retry_fails_never_remov
             assert copy.status == "succeeded" and await asyncio.to_thread(entered.wait, 10)
             # B restores that copy and is killed with it in place; its journal then cannot be read
             await asyncio.to_thread(run_child, second, copy.result["file"], "restore_killed")
-            journal = second / "backups" / backups_module.JOURNAL
+
+            def in_place():  # the export's record in B's database, read with no app open
+                with contextlib.closing(sqlite3.connect(f"{(second / DB_NAME).as_uri()}?mode=ro", uri=True)) as conn:
+                    return conn.execute("SELECT status, json_extract(inputs, '$.restored') FROM runs WHERE id = ?",
+                                        (export,)).fetchone()
+            assert in_place() == ("running", 1)  # marked in the copy it came in, before B ran
+            journal, temporary = second / "backups" / backups_module.JOURNAL, shared / f".scholia-{export}.zip.tmp"
             journal.write_text("{ not json")
             with pytest.MonkeyPatch.context() as patch:  # B's launch is limited; a second restore from there fails
                 async with started(second, setup=False) as two:
+                    before = (await two.get("/api/health")).json()["database_damaged"]
                     patch.setattr(backups_module, "_commit_journal", failing)
                     retried = await two.post("/api/backups/restore", json={"file": other})
                     assert (retried.status_code, retried.json()["code"]) == (500, "restore_failed")
                     assert failed == [True]  # refused at its commit, not by anything before it
-            assert not journal.exists()  # put back, the first restore's database in place (not C's): nothing to finish
-            async with started(second, setup=False) as two:  # the next launch opens it as its own and starts its runs
-                await run_finished(two, export)
+            removals_ended()
+            assert temporary.exists() and not go.is_set()  # C's restored app started and was stopped: nothing removed
+            assert journal.exists() and backups_module._read_journal(second) == {}  # still no whole journal: limited
+            assert in_place() == ("running", 1)  # the database put back is the copy, its mark kept
+            async with started(second, setup=False) as two:  # the next launch is as limited as before: it starts no run
+                assert (await two.get("/api/health")).json()["database_damaged"] == before
+                assert (await two.get("/api/projects")).json()["code"] == "restore_interrupted"
+                removals_ended()
+                assert temporary.exists() and not go.is_set()
+                third = await two.post("/api/backups/restore", json={"file": copy.result["file"]})  # the way out
+                assert third.status_code == 200, third.text
+                await run_finished(two, export)  # B runs on the copy: the export it holds ends there
                 [(status, mark)] = await asyncio.to_thread(two.state["db"].read, lambda conn: conn.execute(
                     "SELECT status, json_extract(inputs, '$.restored') FROM runs WHERE id = ?", (export,)).fetchall())
             removals_ended()
-            assert (status, mark) == ("interrupted", 1)  # marked in the copy it came in
-            assert (shared / f".scholia-{export}.zip.tmp").exists() and not go.is_set()  # A still writing it
+            assert (status, mark) == ("interrupted", 1)
+            assert temporary.exists() and not go.is_set()  # A still writing it
+            async with started(second, setup=False) as two:  # and a launch of B on the copy removes nothing either
+                assert (await run_finished(two, export))["status"] == "interrupted"
+            removals_ended()
+            assert temporary.exists() and not go.is_set()
             go.set()
             run = await run_finished(one, export)
         assert released == [True] and run["status"] == "succeeded", run

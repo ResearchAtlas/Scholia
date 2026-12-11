@@ -7,6 +7,7 @@ one state again (all the backup's, or all as before), and nothing is left in sta
 """
 
 import asyncio
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +22,7 @@ pytestmark = pytest.mark.asyncio
 ROOT = Path(__file__).resolve().parents[1]
 
 CHILD = r"""
-import asyncio, os, signal, sys, time
+import asyncio, json, os, signal, sys, time
 import httpx
 import backend.backups as backups
 from backend.app import create_app
@@ -42,6 +43,16 @@ def replacing(source, target, *args, **kwargs):
         crash()  # the backup's database is in place; the live projects folder was about to go aside
     if scenario == "back" and "/replaced/" in source and source.endswith("/config.toml"):
         crash()  # putting the previous state back: the projects folder is back, config.toml not yet
+    # A restore over a journal that cannot be read (tests/test_restore_unreadable_journal.py): its own journal about to
+    # replace that one; its put back about to write back the {} it replaced; or, in its own swap, the folder's
+    # projects folder about to go aside into the damaged copy
+    if scenario == "second journal" and target.endswith("/backups/restore.json"):
+        crash()
+    if (scenario == "second put back" and target.endswith("/backups/restore.json")
+            and "direction" not in json.loads(open(source, "rb").read())):
+        crash()
+    if scenario == "second swap" and target.endswith("/projects") and "/damaged/" in target:
+        crash()
     return replace(source, target, *args, **kwargs)
 
 
@@ -77,7 +88,7 @@ app = create_app(data, origin="http://127.0.0.1:8765", keyring_backend=Keyring()
 async def main():
     inner = app.app
     async with inner.router.lifespan_context(inner):
-        if scenario == "back":  # the restored database cannot be opened, so the previous state goes back
+        if scenario in ("back", "second put back"):  # the restored database cannot open: the previous state goes back
             def failing(*args, **kwargs):
                 raise RuntimeError("the restored database cannot be opened")
             backups.Database = failing
@@ -106,7 +117,7 @@ async def prepare(data):
 def run_child(data, scenario, generation):
     with allow_subprocess(sys.executable):
         result = subprocess.run([sys.executable, "-c", CHILD, str(data), scenario, generation], cwd=ROOT,
-                                capture_output=True, timeout=120)
+                                capture_output=True, timeout=120, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     assert result.returncode == -9, result.stderr.decode()[-2000:]  # killed at the step under test
 
 
@@ -294,7 +305,7 @@ async def test_a_replay_that_can_be_neither_run_nor_undone_keeps_its_journal_and
         from backend.db import DatabaseDamagedError
         raise DatabaseDamagedError("quick_check failed")
 
-    def cannot_undo(data_dir, audit=False):
+    def cannot_undo(data_dir, audit=False, journal=None):
         raise OSError("I/O error")
 
     monkeypatch.setattr(backups_module, "Database", damaged)
@@ -511,7 +522,7 @@ def project_names(data):
 def restore_audits(client):
     import json
     return asyncio.to_thread(client.state["db"].read, lambda conn: [json.loads(data) for (data,) in conn.execute(
-        "SELECT data FROM audit_log WHERE event = 'restore'")])
+        "SELECT data FROM audit_log WHERE event = 'restore' ORDER BY seq")])
 
 
 def failing_recovery(monkeypatch, times):
@@ -654,8 +665,10 @@ async def test_a_restore_out_of_a_damaged_folder_that_cannot_be_committed_leaves
         monkeypatch.setattr(backups_module, "_commit_journal", cannot_commit)
         response = await client.post("/api/backups/restore", json={"generation": backup})
         assert (response.status_code, response.json()["code"]) == (500, "restore_failed")
-        assert (await client.get("/api/projects")).json()["code"] == "database_damaged"  # limited again, offering restore
-        assert "database_damaged" in (await client.get("/api/health")).json()
+        inside = (await client.get("/api/health")).json()["database_damaged"]
+        assert (await client.get("/api/projects")).json()["code"] == "restore_interrupted"  # limited again
+    async with started(data, setup=False) as client:  # for the reason the next launch gives
+        assert (await client.get("/api/health")).json()["database_damaged"] == inside
 
 
 async def test_a_failed_restore_never_undoes_an_earlier_committed_one(tmp_path, monkeypatch):

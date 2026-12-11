@@ -220,7 +220,7 @@ async def lifespan(app):
     state["archives"] = Archives()
     state["writers"] = Writers()  # see Gate
     opened = state.get("db"), state.get("harness")
-    if not await asyncio.to_thread(_replay_pending, state["data_dir"]):  # else a restore is still to be finished
+    if not (await asyncio.to_thread(_replay_pending, state["data_dir"]))[0]:  # else a restore is still to be finished
         await asyncio.to_thread(_empty_staging, state["data_dir"] / "backups")
     idle = asyncio.create_task(_idle_backups(state))
     collector = asyncio.create_task(_collect_content(state))  # S1-19b follow-up (T8)
@@ -337,20 +337,16 @@ def purge(db, project_id, deleted):
 
 
 def _purge_staging(data_dir):
-    """Remove each staging folder no restore still to be replayed or undone needs: copies of an
-    earlier state that a failed clean-up left. Returns (removed, left): left counts those that
-    could not be removed, or could not be told apart (a journal that cannot be read)."""
+    """Remove the staging folders, copies of an earlier state that a failed clean-up left, when no restore is still to
+    be replayed or undone. While one is (a journal that is unfinished, or cannot be read), nothing in staging is
+    removed: what it and the earlier journals it keeps need is not picked out by the names they give. Returns
+    (removed, left): left counts those that could not be removed, or were kept for an unfinished journal."""
     root = data_dir / "backups" / STAGING
     folders = sorted(root.iterdir()) if root.is_dir() else []
-    journal = _read_journal(data_dir)
-    if journal == {}:
+    if _replay_pending(data_dir)[0]:
         return 0, len(folders)
-    needed = [data_dir / journal[key] for key in ("staged", "aside")
-              if journal and journal.get("direction") != "done" and key in journal]
     removed = left = 0
     for folder in folders:
-        if any(path.is_relative_to(folder) for path in needed):
-            continue
         try:
             _remove(folder)
             removed += 1
@@ -747,21 +743,24 @@ async def restore(body: Restore, request: Request):
 
 
 async def _asked(state, body):
-    pending = await asyncio.to_thread(_replay_pending, state["data_dir"])
     if state["restore_lock"].locked():  # nothing awaited from here to taking it: one restore at a time
         raise BackupError(409, "restoring", "A backup is being restored")
-    # A journal left by a restore that could be neither finished nor undone: the app is limited,
-    # and a new restore, which treats the folder as damaged and writes its own journal, is the way out.
-    # A committed one only waits for its audit rows, which the new restore carries with its own.
-    if pending and "damaged" not in state:
-        raise BackupError(409, "restore_interrupted", "Open Scholia again to finish the last restore")
-    if close_failed():  # what that close left may be open: nothing replaces files until a restart
-        raise BackupError(409, "restart_required", "Close Scholia and open it again before restoring a backup")
     async with state["restore_lock"]:
-        return await _to_end(_restore(state, body))
+        # The one read of the journal for this restore: its admission, the rows it carries and the journal it replaces.
+        # Under the lock: every write of the journal in a running app is a restore's, under this lock, so nothing in
+        # this process changes the journal between this read and the restore's own journal.
+        pending, found = await asyncio.to_thread(_replay_pending, state["data_dir"])
+        # A journal left by a restore that could be neither finished nor undone: the app is limited,
+        # and a new restore, which treats the folder as damaged and writes its own journal, is the way out.
+        # A committed one only waits for its audit rows, which the new restore carries with its own.
+        if pending and "damaged" not in state:
+            raise BackupError(409, "restore_interrupted", "Open Scholia again to finish the last restore")
+        if close_failed():  # what that close left may be open: nothing replaces files until a restart
+            raise BackupError(409, "restart_required", "Close Scholia and open it again before restoring a backup")
+        return await _to_end(_restore(state, body, found))
 
 
-async def _restore(state, body):
+async def _restore(state, body, found):
     data_dir, staging = state["data_dir"], None
     try:
         purges = await _purges(state)
@@ -773,20 +772,20 @@ async def _restore(state, body):
             with _file_errors(400, "backup_unreadable", "The backup could not be read"):
                 await asyncio.to_thread(_stage, data_dir, body, staging / RESTORING)
         state["restoring"] = True  # from here only health, the backups list and this restore are served
-        return await _replace(state, body, staging, purges)
+        return await _replace(state, body, staging, purges, found)
     finally:  # before anything else is served again
         try:
             # A restore still to be replayed or undone keeps it: the next launch needs it
-            if staging is not None and not await asyncio.to_thread(_replay_pending, data_dir):
+            if staging is not None and not (await asyncio.to_thread(_replay_pending, data_dir))[0]:
                 await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
         finally:
             state.pop("restoring", None)
 
 
-async def _replace(state, body, staging, purges):
+async def _replace(state, body, staging, purges, found):
     """Stop the running work and wait out every other request, take the safety copy, then put the
     staged backup in place and run on it; or put everything back. purges is the last purge's
-    audit record before the backup was staged."""
+    audit record before the backup was staged; found, what the restore's one read of the journal found."""
     data_dir, db, harness = state["data_dir"], state.get("db"), state.get("harness")
     # A database a failed restore closed, or none at all, is treated as damaged: moved aside, never copied.
     damaged = db is None or db.closed or db.damaged is not None
@@ -813,7 +812,7 @@ async def _replace(state, body, staging, purges):
                 except Exception as error:
                     raise BackupError(500, "safety_copy_failed",
                                       "The current database could not be backed up first; nothing was changed") from error
-            earlier = await asyncio.to_thread(_audits_to_write, data_dir)  # an earlier restore's, carried on
+            earlier = _rows(found)  # an earlier restore's, carried on
         except BaseException as error:
             await _resume(db, harness, damaged)
             if isinstance(error, Exception) and not isinstance(error, BackupError):
@@ -849,7 +848,7 @@ async def _replace(state, body, staging, purges):
             # review H, R4), at once or at a later launch
             listed = await asyncio.to_thread(_daily_names, data_dir)
             journal = await asyncio.to_thread(_put_in_place, data_dir, staging / RESTORING, aside, restore_id, earlier,
-                                              listed, body.generation)
+                                              listed, body.generation, found=found)
             # as a launch opens it: a backup before its first migration, which rotates nothing under a week old (R3)
             restored = await asyncio.to_thread(Database, data_dir)  # its checks and migrations
             await state["start"](restored, kick=False)  # recovered; nothing is served or runs on its own yet
@@ -960,26 +959,30 @@ async def _roll_back(state, restored, damaged, restore_id):
     """After a failed restore: close what it opened, put the previous files back as its journal
     says (however far the swap got; nothing moved if its journal, restore_id's, was never written,
     and an earlier restore's journal is left as it is), and run on the previous database again
-    unless it was damaged. Returns False when the files could not be put back (a close in this process
-    failed, close_failed, included): then nothing is started on them, the journal says what remains, and the
-    next launch finishes putting it back."""
+    unless it was damaged, or the put back left an earlier unfinished journal in place (the launch then
+    limits the app, so the app is limited now). Returns False when the files could not be put back (a close
+    in this process failed, close_failed, included): then nothing is started on them, the journal says what
+    remains, and the next launch finishes putting it back."""
     data_dir = state["data_dir"]
     if restored is not None:
         try:
             await asyncio.to_thread(restored.close)
         except Exception as error:
             log.warning("closing a restored database that failed to start failed (%s)", type(error).__name__)
+    earlier = None
     try:
         journal = await asyncio.to_thread(_read_journal, data_dir)
         if journal == {}:  # there but unreadable: what this restore moved cannot be told
             raise OSError("the restore journal cannot be read")
-        if journal is not None and journal.get("id") == restore_id:
-            await asyncio.to_thread(_back_from_journal, data_dir)
+        if journal is not None and journal.get("id") == restore_id:  # the journal it checked is the one put back
+            earlier = await asyncio.to_thread(_back_from_journal, data_dir, False, journal)
     except Exception as error:
         log.error("putting the previous state back after a failed restore failed (%s); the next launch finishes it",
                   type(error).__name__)
         return False
-    if not damaged:
+    if earlier is not None and earlier.get("direction") != "done":  # as the next launch is
+        _limit(state, "restore_interrupted", "A restore interrupted by a crash could not be finished; restore a backup")
+    elif not damaged:
         previous = None
         try:
             previous = await asyncio.to_thread(Database, data_dir)
@@ -1010,10 +1013,13 @@ def _refuse_after_a_failed_close():
         raise ReplacementRefused("a close failed in this process; restart the app before files are replaced")
 
 
-def _back_from_journal(data_dir, audit=False):
-    """Put the previous state back as the journal says; audit as for _back. Refused after a failed close."""
+def _back_from_journal(data_dir, audit=False, journal=None):
+    """Put the previous state back as journal says, the journal its caller read (_read_journal); audit as for _back.
+    Refused after a failed close, and for no journal or one that is not whole, before anything is written."""
     _refuse_after_a_failed_close()
-    return _back(data_dir, json.loads((data_dir / "backups" / JOURNAL).read_bytes()), audit)
+    if not _whole(journal):
+        raise RuntimeError("the restore journal cannot be read, or is not a whole journal")
+    return _back(data_dir, journal, audit)
 
 
 def _stage(data_dir, body, staging):
@@ -1104,9 +1110,10 @@ def _write_staged(staging, relative, source):
 SWAPPED = (*SETTINGS_FILES, "projects")  # what a restore replaces besides the database
 SIDECARS = (f"{DB_NAME}-wal", f"{DB_NAME}-shm")
 JOURNAL = "restore.json"  # under backups/: a restore putting a backup in place, until it has ended
+_READ = object()  # _put_in_place's found when no read was passed (tests call it so): it reads the journal itself
 
 
-def _put_in_place(data_dir, staged, aside, restore_id, audits=(), listed=None, generation=None):
+def _put_in_place(data_dir, staged, aside, restore_id, audits=(), listed=None, generation=None, found=_READ):
     """Put the staged backup's database, settings files and content files in place of the live ones.
 
     The live database keeps its name until the staged one replaces it in one rename, so a crash
@@ -1119,7 +1126,8 @@ def _put_in_place(data_dir, staged, aside, restore_id, audits=(), listed=None, g
     an earlier restore's rows still to write, which it carries; listed, the daily backups before it, and generation, the
     automatic backup restored, let a put back remove what it added (_remove_added). Returns the journal: the caller
     commits it (_commit_journal) once the restored app has started, and ends it once its audit
-    rows are written. Refused after a failed close in this process (close_failed), before anything moves.
+    rows are written. found is what the restore's one read of the journal found (_journal_file); read here when not
+    given. Refused after a failed close in this process (close_failed), before anything moves.
     """
     _refuse_after_a_failed_close()
     _mkdir_private(aside.parent)
@@ -1129,9 +1137,11 @@ def _put_in_place(data_dir, staged, aside, restore_id, audits=(), listed=None, g
     # is this one's, with the backup this restore restores from (the amendment to rider T): one list for as long as a
     # journal is unfinished, changed only by the one write below, so whichever restore is put back, at once or at a
     # launch, removes what any of them added and never a backup one of them restores from (design review Y). Until
-    # that write this restore has changed nothing, the earlier journal included.
-    replaced = _read_journal(data_dir)
-    replaced = replaced if replaced and replaced.get("direction") != "done" else None
+    # that write this restore has changed nothing, the earlier journal included. One that cannot be read ({}) is kept
+    # as well: whatever it was doing is not known, so a put back writes {} back with the audit rows, which every reader
+    # takes as not a whole journal, and the app stays limited until a restore commits.
+    replaced = _read_journal(data_dir) if found is _READ else _shaped(found)
+    replaced = None if replaced is None or replaced.get("direction") == "done" else replaced
     if replaced is not None and "listed" in replaced:
         listed = {*replaced["listed"], *([_generation_folder(data_dir, generation).name] if generation else [])}
     _sync_tree(staged)
@@ -1162,15 +1172,71 @@ def _commit_journal(data_dir, journal, audits):
     write_private(data_dir / "backups" / JOURNAL, json.dumps(committed).encode())
 
 
-def _read_journal(data_dir):
-    """The restore journal; None when there is none, {} when it cannot be read."""
+def _journal_file(data_dir):
+    """What is at the restore journal's path, parsed: None only when the read and a look at the path itself (os.lstat)
+    both find nothing there (a part of the path not a folder included); {} when what is there cannot be read or parsed
+    (a link to nothing, a directory, a file that cannot be read, bytes the parser gives up on, deep nesting, JSON null),
+    or the look fails. The one place the journal is read."""
+    path = Path(data_dir) / "backups" / JOURNAL
     try:
-        journal = json.loads((data_dir / "backups" / JOURNAL).read_bytes())
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
+        found = json.loads(path.read_bytes())
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            os.lstat(path)  # not Path.is_symlink, which passes over some errors (a loop, a bad descriptor)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:  # what is there cannot be told
+            pass
         return {}
-    return journal if isinstance(journal, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return {} if found is None else found
+
+
+def _read_journal(data_dir):
+    """The restore journal; None when nothing is at its path, {} when what is there is not a whole journal (_whole)."""
+    return _shaped(_journal_file(data_dir))
+
+
+def _shaped(found):
+    """What a read found (_journal_file), as a journal: None, a whole journal, or {}."""
+    return found if found is None or _whole(found) else {}
+
+
+_PLACES = {  # where a restore's two folders are, as every build has written them (_staging, _replace); None: any name
+    "staged": (("backups", STAGING, None, RESTORING),),
+    "aside": (("backups", STAGING, None, "replaced"), ("backups", DAMAGED, None)),
+}
+
+
+def _whole(journal):
+    """A whole journal: an object such as the writers write (_put_in_place, _commit_journal, _back), in every field a
+    replay, a put back, a purge or the audit relies on. Its direction is forward, back or done; its id is a string;
+    staged is a restore's folder in staging and aside its set-aside folder there or a damaged copy, read as a path reads
+    them (a doubled or closing slash and . parts count for nothing, as every earlier build read them), with no .. and
+    no NUL; live_database is true or false; live and backup are lists; listed, when there, is a list of names; replaced,
+    when there, is an object (an earlier journal, checked here when a put back writes it back, _back, or the {} of one
+    that could not be read). Anything else at the path is unreadable, for every caller. The audit rows are _rows's."""
+    if not isinstance(journal, dict) or journal.get("direction") not in ("forward", "back", "done"):
+        return False
+    if not isinstance(journal.get("id"), str) or not isinstance(journal.get("live_database"), bool):
+        return False
+    if not isinstance(journal.get("live"), list) or not isinstance(journal.get("backup"), list):
+        return False
+    listed = journal.get("listed", [])
+    if not isinstance(listed, list) or not all(isinstance(name, str) for name in listed):
+        return False
+    if not isinstance(journal.get("replaced", {}), dict):
+        return False
+    for key, places in _PLACES.items():
+        folder = journal.get(key)
+        if not isinstance(folder, str) or "\0" in folder:
+            return False
+        parts = PurePosixPath(folder).parts
+        if ".." in parts or not any(len(parts) == len(place) and all(
+                wanted in (None, part) for wanted, part in zip(place, parts)) for place in places):
+            return False
+    return True
 
 
 def _empty_staging(backups):
@@ -1187,14 +1253,25 @@ def _empty_staging(backups):
 
 
 def _replay_pending(data_dir):
-    """Whether a journal a launch must still replay or undo is there (one that cannot be read included)."""
-    journal = _read_journal(data_dir)
-    return journal is not None and journal.get("direction") != "done"
+    """Whether a journal a launch must still replay or undo is there (one that cannot be read included), and what the
+    one read found (_journal_file): (pending, found)."""
+    found = _journal_file(data_dir)
+    journal = _shaped(found)
+    return journal is not None and journal.get("direction") != "done", found
 
 
 def _audits_to_write(data_dir):
-    """The audit rows the journal there carries and has not written yet."""
-    return (_read_journal(data_dir) or {}).get("audits", [])
+    """The audit rows the journal there carries and has not written yet (_rows)."""
+    return _rows(_journal_file(data_dir))
+
+
+def _rows(found):
+    """The audit rows in what a read found (_journal_file): a whole journal's, or those a put back left with the {} of
+    a journal that could not be read (_back), so the restore that commits writes them. Only rows _audit_restore writes
+    once, as every row the app makes is: objects whose id is a string."""
+    rows = found.get("audits") if isinstance(found, dict) else None
+    return [row for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)] \
+        if isinstance(rows, list) else []
 
 
 def _audit_restore(conn, record):
@@ -1284,16 +1361,20 @@ def _back(data_dir, journal, audit=False):
         # finish or undo it with its audit row (its own rows carried, then those this one carried from a later restore
         # put back onto it, then this one's: recheck r4, pass 2, finding 2), each once
         carried, seen = [], set()
-        for audit in [*journal["replaced"].get("audits", []), *journal.get("audits", []), *own]:
+        for audit in [*_rows(journal["replaced"]), *_rows(journal), *own]:
             if audit.get("id") not in seen:  # this one's journal began with the earlier one's rows
                 seen.add(audit.get("id"))
                 carried.append(audit)
-        earlier = {**journal["replaced"], "audits": carried}
+        # The one place an earlier journal comes back: it passes the reader's check as it was kept, and is unfinished (a
+        # restore keeps no other), or only the record of its rows goes back, as for one that could not be read, which no
+        # reader takes as a whole journal, so every caller leaves the app limited
+        kept = _shaped(journal["replaced"])
+        earlier = {**(kept if kept and kept["direction"] != "done" else {}), "audits": carried}
         if "listed" in earlier and "listed" in journal:  # the one list goes back with it
             earlier["listed"] = journal["listed"]
         write_private(data_dir / "backups" / JOURNAL, json.dumps(earlier).encode())
         return earlier
-    audits = [*journal.get("audits", []), *own]
+    audits = [*_rows(journal), *own]
     if audits:  # rows still to write, its own at launch or an earlier restore's it carried: kept for them
         _commit_journal(data_dir, journal, audits)
         return {**journal, "direction": "done", "audits": audits}
@@ -1340,18 +1421,15 @@ def finish_interrupted_restore(data_dir) -> dict | None:
     there was none. Forward keeps it: it is committed only once the restored database runs, and is
     what puts the previous state back if it cannot. Back commits it, with the audit row still to
     write. A committed one ("done": its restore's app ran) is never replayed or undone: it is
-    returned as it is. A journal that cannot be read, or that names folders outside backups/, is
-    left with staging as they are, and raises."""
+    returned as it is. Anything at its path that is not a whole journal (_read_journal) is left with
+    staging as they are, and raises."""
     data_dir = Path(data_dir)
-    path = data_dir / "backups" / JOURNAL
-    if not path.is_file():
+    journal = _read_journal(data_dir)
+    if journal is None:
         return None
     _refuse_after_a_failed_close()  # it runs first in a new process, where none has failed: said, not assumed
-    journal = json.loads(path.read_bytes())
-    for key in ("staged", "aside"):
-        folder = PurePosixPath(journal[key])
-        if folder.is_absolute() or ".." in folder.parts or folder.parts[0] != "backups":
-            raise RuntimeError("the restore journal names a folder outside backups/")
+    if journal == {}:
+        raise RuntimeError("the restore journal cannot be read, or is not a whole journal")
     if journal["direction"] == "done":
         return journal
     if journal["direction"] == "forward":
@@ -1392,7 +1470,7 @@ async def open_at_launch(state, maintenance):
             db = await _open(state, maintenance, kick=False)  # nothing runs on its own until it commits
             if db is None:
                 raise DatabaseDamagedError("the restored database failed its check")
-            audits = [*journal.get("audits", []), {"id": journal.get("id"), "interrupted": True, "finished": "forward"}]
+            audits = [*_rows(journal), {"id": journal.get("id"), "interrupted": True, "finished": "forward"}]
             await asyncio.to_thread(_commit_journal, data_dir, journal, audits)  # before anything is served
         except Exception as error:
             log.warning("the restored database could not run (%s); the previous state is put back",
@@ -1403,7 +1481,7 @@ async def open_at_launch(state, maintenance):
             state.pop("damaged_code", None)
             try:
                 with maintenance():
-                    journal = await asyncio.to_thread(_back_from_journal, data_dir, True)
+                    journal = await asyncio.to_thread(_back_from_journal, data_dir, True, journal)
             except Exception as failure:
                 log.error("putting the previous state back failed (%s)", type(failure).__name__)
                 _limit(state, "restore_interrupted", "A restore interrupted by a crash could not be undone; restore a backup")
@@ -1422,7 +1500,7 @@ async def open_at_launch(state, maintenance):
         _limit(state, "database_unavailable", "The database could not be opened; restore a backup")
         return None
     if db is not None:
-        await _finish_journal(db, journal.get("audits", []))
+        await _finish_journal(db, _rows(journal))
     return db
 
 
