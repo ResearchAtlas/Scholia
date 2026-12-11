@@ -377,6 +377,8 @@ def test_the_check_s_own_files_open_only_a_regular_file_read_only_and_change_not
                      "inside": False, "link": False, "missing": False}  # only a regular file with bytes, no journal
     with pytest.raises(FileNotFoundError):  # the check uses this layer only once it found a log: one gone since
         layer.xAccess(str(folder / f"gone{DB_NAME}-wal"), apsw.SQLITE_ACCESS_EXISTS)
+    with pytest.raises(NotADirectoryError):  # only "not found" is absence: a part of the path that is not a folder
+        layer.xAccess(str(folder / "one" / "under-a-file"), apsw.SQLITE_ACCESS_EXISTS)
     flags = [apsw.SQLITE_OPEN_WAL | asked, 0]  # a log emptied by a running instance after the check found it
     opened = layer.xOpen(str(log), flags)
     assert stat.S_IMODE(log.stat().st_mode) == 0o644  # its mode as it was
