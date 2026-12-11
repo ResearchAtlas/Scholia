@@ -11,6 +11,7 @@ import { loadLanguage, makeT } from '../src/i18n/index.js';
 import { deletePath, deletionNotices, fileSize, folderPicker, needsPassphrase, restoreBody, restoreNotes }
   from '../src/backups.js';
 import { errorText } from '../src/text.js';
+import { runOutcome } from '../src/runs.js';
 import { get, post } from '../src/api.js';
 
 await loadLanguage('zh-CN'); // a part of its own (i18n/index.js), loaded before Chinese is drawn
@@ -80,7 +81,8 @@ test('the folder picker is the window\'s, and there is none in a browser', async
 test('every new error code reads in each language, never as the backend\'s message', () => {
   const codes = ['passphrase_required', 'wrong_passphrase', 'backup_busy', 'database_damaged', 'database_unavailable',
     'closing', 'backup_failed', 'write_failed', 'disk_full', 'destination_not_writable', 'destination_not_found',
-    'destination_in_data_folder', 'invalid_destination', 'not_a_backup', 'backup_damaged', 'backup_unreadable',
+    'destination_in_data_folder', 'destination_in_other_data_folder', 'invalid_destination', 'not_a_backup',
+    'backup_damaged', 'backup_unreadable',
     'newer_schema', 'restore_failed', 'safety_copy_failed', 'data_folder_problem', 'data_folder_synced',
     'data_folder_not_empty', 'data_folder_not_found', 'data_folder_unsafe', 'data_folder_invalid',
     'restore_interrupted', 'restoring', 'work_running', 'data_folder_foreign', 'data_folder_newer',
@@ -91,6 +93,18 @@ test('every new error code reads in each language, never as the backend\'s messa
   }
   for (const code of codes) assert.match(errorText(makeT('zh-CN'), code), /\p{Script=Han}/u, code); // Chinese, not English
   assert.equal(errorText(makeT('zh-CN'), 'disk_full'), zhCN['errors.disk_full']);
+});
+
+test('a folder refused as another data folder reads its own text, at the request and on a failed run', () => {
+  for (const [language, catalog] of [['en', en], ['zh-CN', zhCN]]) {
+    const t = makeT(language);
+    const own = catalog['errors.destination_in_other_data_folder'];
+    assert.match(own, /scholia\.sqlite3/, language); // says what the rule knows: a file of that name
+    assert.equal(errorText(t, 'destination_in_other_data_folder'), own, language); // the request's refusal
+    const outcome = runOutcome({ status: 'failed', result: { reason: 'destination_in_other_data_folder' } });
+    assert.equal(errorText(t, outcome.code), own, language); // the run's, when the run checks again
+    assert.notEqual(own, catalog['errors.destination_in_data_folder'], language);
+  }
 });
 
 test('the backup and export descriptions say what is left out of their settings files', () => {

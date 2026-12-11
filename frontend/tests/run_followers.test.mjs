@@ -303,7 +303,30 @@ const scenarios = {
     assert.deepEqual(s.says('alert'), ['The disk is full.']);
     assert.ok(!s.says('status').some((text) => text.includes('Saved as')), 'saved after its run failed');
   },
+  // A folder refused as another data folder (backend/backups.py _destination) says so in either form: at the request,
+  // and when the run's own check refuses it.
+  async aFullBackupRefusedForAnotherDataFolderSaysWhy(w, strict) {
+    await refusedForAnotherDataFolder(w, strict, FULL);
+  },
+  async anExportRefusedForAnotherDataFolderSaysWhy(w, strict) {
+    await refusedForAnotherDataFolder(w, strict, EXPORT);
+  },
 };
+
+const OTHER_DATA_FOLDER = 'That folder is, or is inside, a folder that holds a file named scholia.sqlite3, which '
+  + 'Scholia treats as a data folder. Choose a folder outside it.';
+async function refusedForAnotherDataFolder(w, strict, form) {
+  const s = await world(w, strict, form.gets);
+  await s.draw(form.file, form.name, form.props);
+  await s.send(form.heading, '/Volumes/Backups');
+  await s.release(form.start, { code: 'destination_in_other_data_folder', message: 'refused' }, 400);
+  assert.deepEqual(s.says('alert'), [OTHER_DATA_FOLDER], 'the request refused');
+  await s.send(form.heading, '/Volumes/Backups');
+  await s.release(form.start, { run_id: 'a1' });
+  await s.release(READ('a1'), ended('a1', 'failed', { reason: 'destination_in_other_data_folder' }));
+  assert.deepEqual(s.says('alert'), [OTHER_DATA_FOLDER], 'the run refused');
+  assert.ok(!s.says('status').some((text) => text.includes('Saved as')), 'saved after it was refused');
+}
 
 const only = process.env.ONLY ? process.env.ONLY.split(',') : null;
 for (const [name, run] of Object.entries(scenarios)) {
