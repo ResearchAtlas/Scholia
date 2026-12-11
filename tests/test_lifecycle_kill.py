@@ -76,12 +76,10 @@ Every ending of a background run now settles what the run left open (Harness._fi
 recovery's own settlement (spending.settle_left_open at the launch) fails only the turn's hold case: for title, memory
 and the citation check the reservation is settled either way before the launch is idle, and those cases no longer tell
 recovery's settlement from the ending's.
-A defect of the product is not signalled here: a reading killed with the app can leave its stopped sentinel for good
-(backend/reading.py `_orphaned` and `_sentinel`: the reading's child exits at its stdin's end while the killed app is
-taken down, before its process group is found orphaned with the stopped sentinel; page rendering and reference parsing
-start the same child, not run here). Which way it goes depends on timing (on a busy machine the kernel's hangup often
-ends both first), so the reading cases accept both: no process left, or exactly that sentinel (left()). A fix of the
-defect needs a test of its own.
+A reading's child that waits at its hold point when the app is killed leaves no process: it ends its sentinel, then
+itself, at its stdin's end (backend/reading.py `_gone`), so left() takes nothing left, for a reading as for every other
+kind. Not run here: a child that ends by itself in the instant the app is killed, which can still leave its sentinel
+(backend/reading.py `main`); page rendering and reference parsing, which start the same child (tests/test_reading.py).
 """
 
 import asyncio
@@ -500,32 +498,10 @@ def gap(case, *values):
         else pytest.param(*values)
 
 
-def the_sentinel(marker, path):
-    """Whether what the child's session left is exactly the one process backend/reading.py's defect leaves: a reading's
-    sentinel, alone, stopped, its parent launchd, its command the reading stub's, in the process group of a reading
-    child that held, and not that child."""
-    # The command by what follows its interpreter: ps names the file that runs, which is not sys.executable where the
-    # interpreter starts another (a framework build's Python.app, as on the CI runners); what precedes it is one Python
-    # interpreter's path all the same (python, python3, python3.13, or that build's Python), an executable file with no
-    # argument beside it, as the stub is started ([sys.executable, the stub, ...]: tests/lifecycle_drivers.py Local)
-    stub = f" {CHILD.with_name('reading_stub.py')} hold {path / 'held'}"
-    readers = marker["readers"]
-
-    def the_stub(command):
-        interpreter = command[:-len(stub)] if command.endswith(stub) else ""
-        return os.path.isfile(interpreter) and os.access(interpreter, os.X_OK) \
-            and os.path.basename(interpreter).lower().rstrip("0123456789.") == "python"
-    return [(ppid, pid not in readers and group in readers, stopped, the_stub(command))
-            for pid, ppid, group, stopped, command in marker["left"]] == [(1, True, True, True)]
-
-
-def left(marker, driver, path):
+def left(marker, driver):
     """Last in each scenario: nothing the child started outlived it, and nothing is left in an archive's folder, while
     the app ran or once it had closed; the archive's own temporary file left there raises its own error."""
-    # A reading killed with the app can leave its stopped sentinel (backend/reading.py `_orphaned`, `_sentinel`; the
-    # module's limits): whether it does depends on timing, so that one process is accepted as well as none, and child_of
-    # has ended it. A fix of that defect needs its own test: this one does not signal it.
-    assert marker["left"] == [] or the_sentinel(marker, path), (
+    assert marker["left"] == [], (
         f"left once the child was killed (pid, parent, group, stopped, command): {marker['left']};"
         f" the readings' children: {marker['readers']}")
     if not CONTRACT[driver.workflow].effect_outside:
@@ -558,7 +534,7 @@ async def test_killed(name, point, tmp_path, monkeypatch):
         await RESTARTS[entry.restart](driver, client, watch, name, point, marker)
         await nothing_left(client, marker, point != "recorded")
     held_or_finished(watches)
-    left(marker, driver, tmp_path)
+    left(marker, driver)
 
 
 @pytest.mark.asyncio
@@ -602,15 +578,14 @@ async def test_killed_once_its_stop_is_answered(name, tmp_path):
         await through(client, watch, name, run_id)
         await nothing_left(client, marker, True)
     held_or_finished(watches)
-    left(marker, driver, tmp_path)
+    left(marker, driver)
 
 
 @pytest.mark.parametrize("name", ["extract", "index"])
 def test_a_child_past_its_timeout_is_killed_and_leaves_no_process(name, tmp_path):
     """A child whose point never comes (never: it stays at its hold point, a reading's child and its sentinel held with
     it for extract, the stand-in helper running for index) is killed once its wait times out, and no process of its
-    outlives child_of; then, as in every scenario, none needed killing there but the sentinel a reading may leave
-    (left())."""
+    outlives child_of; then, as in every scenario, none needed killing there (left())."""
     with pytest.raises(AssertionError, match="did not end within"):
         with child_of(tmp_path, name, "never") as child:
             deadline = time.monotonic() + TIMEOUT
@@ -622,7 +597,7 @@ def test_a_child_past_its_timeout_is_killed_and_leaves_no_process(name, tmp_path
             waited(child, 0.1)
     assert child.returncode == -signal.SIGKILL
     assert in_session(child.pid) == []
-    left({**json.loads((tmp_path / "point.json").read_text()), "left": child.left}, driver_of(name), tmp_path)
+    left({**json.loads((tmp_path / "point.json").read_text()), "left": child.left}, driver_of(name))
 
 
 def kill_problems(contract, unrecorded, unstopped, drivers):
@@ -651,23 +626,11 @@ def kill_problems(contract, unrecorded, unstopped, drivers):
          for name in sorted(never - set(unstopped))]
 
 
-def test_what_a_reading_leaves_is_its_sentinel_only_where_a_python_interpreter_runs_the_stub(tmp_path):
-    """the_sentinel takes the stub's command under sys.executable or a framework build's Python, not under another
-    program, nor under a Python a shell was given; left() names the readings' children when it fails."""
+def test_a_sentinel_left_by_a_reading_fails_and_names_the_readings_children(tmp_path):
+    """left() takes no process left, a reading's stopped sentinel included, and names the readings' children."""
     stub = f"{CHILD.with_name('reading_stub.py')} hold {tmp_path / 'held'}"
-
-    def marker(command):  # a sentinel (pid 8) in the group of a reading's child (7) that held, left to launchd
-        return {"readers": [7], "left": [(8, 1, 7, True, command)]}
-    framework = tmp_path / "Python.app" / "Contents" / "MacOS" / "Python"  # as CI's ps names it, an executable here
-    framework.parent.mkdir(parents=True)
-    framework.write_bytes(b"")
-    framework.chmod(0o755)
-    assert the_sentinel(marker(f"{sys.executable} {stub}"), tmp_path)
-    assert the_sentinel(marker(f"{framework} {stub}"), tmp_path)
-    assert not the_sentinel(marker(f"/bin/sh {stub}"), tmp_path)
-    assert not the_sentinel(marker(f"/bin/sh {sys.executable} {stub}"), tmp_path)
     with pytest.raises(AssertionError, match=r"the readings' children: \[7\]"):
-        left(marker(f"/bin/sh {stub}"), None, tmp_path)
+        left({"readers": [7], "left": [(8, 1, 7, True, f"{sys.executable} {stub}")]}, None)
 
 
 def test_every_entry_but_the_unwritten_child_run_has_its_kill_points():

@@ -448,18 +448,18 @@ async def test_a_child_ends_within_two_seconds_when_the_app_is_killed(tmp_path, 
 
 
 class SentinelLeft(AssertionError):
-    """What backend/reading.py's defect leaves, and only that: in a child's process group once the child has ended, the
-    sentinel the test saw beside it, alone, stopped, its parent launchd."""
+    """What a child that exits alone as its app dies can leave, and only that: in the child's process group once the
+    child has ended, the sentinel the test saw beside it, alone, stopped, its parent launchd."""
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=SentinelLeft, reason="backend/reading.py `_orphaned`: a child that exits alone"
-                   " at its stdin's end as its app dies can leave its stopped sentinel for good")
 async def test_a_killed_app_leaves_no_process_of_a_reading_a_page_image_or_a_reference_file(tmp_path):
     """The app killed (SIGKILL) while a reading, a page image and a reference file's parse each wait in their child in
     Python code, which sees its stdin end: each child's process group, the child and its sentinel, ends within 2 s.
-    The stand-in app holds 1,000 descriptors open, as the app holds its own: with none open, no sentinel was left in 10
-    runs; with 1,000, in every run, as with the app itself (tests/test_lifecycle_kill.py's reading cases)."""
+    The stand-in app holds up to 1,000 descriptors open (as many as its limit allows) only to make its death slow: a
+    child that exited alone there left its sentinel in every run with 1,000 and in none of 10 with none (the app itself
+    holds few and dies slowly for other reasons). A child that ends its sentinel itself passes at any speed; the cases
+    with no race follow (started_child)."""
     from conftest import _members
 
     held = tmp_path / "held"
@@ -491,42 +491,136 @@ async def test_a_killed_app_leaves_no_process_of_a_reading_a_page_image_or_a_ref
         if found:
             raise SentinelLeft(f"left by what their child held (pid, parent, stopped, start time): {found}")
     finally:
+        if app.poll() is None:  # every child the app started, held or not, seen before the app is ended
+            for child in reading._children(app.pid):
+                readers.setdefault(child, seen(child))
         end_group(app, None)
         for reader in readers.values():
             end_reader(reader)
 
 
-def test_a_child_waiting_in_python_ends_with_its_sentinel_at_its_stdins_end(tmp_path):
+@contextlib.contextmanager
+def started_child(command, beside, **pipes):
+    """A reading's child started by the test, which lives on: (child, bystander). beside None: in a group of its own,
+    as the app starts it, and no bystander. Otherwise a bystander, a process of the test's that only waits, shares its
+    group: "a bystander in its group" (the child leads it) or "in a bystander's group" (the bystander does). The
+    bystander's parent is outside the group, so the group is never orphaned and no hangup ever comes: only the child's
+    own act can end its sentinel, with no race; and a signal the child sent to a group, its own or the one named by its
+    pid, would end the bystander. Beside a bystander the child also starts with the signals a process can catch or
+    ignore ignored, as a child inherits them. Neither process is reaped inside the block (status_of reads a status), so
+    the group's id stays its leader's: however the block ends, the whole group is ended by that id and both are
+    reaped, so a failed check leaves nothing."""
+    idle = ["/bin/sleep", "120"]
+    ignored = [signal.SIGTERM, signal.SIGINT, signal.SIGQUIT, signal.SIGHUP] if beside else []
+    child = bystander = None
+    try:
+        before = [signal.signal(number, signal.SIG_IGN) for number in ignored]
+        try:
+            with allow_command(*command), allow_command(*idle):
+                if beside == "in a bystander's group":
+                    bystander = subprocess.Popen(idle, process_group=0)
+                child = subprocess.Popen(command, process_group=bystander.pid if bystander else 0, **pipes)
+                if beside == "a bystander in its group":
+                    bystander = subprocess.Popen(idle, process_group=child.pid)
+        finally:
+            for number, handler in zip(ignored, before):
+                signal.signal(number, handler)
+        leader = bystander if beside == "in a bystander's group" else child
+        reading.LIVE.started.append(leader.pid)  # conftest reports a process left stopped in the group
+        yield child, bystander
+    finally:
+        leader = bystander if beside == "in a bystander's group" else child
+        if leader is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):  # EPERM: a group of zombies only
+                os.killpg(leader.pid, signal.SIGKILL)
+        for process in filter(None, (child, bystander)):
+            process.wait()
+            for stream in filter(None, (process.stdin, process.stdout)):
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+
+def status_of(pid, seconds):
+    """A child's exit status as Popen gives it (a signal's number negated) once it has ended, read without reaping it,
+    or None if it has not ended within seconds."""
+    deadline = time.monotonic() + seconds
+    while (ended := os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)) is None:
+        if time.monotonic() > deadline:
+            return None
+        time.sleep(0.01)
+    return ended.si_status if ended.si_code == os.CLD_EXITED else -ended.si_status
+
+
+def gone_within(pid, start, seconds):
+    """Whether the process pid that started at start has ended within seconds (its pid may be another's by then)."""
+    deadline = time.monotonic() + seconds
+    while (info := reading._info(pid)) is not None and tuple(info.start) == start:
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+@pytest.mark.parametrize("beside", [None, "a bystander in its group", "in a bystander's group"])
+def test_a_child_waiting_in_python_ends_with_its_sentinel_at_its_stdins_end(tmp_path, beside):
     """Its stdin's end, which comes when its app dies (the app never closes it while the child lives), ends the child
-    and its sentinel within 2 s. Its app here lives on, so nothing else ends it: that end is all that ends a child
-    whose app died as its sentinel stopped, when no hangup comes (backend/reading.py's docstring)."""
+    and its sentinel within 2 s: the child ends its sentinel, by its pid, then itself, with status 0 as before. That
+    end is all that ends a child whose app died as its sentinel stopped, when no hangup comes (backend/reading.py's
+    docstring). In a group of its own the child's end also brings its sentinel the kernel's hangup, as the test lives
+    on. Beside a bystander no hangup comes, and nothing but the sentinel is signalled: the bystander lives
+    (started_child)."""
     held = tmp_path / "held"
     held.mkdir()
     path, sha256 = stored(tmp_path, MARKDOWN[1])
     command = [sys.executable, str(ROOT / "tests" / "reading_stub.py"), "hold", str(held)]
-    with allow_command(*command):
-        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 process_group=0)
-    reader = None
-    try:
+    with started_child(command, beside, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL) as (child, bystander):
         body = json.dumps({"op": "read", "path": str(path), "sha256": sha256, "kind": extraction.MARKDOWN}).encode()
         child.stdin.write(len(body).to_bytes(4, "big") + body)
         child.stdin.flush()
         assert Held(held).wait(10)
-        reader = seen(child.pid)
-        [_, (sentinel, start)] = reader
+        [_, (sentinel, start)] = seen(child.pid)
         child.stdin.close()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            child.wait(2)
-        assert child.returncode is not None, "the child outlived its stdin's end"
-        deadline = time.monotonic() + 2
-        while (info := reading._info(sentinel)) is not None and tuple(info.start) == start:
-            assert time.monotonic() < deadline, "its sentinel outlived it"
-            time.sleep(0.01)
-    finally:
-        if child.poll() is None:
-            reading._end(child)  # its whole group
-        end_reader(reader)
+        assert status_of(child.pid, 2) == 0, "the child outlived its stdin's end, or ended another way"
+        assert gone_within(sentinel, start, 2), "its sentinel outlived it"
+        # a signal the child sent its group ends the bystander a moment after the child: 0.1 s to see that end
+        assert bystander is None or status_of(bystander.pid, 0.1) is None, "a process the child did not make was ended"
+
+
+@pytest.mark.parametrize("ended", ["its request cut short", "its payload cut short", "its answer no longer taken"])
+def test_a_child_whose_pipe_ends_under_its_own_thread_ends_with_its_sentinel(tmp_path, ended):
+    """The app gone while the child reads its request or a reference file's payload, or as it writes a frame: the
+    child's own thread meets the end (EOFError in _request, before the stdin watch exists; BrokenPipeError in a write,
+    which can come before that watch runs) and would go through Python's exit alone, leaving its sentinel wherever no
+    hangup follows. It ends its sentinel, then itself, with the status the exception gave before (main). Beside a
+    bystander in its group, where no hangup comes and nothing but the sentinel may be signalled (started_child)."""
+    held = tmp_path / "held"
+    held.mkdir()
+    path, sha256 = stored(tmp_path, MARKDOWN[1])
+    command = [sys.executable, str(ROOT / "tests" / "reading_stub.py"), "chatter", str(held)]
+    body = json.dumps({"op": "read", "path": str(path), "sha256": sha256, "kind": extraction.MARKDOWN}).encode()
+    sent = len(body).to_bytes(4, "big") + body
+    if ended == "its request cut short":
+        sent = sent[:len(sent) // 2]
+    elif ended == "its payload cut short":  # its request whole, and the first bytes of the 64 KiB it announces
+        body = json.dumps({"op": "references", "size": 1 << 16}).encode()
+        sent = len(body).to_bytes(4, "big") + body + b"TY  - JOUR\n"
+    with started_child(command, "a bystander in its group", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL) as (child, bystander):
+        child.stdin.write(sent)
+        child.stdin.flush()
+        deadline = time.monotonic() + 10
+        while not (Held(held).is_set() if ended == "its answer no longer taken" else reading._find_sentinel(child.pid)):
+            assert time.monotonic() < deadline and status_of(child.pid, 0) is None, "the child never came to its point"
+            time.sleep(0.01)  # until it sends a beat every 2 ms, or waits in _request with its sentinel stopped
+        [_, (sentinel, start)] = seen(child.pid)
+        if ended == "its answer no longer taken":
+            child.stdout.close()  # its next frame meets a closed pipe; its stdin stays open
+        else:
+            child.stdin.close()
+        assert status_of(child.pid, 2) == 1, "the child outlived its pipe's end, or ended another way"
+        assert gone_within(sentinel, start, 2), "its sentinel outlived it"
+        assert status_of(bystander.pid, 0.1) is None, "a process the child did not make was ended"  # as above
 
 
 @pytest.mark.asyncio
@@ -644,15 +738,16 @@ async def app_reading(path, sha256, stub, app_code="", then_kill_after=None):
 
 
 async def app_working(path, sha256, stub, descriptors=1000):
-    """A stand-in app in a process of its own, holding descriptors open as the app holds its own (its database, its
-    server), that runs at once a reading, a page image and a reference file's parse (the most the app runs at once:
-    materials.READINGS and RENDERS), each in the stub's child, until it is killed."""
+    """A stand-in app in a process of its own, holding descriptors open (fewer where its hard limit is lower, keeping 256
+    for itself, and none below that), that runs at once a reading, a page image and a reference file's parse (the most
+    the app runs at once: materials.READINGS and RENDERS), each in the stub's child, until it is killed."""
     code = ("import os, resource, sys, threading; sys.path.insert(0, sys.argv[1]); "
             "from backend import extraction, reading; "
             "count = int(sys.argv[2]); reading.command = lambda: sys.argv[3:3 + count]; "
             "path, sha256, descriptors = sys.argv[3 + count], sys.argv[4 + count], int(sys.argv[5 + count]); "
-            "limit = resource.RLIMIT_NOFILE; resource.setrlimit(limit, (descriptors + 256, resource.getrlimit(limit)[1])); "
-            "kept = [os.open(os.devnull, os.O_RDONLY) for _ in range(descriptors)]; "
+            "limit = resource.RLIMIT_NOFILE; hard = resource.getrlimit(limit)[1]; "
+            "soft = min(descriptors + 256, hard); resource.setrlimit(limit, (soft, hard)); "  # RLIM_INFINITY is the largest
+            "kept = [os.open(os.devnull, os.O_RDONLY) for _ in range(max(0, soft - 256))]; "
             "jobs = [(reading.read, path, sha256, extraction.MARKDOWN), (reading.render, path, sha256, 1, 1.0), "
             "(reading.references, b'TY  - JOUR\\nTI  - A title\\nER  - \\n')]; "
             "[threading.Thread(target=job, args=args).start() for job, *args in jobs]")
